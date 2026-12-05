@@ -70,6 +70,16 @@ var slowFor = 30 * time.Minute
 // ping cannot tell apart from a body still being delivered.
 var uploadStall = time.Minute
 
+// vendorDialTimeout is how long the dial to a vendor — or to the proxy in
+// front of it — may take to be established. ResponseHeaderTimeout bounds
+// the wait for an answer once the request is out, but nothing bounded the
+// dial itself: a DNS lookup or a TLS handshake that hung held the request
+// until the caller's own context expired, which for a turn is minutes, and
+// the whole time the candidate it was trying kept its place in the queue.
+// A dial this slow is a broken path, not a slow vendor, so failing it fast
+// lets the request rest that candidate and try the next.
+var vendorDialTimeout = 15 * time.Second
+
 // vendorTransport is a transport to the vendors that gives one wait to
 // begin answering, none for 0: the request's context then bounds it.
 // A silent HTTP/2 connection is pinged and dropped (#2843), by a health
@@ -85,10 +95,14 @@ func plainVendorTransport(wait time.Duration) *http.Transport {
 	return &http.Transport{
 		Proxy:                 netproxy.Func,
 		ResponseHeaderTimeout: wait,
-		MaxIdleConnsPerHost:   8,
-		IdleConnTimeout:       90 * time.Second,
-		ForceAttemptHTTP2:     true,
-		TLSClientConfig:       upstreamTLS,
+		// netproxy's lanDialCap and v4Fallback wrap whatever dialer is here
+		// rather than replace it, and dispatch clones this transport for a
+		// route of its own, so the bound survives both.
+		DialContext:         (&net.Dialer{Timeout: vendorDialTimeout}).DialContext,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     90 * time.Second,
+		ForceAttemptHTTP2:   true,
+		TLSClientConfig:     upstreamTLS,
 	}
 }
 
