@@ -1099,6 +1099,9 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		// and keeps Antigravity's fast-tools plugin starting a magpie that
 		// is there, once it is on
 		bg.Go("keepFastTools", keepFastTools)
+		// and says when the network the account pool's requests leave by
+		// changes, which a vendor watches for (egress.go)
+		bg.Go("watchEgress", func() { watchEgress(ctx) })
 		// and spends a Codex reset about to run out unused, for the accounts
 		// that let it
 		bg.Go("provider.KeepResetsFromRunningOut", func() { provider.KeepResetsFromRunningOut(ctx) })
