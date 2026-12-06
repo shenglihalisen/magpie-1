@@ -423,11 +423,12 @@ func webGuard(cookie, key, where string, box boxSignIn, next http.Handler) http.
 // a file of the build, the same for every magpie, but for the accent
 // colour of the user's own the icons are drawn in (markRoutes), a colour
 // Settings offers and nothing more; nothing else in them is the user's.
-var webAppFiles = map[string]bool{
-	"/manifest.json":              true,
-	"/icons/apple-touch-icon.png": true,
-	"/icons/icon-512.png":         true,
-}
+	var webAppFiles = map[string]bool{
+		"/manifest.json":              true,
+		"/icons/apple-touch-icon.png": true,
+		"/icons/icon-192.png":         true,
+		"/icons/icon-512.png":         true,
+	}
 
 // webSignInPath takes the key pasted into the form a page turned away shows.
 const webSignInPath = "/_magpie/sign-in"
