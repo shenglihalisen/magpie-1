@@ -426,6 +426,7 @@ func webGuard(cookie, key, where string, box boxSignIn, next http.Handler) http.
 var webAppFiles = map[string]bool{
 	"/manifest.json":              true,
 	"/icons/apple-touch-icon.png": true,
+	"/icons/icon-192.png":         true,
 	"/icons/icon-512.png":         true,
 }
 
