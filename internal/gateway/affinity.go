@@ -154,8 +154,18 @@ type Affinity struct {
 }
 
 type stick struct {
-	rest       string
-	who        string // the key or account, however many were on
+	rest string
+	who  string // the key or account, however many were on
+	// prefs: the accounts this conversation has been answered by, the one
+	// that answered last first, the rest in the order they last did. It is
+	// what routing falls back on when who can't take the conversation —
+	// resting, out of quota, or not on this computer — so a conversation
+	// keeps to the accounts it knows rather than starting over elsewhere.
+	// Kept by account name (provider@account), not by this computer's id,
+	// so the same list means the same accounts to another magpie
+	// (affinitysync.go), which resolves the names it knows and skips the
+	// ones it doesn't.
+	prefs      []string
 	model      string // the model it answered as: a group may have several on one account
 	effort     string // the effort the group's member it answered as is fixed at
 	turn       int
@@ -303,9 +313,47 @@ type savedStick struct {
 	// StoodIn is its stoodIn, absent from a file written before it was
 	// kept: such a stick is no stand-in, kept by its cache as it was
 	StoodIn bool `json:"stoodIn,omitempty"`
+	// Prefs is the conversation's accounts, the one that answered last
+	// first (stick.prefs). Absent from a file written before it was kept:
+	// such a stick has only Who, and is read as a list of one.
+	Prefs []string `json:"prefs,omitempty"`
 }
 
 func sticksPath() string { return filepath.Join(filepath.Dir(provider.Path()), "affinity.json") }
+
+// prefsOf is a conversation's accounts as kept: who first, then the rest in
+// the order they were last answered by, each once. A stick from a file
+// written before prefs were kept has only who, and reads as a list of one.
+func prefsOf(who string, prefs []string) []string {
+	out := make([]string, 0, len(prefs)+1)
+	if who != "" {
+		out = append(out, who)
+	}
+	for _, p := range prefs {
+		if p == "" || p == who || slices.Contains(out, p) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// frontOf puts who first in a conversation's accounts, the rest in the order
+// they were: the account that answered last is the one its next turn is
+// asked of first.
+func frontOf(prefs []string, who string) []string {
+	if who == "" {
+		return prefs
+	}
+	out := make([]string, 0, len(prefs)+1)
+	out = append(out, who)
+	for _, p := range prefs {
+		if p != "" && p != who {
+			out = append(out, p)
+		}
+	}
+	return out
+}
 
 // stickOf is who answered key last, read from the file again when it isn't
 // known here and the file changed since: after a restart, or written by
@@ -335,7 +383,7 @@ func stickOf(key string) (stick, bool) {
 		if st, ok := sticks.m[k]; ok && !st.at.Before(v.At) {
 			continue
 		}
-		sticks.m[k] = stick{rest: v.Rest, who: v.Who, model: v.Model, effort: v.Effort, turn: v.Turn, at: v.At, cacheRead: v.CacheRead, cacheWrite: v.CacheWrite,
+		sticks.m[k] = stick{rest: v.Rest, who: v.Who, prefs: prefsOf(v.Who, v.Prefs), model: v.Model, effort: v.Effort, turn: v.Turn, at: v.At, cacheRead: v.CacheRead, cacheWrite: v.CacheWrite,
 			hour: hourCache{tokens: v.CacheHour, at: v.CacheHourAt}, stoodIn: v.StoodIn}
 	}
 	st, ok := sticks.m[key]
@@ -361,7 +409,11 @@ func saveSticks() {
 	sticks.Lock()
 	for k, st := range sticks.m {
 		if now.Sub(st.at) <= stickKeep {
-			ks = append(ks, kept{k, savedStick{st.rest, st.who, st.model, st.effort, st.turn, st.at, st.cacheRead, st.cacheWrite, st.hour.tokens, st.hour.at, st.stoodIn}})
+			ks = append(ks, kept{k, savedStick{
+				Rest: st.rest, Who: st.who, Prefs: st.prefs, Model: st.model, Effort: st.effort,
+				Turn: st.turn, At: st.at, CacheRead: st.cacheRead, CacheWrite: st.cacheWrite,
+				CacheHour: st.hour.tokens, CacheHourAt: st.hour.at, StoodIn: st.stoodIn,
+			}})
 		}
 	}
 	sticks.Unlock()
@@ -718,11 +770,44 @@ func notAmong(cs, kept []candidate) []candidate {
 // the session's as before, so what is kept of it, and Codex's leadFirst,
 // which reads a lead's stick by its thread id, are as they were.
 func stickKey(scope string, in http.Header, body []byte) string {
+	// the opening's hash, not the agent's session id: two magpies see the
+	// same conversation's opening, and so key it the same, while a session
+	// id is the agent's own and says nothing to the other computer
+	id := conversationID(in, body)
+	if len(body) == 0 {
+		// nothing to hash: a request with no turns of its own is keyed by
+		// what it names, as before
+		id = affinityID(in, body)
+	}
+	key := scope + "|" + id
+	if sub := subOf(in); sub != "" {
+		key += "|agent:" + sub
+	}
+	return key
+}
+
+// stickKeySession is the key a stick was kept under before the opening's
+// hash: the agent's session id where it sent one. Read only, so that a
+// conversation kept under it goes on from where it was rather than routing
+// afresh; what answers it is then kept under stickKey.
+func stickKeySession(scope string, in http.Header, body []byte) string {
 	key := scope + "|" + affinityID(in, body)
 	if sub := subOf(in); sub != "" {
 		key += "|agent:" + sub
 	}
 	return key
+}
+
+// prefsOr is a stick's accounts to try in turn: its prefs, or the one who
+// answered it for a stick from before prefs were kept.
+func prefsOr(st stick) []string {
+	if len(st.prefs) > 0 {
+		return st.prefs
+	}
+	if st.who != "" {
+		return []string{st.who}
+	}
+	return nil
 }
 
 // affine puts first whoever answered the conversation last, while its
@@ -744,6 +829,14 @@ func affine(scope, mode string, rotate, spread, inOrder, hoursOver bool, in http
 	} else {
 		sticks.Lock()
 		st, had = stickOf(key)
+		if !had {
+			// a conversation kept under the agent's session id before the
+			// opening's hash: go on from it, and keep it under the hash
+			// from this turn on
+			if old := stickKeySession(scope, in, body); old != key {
+				st, had = stickOf(old)
+			}
+		}
 		sticks.Unlock()
 	}
 	if had && time.Since(st.at) > stickKeep {
@@ -761,21 +854,30 @@ func affine(scope, mode string, rotate, spread, inOrder, hoursOver bool, in http
 	if had {
 		a.Last, a.LastTurn, a.At, a.CacheRead, a.CacheWrite = st.rest, st.turn, st.at, st.cacheRead, st.cacheWrite
 	}
-	// the account and the model that answered: a group with Opus and
-	// Sonnet both on one Claude account, a rule sending the turn to Opus,
-	// had the turn's next request kept to the account and so to Sonnet,
-	// its first member there; the account alone when the model is gone,
-	// and behind a remote magpie the provider there alone (sameVendor)
+	// the accounts this conversation has been answered by, the one that
+	// answered last first (prefs): the first of them that can take the
+	// turn is put first, so a conversation keeps to the accounts it knows
+	// when its own can't answer — resting, out of quota, or not on this
+	// computer at all. Only then does the account alone, or behind a
+	// remote magpie the provider there alone (sameVendor), decide.
 	at := -1
-	for _, same := range []func(candidate) bool{
-		func(c candidate) bool { return c.who() == st.who && c.model == st.model && c.effort == st.effort },
-		func(c candidate) bool { return c.who() == st.who && c.model == st.model },
-		func(c candidate) bool { return c.sameVendor(st.who, st.model) },
-	} {
-		for i, c := range cs {
-			if had && at < 0 && same(c) {
-				at, a.Last = i, c.rest // as it goes by now
+	for _, want := range prefsOr(st) {
+		for _, same := range []func(candidate) bool{
+			func(c candidate) bool { return c.who() == want && c.model == st.model && c.effort == st.effort },
+			func(c candidate) bool { return c.who() == want && c.model == st.model },
+			func(c candidate) bool { return c.sameVendor(want, st.model) },
+		} {
+			for i, c := range cs {
+				if had && at < 0 && same(c) {
+					at, a.Last = i, c.rest // as it goes by now
+				}
 			}
+			if at >= 0 {
+				break
+			}
+		}
+		if at >= 0 {
+			break
 		}
 	}
 	switch {
@@ -1371,15 +1473,22 @@ func answeredStanding(key string, c candidate, turn int, u Usage, stoodIn bool) 
 	now := time.Now()
 	sticks.Lock()
 	var hour hourCache
-	if st, ok := sticks.m[key]; ok && st.who == c.who() && st.model == c.model {
-		hour = st.hour // a cache is the account's, of the model
-		// a stand-in that answers the conversation on is a stand-in
-		// still: the member it stood in for, back and put behind it
-		// meanwhile by routing, is given it once routing puts it first
-		stoodIn = stoodIn || st.stoodIn
+	var prefs []string
+	if st, ok := sticks.m[key]; ok {
+		prefs = st.prefs
+		if st.who == c.who() && st.model == c.model {
+			hour = st.hour // a cache is the account's, of the model
+			// a stand-in that answers the conversation on is a stand-in
+			// still: the member it stood in for, back and put behind it
+			// meanwhile by routing, is given it once routing puts it first
+			stoodIn = stoodIn || st.stoodIn
+		}
 	}
 	hour = hour.after(u, now)
-	sticks.m[key] = stick{rest: c.rest, who: c.who(), model: c.model, effort: c.effort, turn: turn, at: now, cacheRead: cacheRead, cacheWrite: cacheWrite, hour: hour, stoodIn: stoodIn}
+	// the account that answered this turn is the one the next asks first,
+	// and the ones before it stay behind it for when it can't answer
+	prefs = frontOf(prefs, c.who())
+	sticks.m[key] = stick{rest: c.rest, who: c.who(), prefs: prefs, model: c.model, effort: c.effort, turn: turn, at: now, cacheRead: cacheRead, cacheWrite: cacheWrite, hour: hour, stoodIn: stoodIn}
 	delete(sticks.opening, key)
 	if len(sticks.m) > 4096 {
 		for k, st := range sticks.m {

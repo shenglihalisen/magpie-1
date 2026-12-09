@@ -383,6 +383,18 @@ func writeLoginsTold(ls []savedLogin, tell bool) error {
 // test to have another magpie write it then.
 var beforeLoginsWrite = func() {}
 
+// accountGrace is how long a newly signed-in account is kept behind the
+// ones already in use when the user has arranged no order: an account that
+// takes a whole pool of allowance on its first day is what a vendor looks
+// for. It is a routing order only — with nothing ahead of it able to take a
+// request, it takes it as before.
+var accountGrace = 24 * time.Hour
+
+// justSignedIn says the account was signed in within accountGrace.
+func justSignedIn(seen time.Time) bool {
+	return !seen.IsZero() && time.Since(seen) < accountGrace
+}
+
 // sortLogins puts accounts in the order logins.json keeps them: by agent,
 // then the order the user gave, then by name.
 func sortLogins(ls []savedLogin) {
@@ -398,6 +410,11 @@ func sortLogins(ls []savedLogin) {
 				return true
 			}
 			return ls[i].Order < ls[j].Order
+		}
+		// neither arranged: a fresh sign-in waits behind the established
+		// ones, and by name only within its own side of that line
+		if fi, fj := justSignedIn(ls[i].Seen), justSignedIn(ls[j].Seen); fi != fj {
+			return !fi
 		}
 		return strings.ToLower(ls[i].User) < strings.ToLower(ls[j].User)
 	})
