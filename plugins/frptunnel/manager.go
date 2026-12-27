@@ -53,8 +53,8 @@ func (s *Service) Apply() error {
 	}
 	if st.Enabled && st.Current != "" {
 		_ = s.Start()
+		s.startChecker()
 	}
-	s.startChecker()
 	return nil
 }
 
@@ -109,7 +109,18 @@ func ReloadSettingsAndRestart() error {
 	ReloadSettingsFromRuntime()
 	s := Default()
 	s.Stop()
-	return s.Start()
+	st, err := ReadState()
+	if err != nil {
+		return err
+	}
+	if !st.Enabled || st.Current == "" {
+		return nil
+	}
+	if err := s.Start(); err != nil {
+		return err
+	}
+	s.startChecker()
+	return nil
 }
 
 // Start reads the current config (its localPort list) and starts the
@@ -404,11 +415,50 @@ func Rollback() (ApplyResult, error) {
 	}
 	s := Default()
 	s.Stop()
+	if !st.Enabled {
+		AppendHistory("rollback: " + st.Current[:8])
+		return ApplyResult{OK: true}, nil
+	}
 	if err := s.Start(); err != nil {
 		return ApplyResult{OK: false, Message: err.Error()}, nil
 	}
 	AppendHistory("rollback: " + st.Current[:8])
 	return ApplyResult{OK: true}, nil
+}
+
+// SetTunnelEnabled is the persistent master switch for the tunnel.
+// Unlike a bare Service.Stop, it writes State.Enabled too: a disabled tunnel
+// stays off across a magpie restart and is not revived by settings reloads
+// or failover. Turning it on writes the state first, then starts with the
+// current config; a failed start is left visible as status "failed".
+func SetTunnelEnabled(on bool) error {
+	st, err := ReadState()
+	if err != nil {
+		return err
+	}
+	s := Default()
+	if on {
+		if st.Current == "" {
+			return fmt.Errorf("no tunnel config")
+		}
+		st.Enabled = true
+		if err := WriteState(st); err != nil {
+			return err
+		}
+		if err := s.Start(); err != nil {
+			return err
+		}
+		s.startChecker()
+		AppendHistory("switch on: " + st.Current[:8])
+		return nil
+	}
+	st.Enabled = false
+	if err := WriteState(st); err != nil {
+		return err
+	}
+	s.Stop()
+	AppendHistory("switch off")
+	return nil
 }
 
 // Enabled reports whether a config is active.

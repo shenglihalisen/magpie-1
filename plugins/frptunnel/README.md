@@ -11,4 +11,10 @@ magpie 的「FRP 隧道」内置插件（`pluginrt`）：
 
 ## 页面接口
 
-`/api/frptunnel/*`：state、preview、apply、rollback、start、stop、logs、selfcheck、keys。
+`/api/frptunnel/*`：state、preview、apply、rollback、start、stop、enabled、logs、selfcheck、keys。
+
+## 隧道总开关
+
+页头的「隧道已开启 / 隧道已关闭」开关就是总开关，走 `POST /api/frptunnel/enabled`（body `{"enabled":true|false}`）。
+它写 `state.json` 的 `enabled`：关掉后立即停 frpc 和专用网关，并保持关闭——重启 magpie、保存设置、watch 探测和备用节点 failover 都不会把它偷偷打开；
+再打开时按当前 config 重新 Start。`/start` 与 `/stop` 也走同一个持久开关。

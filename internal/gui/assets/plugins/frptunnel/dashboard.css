@@ -74,6 +74,16 @@
 .frt-status-pill { font-size: 12px; padding: 2px 9px; border-radius: 99px; border: 1px solid var(--frt-line); background: var(--frt-panel); color: var(--frt-muted); }
 .frt-status-pill.frt-ok { color: var(--frt-green); border-color: #a7e3d0; background: #effaf5; }
 .frt-status-pill.frt-bad { color: var(--frt-red); border-color: #f2b8b8; background: #fef2f2; }
+.frt-switch { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; font-size: 12px; font-weight: 600; }
+.frt-switch input { position: absolute; opacity: 0; pointer-events: none; }
+.frt-switch-track { display: inline-block; flex: none; position: relative; width: 32px; height: 18px; border: 1px solid #94a3b8; border-radius: 99px; background: #cbd5e1; transition: background .15s, border-color .15s; }
+.frt-switch-thumb { position: absolute; left: 1px; top: 1px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: transform .15s; }
+.frt-switch input:checked + .frt-switch-track { background: var(--frt-green); border-color: var(--frt-green); }
+.frt-switch input:checked + .frt-switch-track .frt-switch-thumb { transform: translateX(14px); }
+.frt-switch input:focus-visible + .frt-switch-track { outline: 2px solid var(--frt-cy); outline-offset: 2px; }
+.frt-switch input:disabled + .frt-switch-track { opacity: .5; }
+.frt-switch-text { color: var(--frt-muted); }
+.frt-switch.on .frt-switch-text { color: var(--frt-green); }
 .frt-actions { margin-left: auto; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .frt-btn, .frt-copy, .frt-chart-tabs button {
   font: inherit; font-size: 12px; color: var(--frt-ink); background: var(--frt-panel);

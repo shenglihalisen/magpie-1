@@ -47,14 +47,30 @@ func servePluginHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSONStatus(w, 200, res)
 	case p == "/start" && r.Method == http.MethodPost:
-		if err := Default().Start(); err != nil {
+		if err := SetTunnelEnabled(true); err != nil {
 			writeJSONStatus(w, 200, map[string]any{"ok": false, "message": err.Error()})
 			return
 		}
 		writeJSONStatus(w, 200, map[string]any{"ok": true})
 	case p == "/stop" && r.Method == http.MethodPost:
-		Default().Stop()
+		if err := SetTunnelEnabled(false); err != nil {
+			writeJSONStatus(w, 200, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
 		writeJSONStatus(w, 200, map[string]any{"ok": true})
+	case p == "/enabled" && r.Method == http.MethodPost:
+		var in struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if !decode(r, &in) || in.Enabled == nil {
+			writeJSONStatus(w, 400, map[string]any{"ok": false, "error": "bad json"})
+			return
+		}
+		if err := SetTunnelEnabled(*in.Enabled); err != nil {
+			writeJSONStatus(w, 200, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		writeJSONStatus(w, 200, map[string]any{"ok": true, "state": stateJSON()})
 	case p == "/reload-settings" && r.Method == http.MethodPost:
 		if err := ReloadSettingsAndRestart(); err != nil {
 			writeJSONStatus(w, 200, map[string]any{"ok": false, "message": err.Error()})

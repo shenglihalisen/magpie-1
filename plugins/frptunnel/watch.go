@@ -66,6 +66,9 @@ func startWatchLoop() {
 }
 
 func watchTick() {
+	if st, err := ReadState(); err != nil || !st.Enabled {
+		return
+	}
 	sample := RunPublicProbe()
 	noteProbeResult(sample.OK)
 	checkWebhookAlerts()
@@ -98,7 +101,7 @@ func noteProbeResult(ok bool) {
 		return
 	}
 	st, err := ReadState()
-	if err != nil || st.Current == "" {
+	if err != nil || st.Current == "" || !st.Enabled {
 		return
 	}
 	text, err := ReadConfig(st.Current)

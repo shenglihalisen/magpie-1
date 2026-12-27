@@ -4,6 +4,7 @@ magpie.plugin("frptunnel", (ctx) => {
   let current = null, dash = null, range = "24h", timer = 0, es = null;
   let allCalls = [], callQ = "", callStatus = "", callSort = "new", lastLogs = "";
   let heatDay = "", heatHour = -1, warTimer = 0, warIndex = 0, probeTimer = 0, settingsCfg = {};
+  let switchBusy = false;
   const notifySeen = new Set();
 
   const $id = (id) => document.getElementById(id);
@@ -22,6 +23,13 @@ magpie.plugin("frptunnel", (ctx) => {
       const ports = (current.listenPorts || []).join(", ") || "—";
       sub.textContent = "listen 127.0.0.1:" + ports + " · frpc v" + (current.frpcVersion || "?") +
         (current.since ? " · since " + current.since.slice(11, 19) : "") + (current.lastErr ? " · " + current.lastErr : "");
+    }
+    const sw = $id("frtSwitch"), swText = $id("frtSwitchText"), swWrap = $id("frtSwitchWrap");
+    if (sw && current) {
+      sw.checked = !!current.enabled;
+      sw.disabled = switchBusy;
+      if (swText) swText.textContent = current.enabled ? (current.status === "running" ? "隧道已开启" : "隧道已开启（异常）") : "隧道已关闭";
+      if (swWrap) swWrap.classList.toggle("on", !!current.enabled);
     }
   }
 
@@ -334,6 +342,11 @@ magpie.plugin("frptunnel", (ctx) => {
   <header class="frt-top">
     <h1>FRP Tunnel</h1>
     <span id="frtStatusPill" class="frt-status-pill">…</span>
+    <label id="frtSwitchWrap" class="frt-switch" title="隧道总开关：关闭后立即断开公网隧道并保持关闭，重启 magpie 也不会自动开启">
+      <input type="checkbox" id="frtSwitch" aria-label="隧道总开关">
+      <span class="frt-switch-track"><span class="frt-switch-thumb"></span></span>
+      <span id="frtSwitchText" class="frt-switch-text">隧道已关闭</span>
+    </label>
     <span id="frtSub" class="frt-sub"></span>
     <span id="frtMainPill" class="frt-sub"></span>
     <div class="frt-actions">
@@ -416,6 +429,17 @@ magpie.plugin("frptunnel", (ctx) => {
       $id("frtRollback").onclick = async () => { alert(JSON.stringify(await post("/api/frptunnel/rollback"))); await refreshAll(); };
       $id("frtSelfCheck").onclick = async () => window.frptunnelDashboard.renderCheck(await post("/api/frptunnel/selfcheck"));
       $id("frtStop").onclick = async () => { await post("/api/frptunnel/stop"); await loadState(); };
+      const master = $id("frtSwitch");
+      if (master) master.onchange = async () => {
+        const want = master.checked;
+        if (!want && !confirm("关闭后公网隧道会立即断开并保持关闭（重启 magpie 也不会自动开）。确定关闭？")) { master.checked = !master.checked; return; }
+        switchBusy = true; master.disabled = true;
+        try {
+          const r = await post("/api/frptunnel/enabled", { enabled: want });
+          if (r && r.ok === false) alert(r.message || "操作失败");
+        } catch (e) { alert("操作失败: " + e); }
+        finally { switchBusy = false; master.disabled = false; await loadState(); await loadDashboard(); }
+      };
       $id("frtNewKey").onclick = async () => {
         const name = prompt("API key name") || "key";
         const models = (prompt("允许的 models（逗号分隔，* 为全部）", "*") || "*").split(",").map((x) => x.trim()).filter(Boolean);
