@@ -1058,6 +1058,9 @@ func pluginFetch(pp plugin.Provider, account string, req *http.Request) (*http.R
 	if e, _ := ctx.Value(effortKey{}).(string); e != "" {
 		h[strings.ToLower(EffortHeader)] = e
 	}
+	if workBuddyIsClient(pp.ID) {
+		workBuddyClientHeaders(h, req.Header.Get(ConversationHeader))
+	}
 	resp, err := plugin.Fetch(ctx, plugin.FetchRequest{
 		Provider: pp.ID, Account: account, Model: api, NPM: m.NPM, URL: url, Method: req.Method,
 		Headers: h, Body: body, Session: req.Header.Get(ConversationHeader),
