@@ -3,18 +3,21 @@ package cli
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/yetone/magpie/internal/gateway"
+	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/termsafe"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 const quotaUsage = `usage: magpie quota [<provider>…] [--json]
-       magpie quota reset [<codex account>] [--card <n>] [--yes]
+       magpie quota reset [<codex account>|<provider>[/<account>]] [--card <n>] [--yes]
        magpie quota auto-reset [<codex account>] [week|expiring] [on|off]
        magpie quota auto-reset lead [<minutes or hours, like 30m or 3h>|default]
        magpie quota auto-reset days [<least>-<most>, like 0-7|default]
@@ -31,6 +34,9 @@ const quotaUsage = `usage: magpie quota [<provider>…] [--json]
   last answered through the gateway, and last: true on the latest; the gateway answers the same at
   GET http://127.0.0.1:3425/v1/magpie/quotas (on the port in Settings' Gateway address), and to another machine only while magpie is
   shared on the local network, with its key as the API key (Authorization: Bearer or x-api-key)
+  A plugin's card that holds resets of its own (MiniMax's reset cards) says how many
+  too; quota reset minimax-code[/<account>] uses the one that runs out first, asking
+  first in the plugin's words (named or not when Codex isn't signed in).
   A Codex account that holds rate-limit resets says how many; quota reset spends one,
   starting the account's current windows again (the one Codex is signed in to unless
   named): the one that runs out first, or with --card n the nth to run out (2 the
@@ -108,6 +114,11 @@ const quotaUsage = `usage: magpie quota [<provider>…] [--json]
 
 // quotaCmd: magpie quota [<provider>…] [--json]
 func quotaCmd(args []string) error {
+	// what a reading here finds (a refresh, a reset spent) is told to the
+	// magpie serving the gateway, where the account's rests are, before
+	// the command ends (gateway.ToldPath)
+	gateway.TellOwner()
+	defer gateway.ToldOwner(10 * time.Second)
 	if len(args) > 1 && args[1] == "reset" {
 		return quotaResetCmd(args[2:])
 	}
@@ -146,8 +157,9 @@ func quotaCmd(args []string) error {
 		}
 	}
 	// magpie quota is the user asking: read even when allowances are read
-	// only when asked (#1518)
-	ctx, cancel := context.WithTimeout(provider.Asked(context.Background()), 15*time.Second)
+	// only when asked (#1518), and all at once: nothing shows until the last
+	// has answered
+	ctx, cancel := context.WithTimeout(provider.Together(provider.Asked(context.Background())), 15*time.Second)
 	defer cancel()
 	qs := []provider.Quota{}
 	provider.AskClaudeUsage()
@@ -202,10 +214,12 @@ func printQuotas(qs []provider.Quota) {
 			line += "  " + actionsCell(q.Actions)
 		}
 		if q.Error != "" {
-			line += "  " + muted.Render(q.Error)
+			line += "  " + muted.Render(termsafe.Text(q.Error))
 		}
 		line += quotaReadingCell(q.AsOf, q.ReadAt, q.Windows)
-		fmt.Println(line)
+		// a vendor's or plugin's words (a plan, a window's name or text,
+		// a balance) can't drive the terminal; magpie's colours stay
+		fmt.Println(termsafe.Frame(line))
 	}
 	fmt.Println(faint.Render("  % is how much of a window is used · ↻ when it starts again · --json for scripts, or GET /v1/magpie/quotas on the gateway"))
 }
@@ -236,9 +250,12 @@ func resetsCell(r *provider.ResetCredits, agent, user string) string {
 	return cell
 }
 
-// quotaResetCmd: magpie quota reset [<codex account>] [--card <n>] [--yes]
-// — spends one of the account's rate-limit resets, once the user has said
-// so: the one that runs out first, or the nth to run out.
+// quotaResetCmd: magpie quota reset [<codex account>|<provider>[/<account>]]
+// [--card <n>] [--yes] — spends one of the account's rate-limit resets,
+// once the user has said so: the one that runs out first, or the nth to
+// run out. A plugin's card with a reset of its own (its action "reset",
+// MiniMax's 重置卡) is used through its plugin: named by its provider, or
+// on its own when Codex isn't signed in.
 func quotaResetCmd(args []string) error {
 	yes, user, card := false, "", 0
 	for i := 0; i < len(args); i++ {
@@ -270,9 +287,22 @@ func quotaResetCmd(args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(provider.Asked(context.Background()), 20*time.Second)
 	defer cancel()
+	cards := quotaActionCards(ctx)
+	if q, act, err := pluginResetCard(cards, user); err != nil {
+		return err
+	} else if act != nil {
+		if card > 0 {
+			return fmt.Errorf("--card is for Codex's resets; %s uses the one that runs out first", q.Name)
+		}
+		who := q.Name
+		if q.User != "" {
+			who += " · " + q.Shown()
+		}
+		return pressCardAction(q, who, act, yes)
+	}
 	// what the account holds, and whose it is when none was named
 	var held *provider.SubscriptionQuota
-	for _, q := range provider.SubscriptionUsage(ctx) {
+	for _, q := range cards {
 		if q.Provider == "codex" && (user == "" || strings.EqualFold(q.User, user)) {
 			held = &q
 			break
@@ -334,6 +364,54 @@ func quotaResetCmd(args []string) error {
 	return nil
 }
 
+// pluginResetCard is the plugin card whose reset quota reset uses, and
+// that action: the card of the provider named (with its account, when
+// more than one has a reset), or with none named, the only card with a
+// reset when no Codex account is signed in. A nil action is Codex's turn.
+func pluginResetCard(cards []provider.SubscriptionQuota, name string) (provider.SubscriptionQuota, *plugin.UsageAction, error) {
+	id, user, _ := strings.Cut(name, "/")
+	hasReset := func(q provider.SubscriptionQuota) *plugin.UsageAction {
+		for i := range q.Actions {
+			if q.Actions[i].ID == "reset" {
+				return &q.Actions[i]
+			}
+		}
+		return nil
+	}
+	var theirs, with []provider.SubscriptionQuota
+	for _, q := range cards {
+		switch {
+		case name == "" && q.Provider == "codex":
+			return q, nil, nil
+		case name == "" && hasReset(q) != nil:
+			with = append(with, q)
+		case name != "" && q.Provider != "codex" && strings.EqualFold(q.Provider, id) &&
+			(user == "" || strings.EqualFold(q.User, user) || q.Alias != "" && strings.EqualFold(q.Alias, user)):
+			theirs = append(theirs, q)
+			if hasReset(q) != nil {
+				with = append(with, q)
+			}
+		}
+	}
+	if name != "" && len(theirs) == 0 {
+		// a Codex account, or nothing of that name: Codex's own words say which
+		return provider.SubscriptionQuota{}, nil, nil
+	}
+	switch {
+	case len(with) == 1:
+		return with[0], hasReset(with[0]), nil
+	case len(with) > 1:
+		var us []string
+		for _, q := range with {
+			us = append(us, q.Provider+"/"+q.User)
+		}
+		return provider.SubscriptionQuota{}, nil, fmt.Errorf("%d accounts hold resets: name one, %s", len(with), strings.Join(us, " or "))
+	case name != "":
+		return provider.SubscriptionQuota{}, nil, fmt.Errorf("%s holds no reset to use", name)
+	}
+	return provider.SubscriptionQuota{}, nil, nil
+}
+
 // ordinal is n as "1st", "2nd", "3rd", "4th".
 func ordinal(n int) string {
 	suffix := "th"
@@ -384,7 +462,12 @@ func quotaAutoResetCmd(args []string) error {
 		return fmt.Errorf("say on or off: magpie quota auto-reset <account> %s on", when)
 	}
 	if !set && user == "" {
-		on := settings.Load().CodexAutoReset
+		// the accounts there are: one removed isn't listed, its switch
+		// still saved or not (visamzh on X)
+		there := provider.Logins("codex")
+		on := slices.DeleteFunc(slices.Clone(settings.Load().CodexAutoReset), func(u string) bool {
+			return !slices.ContainsFunc(there, func(l provider.Login) bool { return strings.EqualFold(l.User, u) })
+		})
 		if len(on) == 0 {
 			fmt.Println(muted.Render("no ChatGPT account uses a reset by itself ·"), "magpie quota auto-reset <account> on")
 			return nil
@@ -810,6 +893,18 @@ func quotaTitle(q provider.Quota) string {
 	if s := provider.PlanTerm(q.Until, q.Renew); s != "" {
 		t += " · " + s
 	}
+	// a Claude account's sign-in that ends within a week, or has ended
+	// (DIYgod on X), as its row in the app says it
+	if q.SignInEnds != nil && q.Error == "" {
+		switch n := provider.SignInEndDays(*q.SignInEnds, time.Now()); n {
+		case 0:
+			t += " · sign-in ran out"
+		case 1:
+			t += " · sign-in ends in 1 day"
+		default:
+			t += " · sign-in ends in " + strconv.Itoa(n) + " days"
+		}
+	}
 	switch {
 	case q.Alias != "" && q.User != "":
 		t += " · " + q.Alias + " (" + q.User + ")"
@@ -871,7 +966,7 @@ func untold(p provider.Provider) provider.Quota {
 
 // quotaHistoryCmd: magpie quota history [<provider|account>…] [--days <n>] [--json]
 func quotaHistoryCmd(args []string) error {
-	asJSON, days := false, ""
+	asJSON, days, daysSeen := false, "", false
 	var only []string
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
@@ -879,9 +974,9 @@ func quotaHistoryCmd(args []string) error {
 			asJSON = true
 		case a == "--days" && i+1 < len(args):
 			i++
-			days = args[i]
+			days, daysSeen = args[i], true
 		case strings.HasPrefix(a, "--days="):
-			days = strings.TrimPrefix(a, "--days=")
+			days, daysSeen = strings.TrimPrefix(a, "--days="), true
 		case a == "help" || a == "-h" || a == "--help":
 			fmt.Println(quotaUsage)
 			return nil
@@ -891,7 +986,8 @@ func quotaHistoryCmd(args []string) error {
 			only = append(only, strings.ToLower(a))
 		}
 	}
-	if days != "" {
+	// an empty --days= is a mistake, not the default window (#10030)
+	if daysSeen {
 		if n, err := strconv.ParseFloat(days, 64); err != nil || n <= 0 {
 			return fmt.Errorf("--days takes a number of days, such as 1 or 7, not %q", days)
 		}

@@ -11,12 +11,14 @@
 // Instructions page lists them the same way (#4182), the Subagents page
 // as last seen too (chenxiang on Discord: WSL agents take subagents now),
 // and the Hooks page as while the distro runs (#4237). Chromium and
-// WebKit, 1100px and 390px, in en, zh, zh-TW, ja and de. No backend: the
-// API is faked here.
+// WebKit, 1100px and 390px, in en, zh, zh-TW, ja and de. The MCP tab
+// opens on its servers' part (the Library's tabs are in parts). No
+// backend: the API is faked here.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
+const { expectStatus } = require("./reader.cjs");
 const { chromium, webkit } = require("playwright");
 const { strings } = require("./strings.cjs");
 
@@ -115,7 +117,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const state = { servers: [srv("fetch", [CX, PI]), srv("git", ["claude"]), srv("events", [], { transport: "sse", command: "", url: "https://example.invalid/sse" })] };
         const posts = [], errors = [];
         const ctx = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce" });
-        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "mcp"); } catch {} });
+        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "mcp"); localStorage.setItem("magpie.mcpPart", "servers"); } catch {} });
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
         page.setDefaultNavigationTimeout(60000);
@@ -241,10 +243,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // Codex switched on while its distro is stopped: sent, Pi kept on,
         // and the status says when it is written
         await sw("Codex").click();
-        await page.waitForFunction((want) => document.querySelector("#status").textContent === want, asleep).catch(() => {});
+        await expectStatus(page, asleep, { posts });
         assert.deepEqual(posts.map((p) => p.what), ["instructions/save"]);
         assert.deepEqual(posts[0].body, { agents: ["claude", CX, PI] });
-        assert.equal(await page.locator("#status").textContent(), asleep);
         assert.equal(await sw("Codex").getAttribute("aria-checked"), "true");
         // Claude Code switched off: both of the stopped distro's stay on
         await sw("Claude Code").click();

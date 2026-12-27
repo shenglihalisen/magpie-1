@@ -25,6 +25,9 @@
 // menu (modelAPIPick) and its proxy (modelProxyPick), with its tag, and
 // Model settings… on it alone (modelsheet.js).
 
+// proxyName
+import "./signsheets.js";
+
 // the makers, in the order their groups go, by the logo the server names
 const MAKERS = {
   "claude-color": "Anthropic", openai: "OpenAI", "gemini-color": "Google", "deepseek-color": "DeepSeek", xai: "xAI",
@@ -112,7 +115,8 @@ window.modelOrder = function (models, chips) {
     list,
     put(c, m) {
       // The compact badge marks large windows; every known window has a tip
-      if (m.context > 0) c.title = [c.title, t("holds {n} tokens", { n: m.context.toLocaleString(intlLang()) })].filter(Boolean).join("\n");
+      // (the whole window, and the prompt's share when smaller: plugins#2380)
+      if (m.context > 0) c.title = [c.title, windowWords(m.whole || m.context, m.context)].filter(Boolean).join("\n");
       const k = key(m);
       if (many && k !== last) chips.append(el("div", "mmaker", k === "\0" ? t(ROUTING_GROUPS) : k[0] === "\x01" ? k.slice(1) : k ? t(MAKERS[k]) : t("Other")));
       last = k;
@@ -213,9 +217,15 @@ window.agentGroups = function (models, maker, ordered) {
 
 // modelActs: a model chip's right-click items after Copy model ID, which
 // the editor's menu takes from here as it opens (it weighs nothing on the
-// core): the API it is asked on, its image input, its kind, and its proxy.
+// core): its full id, the API it is asked on, its image input, its kind,
+// and its proxy.
 window.modelActs = function (c, p, id, { apis, apiNow, draw, setImages }) {
   const acts = [], decides = decidesModel(p, id), m = p.models.find((x) => x.id === id) || {};
+  // the id the gateway takes for it, its provider's id before it, for an
+  // agent or app that asks magpie by provider/model (ywxzm03 on X, #9993)
+  const full = p.id + "/" + id;
+  acts.push({ name: "Copy full ID", icon: COPY_ICON, tip: full, run: () => copy(full, full, null, t("Full ID {model} copied", { model: full })) });
+  if (groupsOn()) acts.push(groupAct(c, p, id, draw));
   if (apis.length && (!decides || apiNow(id) === "decide")) {
     const now = apiNow(id);
     acts.push({ name: now ? t("Asked on {api}…", { api: apiLabel(now) }) : t("Asked on: Auto…"), icon: "M2.5 5h11M2.5 11h11M10.5 2.5 13.5 5l-3 2.5M5.5 8.5 2.5 11l3 2.5", tip: t("Pick the API this model is asked on"), run: () => modelAPIPick(c, p, id, apis, apiNow, draw) });
@@ -232,6 +242,46 @@ window.modelActs = function (c, p, id, { apis, apiNow, draw, setImages }) {
   acts.push({ name: "Model settings…", icon: "M2.5 4.5h11M2.5 11.5h11M5.5 2.5v4M10.5 9.5v4", run: () => editorModels.open(c, id).catch(statusErr) });
   return acts;
 };
+
+// groupAct: a model chip's Add to routing group… (Echio233 on X: from the
+// provider's list, rather than finding the model again in Routing's
+// picker). It lists the routing groups of the user's that can take the
+// model (routingGroupsFor, the Routing page's own reading), those that
+// have it ticked and off; a pick saves that group as Routing saves an
+// added model (routingAddMember), and New routing group… opens Routing's
+// editor with it, as Make a routing group of it does. Off while Routing
+// or its groups are switched off (Plugins › Built-in).
+const GROUP_ICON = "M2.5 2.5h4v4h-4zM9.5 2.5h4v4h-4zM2.5 9.5h4v4h-4zM11.5 9.5v4M9.5 11.5h4";
+const groupsOn = () => !!window.routingAddMember && !featuresOff.has("routing") && !featuresOff.has("groups");
+function groupAct(c, p, id, draw) {
+  const full = p.id + "/" + id;
+  return { name: "Add to routing group…", icon: GROUP_ICON, run: () => addToGroup(c, p, id, full, draw).catch(statusErr) };
+}
+async function addToGroup(c, p, id, full, draw) {
+  const got = await window.routingGroupsFor(full);
+  if (!got) return status(t("Couldn't read the routing groups"), "err");
+  if (!got.offered) return status(t("Pick {model} and save first, then add it to a routing group", { model: id }), "warn");
+  const NEW = "\x01new";
+  const opts = [...got.groups.map((g) => ({ v: g.id, name: g.name, literalName: true, ticked: g.has, off: g.has })),
+    { v: NEW, name: "New routing group…" }];
+  // anchored on the chip whose menu it came from, as Asked on… is
+  if (!c.isConnected) return;
+  openProtoMenu(c, opts, null, async (v, ev) => {
+    if (v === NEW) {
+      if (mode !== "window") api("window/main?view=groups&newgroup=" + encodeURIComponent(full), {}).catch(statusErr);
+      else window.newGroupWith?.(full, "", ev);
+      return;
+    }
+    const g = got.groups.find((x) => x.id === v);
+    if (!g || g.has) return;
+    if (!(await window.routingAddMember(v, full, t("{model} added to {group}", { model: id, group: g.name })))) return;
+    // the editor's own word on groups (In no routing group…) until the
+    // providers are read again
+    const gs = (p.groups ||= {})[id] ||= [];
+    if (!gs.includes("group/" + v)) gs.push("group/" + v);
+    draw();
+  }, "Add to routing group", "model-group-menu");
+}
 
 // modelProxyPick: the way one model's requests go out (rigentei on X: a
 // vendor's model only some regions are served), over its provider's:
@@ -273,11 +323,44 @@ window.modelProxyTag = function (c, p, id) {
   c.append(tag);
 };
 
+// mediaActs: a media chip's right-click, as a chat model's has its
+// (JonahFu on X: an embedding, rerank, audio or image model had none, to
+// test it or copy its id). Test where the provider's test asks that kind
+// as the gateway does (provider.tiny: an image drawn, a text embedded or
+// ranked, on a provider not an account); a video or audio model has no
+// such test, so none is offered. What an image or video model makes,
+// where the provider lets the user say (kindAct).
+function mediaActs(c, p, id, kind, tag) {
+  const acts = [], ed = editorModels?.of === p.id && editorModels.chips?.isConnected && editorModels;
+  if (ed?.test && (kind === "image" || (kind === "embedding" || kind === "rerank") && !p.account)) {
+    acts.push(ed.noTest ? { name: "Test this model", icon: PLAY_ICON, off: true, why: ed.noTest, run() {} } : { name: "Test this model", icon: PLAY_ICON, run: () => ed.test(id) });
+  }
+  acts.push({ name: "Copy model ID", icon: COPY_ICON, tip: id, run: () => copy(id, id, null, t("Model ID {model} copied", { model: id })) });
+  // it joins a group as a chat model does: Routing's Add a model offers
+  // it beside them (cheez_ai on X). A Decisions model's kind is asked by
+  // no group
+  if (kind !== "decision" && groupsOn()) acts.push(groupAct(c, p, id, () => ed?.draw?.()));
+  if (tag) acts.push(kindAct(c, p, id, tag));
+  return acts;
+}
+
+// mediaRows: a provider editor's Image models and Video models rows, the
+// ones of it there are (axelburks on Discord for video), here with
+// mediaChips rather than in the core
+window.mediaRows = function (p) {
+  const rows = [];
+  if (p?.drawIds?.length) rows.push(...field(t("Image models"), mediaChips("mchips drawers", p.drawIds, "hiddenDrawers", p, p.drawNames, "image"), p.drawPicks ? t("ChatGPT's image backend picks the GPT Image version itself and doesn't say which; to choose one, use an OpenAI API key") : t("Settings › Models › Images lists the ticked ones. Agents don't chat with these, so they aren't among its models.")));
+  if (p?.filmIds?.length) rows.push(...field(t("Video models"), mediaChips("mchips videomakers", p.filmIds, "hiddenVideomakers", p, p.filmNames, "video"), t("Only the ticked ones are offered when making a video. Agents don't chat with these, so they aren't among its models.")));
+  return rows;
+};
+
 // mediaChips: a provider editor's image or video models (drawIds,
 // filmIds), each ticked to be offered, a click unticking it into
-// draft[key] (hiddenDrawers, hiddenVideomakers). Here rather than in the
+// draft[key] (hiddenDrawers, hiddenVideomakers, hiddenApiModels), its
+// right-click mediaActs (kind: image, video, embedding, rerank,
+// transcription or speech). Here rather than in the
 // core: the editor waits for this file (advMod), as for its models' order.
-window.mediaChips = function (cls, ids, key, p, names) {
+window.mediaChips = function (cls, ids, key, p, names, kind) {
   const chips = el("div", cls);
   draft[key] ||= [...(p[key] || [])];
   const shows = [];
@@ -297,16 +380,14 @@ window.mediaChips = function (cls, ids, key, p, names) {
     // its right-click says what it makes, as a chat model's does: a
     // video model its id doesn't name sat among the image models with
     // no way to move it (iceloon on X)
-    if (p.marksKinds) {
-      const tag = () => kindTag(c, modelKindNow(p, id));
-      tag();
-      c.oncontextmenu = (e) => {
-        e.preventDefault();
-        const again = agentMenu?.anchor === c || protoMenu?.anchor === c;
-        closeAgentMenu(); closeProtoMenu();
-        again || openRowMenu(c, [kindAct(c, p, id, tag)], { x: e.clientX, y: e.clientY });
-      };
-    }
+    const tag = p.marksKinds && (() => kindTag(c, modelKindNow(p, id)));
+    if (tag) tag();
+    c.oncontextmenu = (e) => {
+      e.preventDefault();
+      const again = agentMenu?.anchor === c || protoMenu?.anchor === c;
+      closeAgentMenu(); closeProtoMenu();
+      again || openRowMenu(c, mediaActs(c, p, id, kind, tag), { x: e.clientX, y: e.clientY });
+    };
     chips.append(c);
   }
   if (ids.length < 2) return chips;
@@ -324,3 +405,30 @@ window.mediaChips = function (cls, ids, key, p, names) {
   box.append(bulk, chips);
   return box;
 };
+
+// mediaHidden: what an editor's Save sends of the models unticked in
+// mediaChips, each kind as the draft holds it. Here, with mediaChips,
+// rather than spelled out in each of the core's two save bodies; and
+// the Decisions models added by hand (retrievalrows.js)
+window.mediaHidden = (d) => ({ hiddenDrawers: d.hiddenDrawers, hiddenVideomakers: d.hiddenVideomakers, hiddenApiModels: d.hiddenApiModels, decisionIds: d.decisionIds });
+
+// the status said once a kind is staged (kindAct)
+const KIND_SAVED = { image: "{model} draws images once saved", video: "{model} makes videos once saved", speech: "{model} speaks once saved", transcription: "{model} transcribes once saved" };
+
+// kindAct: the right-click menu's Makes… for p's model id, staged in
+// draft.modelPrefs; redraw shows what was staged
+function kindAct(c, p, id, redraw) {
+  const k = modelKindNow(p, id);
+  return { name: k ? t("Makes: {kind}…", { kind: t(KIND_NAMES[k]) }) : t("Makes: Auto…"), icon: "M2.5 4h11v8h-11zM6.5 6.25v3.5L9.5 8z", tip: t("Say what this model makes, when the provider's model list doesn't"), run: () => openProtoMenu(c, [{ v: "", name: "Auto", note: "As its vendor's model list and its name say" },
+    { v: "image", name: "Image model", note: "Draws at the provider's images API (/images/generations), listed under Image generation" },
+    { v: "video", name: "Video model", note: "Makes videos at the provider's videos API (POST /videos, then GET /videos/<id>)" },
+    { v: "speech", name: "Speech model", note: "Speaks at the provider's /audio/speech API, listed under Text to speech" },
+    { v: "transcription", name: "Transcription model", note: "Transcribes at the provider's /audio/transcriptions API, listed under Speech to text" }], k, (v) => {
+    if (v == k) return;
+    const P = draft.modelPrefs ||= {}, x = P[id] ||= {};
+    if (v == savedModelKind(p, id)) delete x.kind; else x.kind = v;
+    if (!Object.keys(x).length) delete P[id];
+    redraw();
+    status(t(KIND_SAVED[v] || "{model} makes what its vendor's list says once saved", { model: id }), "ok");
+  }, "What this model makes", "model-kind-menu") };
+}

@@ -38,8 +38,9 @@ const groups = () => ({
 });
 // the order a rule reads, as the editor draws its conditions
 const ORDER = ["intent", "tokens", "images", "effort", "compact", "agents", "folders", "exceptFolders", "time"];
-// the conditions a rule may ask besides (aipha2025 on X), which the + still offers
-const BESIDES = ["subagent", "message", "system", "last"];
+// the conditions a rule may ask besides (aipha2025 on X; refused,
+// FremontDango on Discord), which the + still offers
+const BESIDES = ["subagent", "refused", "message", "system", "last"];
 
 const words = {
   en: { edit: "Edit", save: "Save", image: "has an image", down: "Move down" },
@@ -63,6 +64,8 @@ function serve(lang, posts) {
     }
     if (url.pathname === "/api/gateway/history") return json({ cut: false, days: [], routes: [] });
     if (url.pathname === "/api/groups") return json(groups());
+    // the editor's dry plan of where requests would go: a read, not a save
+    if (url.pathname === "/api/groups/plan") return json({});
     if (url.pathname.startsWith("/api/groups/")) {
       posts.push({ path: url.pathname, body: JSON.parse(r.request().postData() || "{}") });
       return json(groups());

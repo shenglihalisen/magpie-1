@@ -33,6 +33,7 @@ import (
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/uncpath"
 )
 
 // Folder is where images go in the project when no path is given, and
@@ -116,6 +117,17 @@ var schema = map[string]any{
 	},
 }
 
+// instructions is what the server says of itself. An agent that defers a
+// server's tools (Codex 0.180) lists only its name and the first line of
+// this, cut at 250 characters, until the model looks the tool up: with
+// none, "- mcp__magpie_image" was all a model was told, beside Codex's own
+// imagegen skill, which has it say images can't be made when Codex offers
+// no image tool of its own, as on a Free ChatGPT account (xiaoxiaofeihh on
+// X). It leaves an agent's own image tool first: a picture made here costs
+// what the model set in magpie charges.
+const instructions = "Generate and edit images with " + tool + ", and make short videos with " + videoTool + ". " +
+	"Call it when the user asks for an image, photo, illustration, icon or video and you have no built-in tool for it, or when they ask for this one."
+
 type rpc struct {
 	ID     json.RawMessage `json:"id,omitempty"`
 	Method string          `json:"method,omitempty"`
@@ -139,6 +151,9 @@ type server struct {
 	jobs     map[string]*job
 	nextJob  int
 	running  sync.WaitGroup
+	// wd is the folder it was started in, where an agent's image goes
+	// when the agent names no folder ("" for the process's)
+	wd string
 }
 
 // caller is who a tool call is made for: the agent that started this
@@ -199,8 +214,15 @@ func (s *server) startAs(id, tool string, run func(*job) (string, error)) (*job,
 	s.running.Add(1)
 	go func() {
 		defer s.running.Done()
+		defer close(j.done)
+		// a fault in one drawing ends that drawing, not the server, nor
+		// the app it may run in (Serve)
+		defer func() {
+			if p := recover(); p != nil {
+				j.text, j.err = "", fmt.Errorf("magpie: %v", p)
+			}
+		}()
 		j.text, j.err = run(j)
-		close(j.done)
 	}()
 	return j, true
 }
@@ -269,12 +291,20 @@ func Run(args []string) error {
 		}
 		wsl = w
 	}
+	wd, _ := os.Getwd()
+	return Serve(os.Stdin, os.Stdout, wd)
+}
+
+// Serve is `magpie mcp image` without options on in and out, as if
+// started in wd, until in ends: what magpie's own MCP router runs in its
+// own process (library's dialStdio).
+func Serve(in io.Reader, out io.Writer, wd string) error {
 	base := strings.TrimRight(os.Getenv("MAGPIE_GATEWAY"), "/")
 	if base == "" {
 		base = gateway.URL()
 	}
-	s := &server{gateway: base, client: &http.Client{Timeout: callLongest()}, enc: json.NewEncoder(os.Stdout), agent: gateway.DrawAgent, pending: map[string]chan rpc{}}
-	err := s.serve(os.Stdin)
+	s := &server{gateway: base, client: &http.Client{Timeout: callLongest()}, enc: json.NewEncoder(out), agent: gateway.DrawAgent, pending: map[string]chan rpc{}, wd: wd}
+	err := s.serve(in)
 	// what is still being made is saved, though the agent has gone
 	done := make(chan struct{})
 	go func() { s.running.Wait(); close(done) }()
@@ -324,6 +354,13 @@ func (s *server) serve(r io.Reader) error {
 }
 
 func (s *server) handle(req rpc) {
+	// a fault in one call answers that call, and ends neither the server
+	// nor the app it may run in (Serve)
+	defer func() {
+		if p := recover(); p != nil {
+			s.send(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32603, "message": fmt.Sprintf("magpie: %v", p)}})
+		}
+	}()
 	var result any
 	var rpcErr any
 	began := time.Now()
@@ -356,6 +393,7 @@ func (s *server) handle(req rpc) {
 			"protocolVersion": "2025-06-18",
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]any{"name": "magpie-image", "version": "1"},
+			"instructions":    instructions,
 		}
 	case "ping":
 		result = map[string]any{}
@@ -470,6 +508,7 @@ func (s *server) report(c gateway.MCPCalled) {
 	s.running.Add(1)
 	go func() {
 		defer s.running.Done()
+		defer func() { recover() }()
 		s.ask(gateway.MCPCalledMethod, c)
 	}()
 }
@@ -580,6 +619,7 @@ func (s *server) generate(raw json.RawMessage, used *string, c caller) (string, 
 	// that can't be had is answered by where the vendor keeps it, beside
 	// those saved (#1576)
 	var saved, revised, lost, pixels []string
+	var fetched gateway.AnswerImages
 	for i, d := range out.Data {
 		img, mt := []byte(nil), d.Mime
 		switch {
@@ -590,7 +630,7 @@ func (s *server) generate(raw json.RawMessage, used *string, c caller) (string, 
 			}
 			out.Data[i].B64 = ""
 		case d.URL != "":
-			if img, mt, err = gateway.FetchImage(context.Background(), gateway.PublicClient(), d.URL); err != nil {
+			if img, mt, err = fetched.Fetch(context.Background(), gateway.PublicClient(), d.URL); err != nil {
 				lost = append(lost, fmt.Sprintf("image %d was drawn but couldn't be downloaded (%v); the vendor keeps it at %s for a while: download it from there", i+1, err, d.URL))
 				continue
 			}
@@ -655,7 +695,9 @@ func (s *server) project(c caller) string {
 	}
 	var dir string
 	if !c.hub {
-		dir, _ = os.Getwd()
+		if dir = s.wd; dir == "" {
+			dir, _ = os.Getwd()
+		}
 	}
 	if wsl != nil && wsl.home != "" {
 		if d := wsl.shown(dir); d == "" || d == "/" || strings.TrimSuffix(d, "/") == strings.TrimSuffix(wsl.home, "/") {
@@ -748,6 +790,9 @@ func reference(project, ref string) (string, error) {
 	if wsl != nil {
 		path = wsl.local(path)
 	}
+	if why := uncpath.Refusal(path); why != "" {
+		return "", errors.New("reference image: magpie " + why)
+	}
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(project, path)
 	}
@@ -784,6 +829,9 @@ func target(project, path, prompt, ext string, i, n int) (string, error) {
 		p := path
 		if wsl != nil {
 			p = wsl.local(p)
+		}
+		if why := uncpath.Refusal(p); why != "" {
+			return "", errors.New("magpie " + why)
 		}
 		if strings.HasPrefix(p, "~/") {
 			home, _ := os.UserHomeDir()

@@ -372,21 +372,25 @@ func spawnChoices(r *http.Request, lead string, codexPath bool) []spawnChoice {
 		// taken out of its list on the Agents page
 		hidden := provider.CodexNativeHidden()
 		// and those the codex provider's picks leave out, every one under
-		// Usage only (#2530), as codexModels leaves them out of its list
+		// Usage only (#2530), as codexModels leaves them out of its list,
+		// and with Show Codex's own models off those codexMerged leaves
+		// out of Codex's picker (#8969)
 		keep, narrowed := provider.CodexNativePicked()
+		leftOut := provider.CodexOwnLeftOut(codexModelNow())
 		type own struct {
 			spawnChoice
 			at int
 		}
 		var owns []own
-		cached := codexcat.CacheEntries()
+		cached := codexcat.CacheListings()
+		// a hidden one the user typed in is in its list, as codexMerged
+		// has it
+		see := codexVisibility(true)
 		for slug, e := range cached {
-			if v, _ := e["visibility"].(string); v != "list" || hidden[slug] || narrowed && !keep[slug] {
+			if see(slug, e.Visibility) != "list" || hidden[slug] || narrowed && !keep[slug] || leftOut != nil && leftOut(slug) {
 				continue
 			}
-			name, _ := e["display_name"].(string)
-			at, _ := e["priority"].(float64)
-			owns = append(owns, own{spawnChoice{slug, name}, int(at)})
+			owns = append(owns, own{spawnChoice{slug, e.Name}, e.Priority})
 		}
 		slices.SortFunc(owns, func(a, b own) int { return cmp.Or(a.at-b.at, strings.Compare(a.slug, b.slug)) })
 		for _, o := range owns {
@@ -407,11 +411,17 @@ func spawnChoices(r *http.Request, lead string, codexPath bool) []spawnChoice {
 		return out
 	}
 	shown, _ := provider.CatalogFor("codex")
-	for _, m := range provider.CodexCatalog(keyListed(r, shown, provider.ModelOff("codex"))) {
+	for _, m := range provider.CodexCatalog(keyListed(r, "codex", shown, provider.ModelOff("codex"))) {
 		if sealed && !provider.CodexAccountModel(m.ID) {
 			continue
 		}
-		out = append(out, spawnChoice{m.ID, m.Name})
+		// a routing group with the user's note on it after its name, as
+		// Codex's own lines give its catalog's description (madeEntry)
+		name := m.Name
+		if m.Note != "" {
+			name += " · " + m.Note
+		}
+		out = append(out, spawnChoice{m.ID, name})
 	}
 	return out
 }

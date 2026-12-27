@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/access"
-	"github.com/yetone/magpie/internal/provider"
 )
 
 // ox0pine on X: a gateway key held to one provider sometimes hung in
@@ -39,11 +38,12 @@ func TestKeySlotAndNearCapTurnNeverWaitOnEachOther(t *testing.T) {
 			n := asked
 			mu.Unlock()
 			if n == 1 {
-				// the first try: overloaded, asked again after the pause,
-				// the second turn sent meanwhile
+				// the first try: a passing 500, asked again after the
+				// pause, the second turn sent meanwhile (not an
+				// overload, which rests 30 pauses: restOverload)
 				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(503)
-				io.WriteString(w, overloadedStatus)
+				w.WriteHeader(500)
+				io.WriteString(w, `{"error":{"message":"An error occurred while processing your request.","type":"server_error"}}`)
 				return
 			}
 			io.WriteString(w, sse(
@@ -61,9 +61,7 @@ func TestKeySlotAndNearCapTurnNeverWaitOnEachOther(t *testing.T) {
 		}
 	}))
 	t.Cleanup(up.Close)
-	was := provider.CodexBase
-	provider.CodexBase = up.URL + "/backend-api/codex"
-	t.Cleanup(func() { provider.CodexBase = was })
+	codexBaseIs(t, up.URL+"/backend-api/codex")
 	nearCapAccounts(t, 90, 89)
 	pause := retryPause
 	retryPause = 300 * time.Millisecond

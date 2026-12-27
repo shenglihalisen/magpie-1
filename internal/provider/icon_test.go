@@ -10,11 +10,17 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/yetone/magpie/internal/clientapp"
+	"github.com/yetone/magpie/internal/netguard"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 func TestStoreIcon(t *testing.T) {
@@ -299,6 +305,141 @@ func TestGuardClientThroughLocalProxy(t *testing.T) {
 	}
 }
 
+// standInNames answers for the resolver in this test: names' addresses, an
+// address for itself, an error for any other. It returns the names looked up.
+func standInNames(t *testing.T, names map[string]string) func() []string {
+	t.Helper()
+	var mu sync.Mutex
+	var looked []string
+	was := iconLookup
+	iconLookup = func(_ context.Context, host string) ([]net.IPAddr, error) {
+		if ip := net.ParseIP(host); ip != nil {
+			return []net.IPAddr{{IP: ip}}, nil
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		looked = append(looked, host)
+		if a := names[host]; a != "" {
+			return []net.IPAddr{{IP: net.ParseIP(a)}}, nil
+		}
+		return nil, errorf("no such host for the test: %s", host)
+	}
+	t.Cleanup(func() { iconLookup = was })
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(looked)
+	}
+}
+
+// baseTransport has guardClient start from tr in this test.
+func baseTransport(t *testing.T, tr *http.Transport) {
+	t.Helper()
+	was := http.DefaultTransport
+	http.DefaultTransport = tr
+	t.Cleanup(func() { http.DefaultTransport = was })
+}
+
+func TestPublicName(t *testing.T) {
+	for host, public := range map[string]bool{
+		"example.com": true, "MCP.Example.co.uk": true, "example.com.": true, "x.vercel.app": true, "d1.cloudfront.net": true,
+		"my_site.example.com": true, "中国.cn": true, "例子.中国": true,
+		"8.8.8.8": true, "10.0.0.7": true, "fe80::1": true, // an address is judged where it is dialed
+		"": false, "nas": false, "nas.": false, "localhost": false, "nas.local": false, "NAS.Local": false, "nas.lan": false,
+		"mcp.corp.internal": false, "gpu.home": false, "printer.home.arpa": false, "x.test": false,
+	} {
+		if err := publicName(host); (err == nil) != public {
+			t.Errorf("publicName(%q) = %v, want public %v", host, err, public)
+		}
+	}
+}
+
+// A redirect is held to what the first address is (normalcoder_'s MCP
+// icons ask sites on their own): one to this computer, the network, or a
+// public name that leads there is never followed, neither by the proxy,
+// which would resolve the name itself, nor by magpie's own connection. A
+// name that isn't the public DNS's isn't even looked up.
+func TestGuardClientRedirects(t *testing.T) {
+	names := map[string]string{
+		"site.example.com": "93.184.216.34", "cdn.example.net": "93.184.216.34", "x.vercel.app": "93.184.216.34",
+		"inside.example.com": "10.0.0.7", "link.example.com": "169.254.10.1", "here.example.com": "127.0.0.1", "v6.example.com": "fd00::7",
+		// what a fake-IP resolver answers for any name
+		"nas": "198.18.0.5", "nas.lan": "198.18.0.6", "nas.local": "198.18.0.7", "mcp.corp.internal": "198.18.0.8",
+	}
+	var mu sync.Mutex
+	var asked []string
+	// it stands for the proxy and for every site
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		asked = append(asked, r.Host)
+		mu.Unlock()
+		if to := r.URL.Query().Get("to"); r.Host == "site.example.com" && to != "" {
+			http.Redirect(rw, r, to, http.StatusFound)
+			return
+		}
+		rw.Write([]byte("icon"))
+	}))
+	defer srv.Close()
+	here := srv.Listener.Addr().String()
+	pu, _ := url.Parse(srv.URL)
+	// nothing leaves this computer: every dial below ends at srv
+	t.Cleanup(netguard.Hold(func(addr string) error {
+		if addr == here || strings.HasPrefix(addr, "93.184.216.34:") || strings.HasPrefix(addr, "198.18.") {
+			return nil
+		}
+		return errorf("dialed %s", addr)
+	}))
+	for _, by := range []string{"a proxy", "itself"} {
+		tr := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, here)
+		}}
+		if by == "a proxy" {
+			tr.Proxy = http.ProxyURL(pu)
+		}
+		baseTransport(t, tr)
+		looked := standInNames(t, names)
+		// who was asked for the site's page and what it redirects to
+		get := func(to string) ([]string, error) {
+			mu.Lock()
+			asked = nil
+			mu.Unlock()
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://site.example.com/?to="+url.QueryEscape(to), nil)
+			res, err := guardClient().Do(req)
+			if err == nil {
+				res.Body.Close()
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(asked), err
+		}
+		for _, to := range []string{"http://cdn.example.net/x.png", "http://x.vercel.app/x.png", "http://93.184.216.34/x.png"} {
+			if asked, err := get(to); err != nil || len(asked) != 2 {
+				t.Errorf("by %s, a redirect to %s: %v, asked %v", by, to, err, asked)
+			}
+		}
+		for _, to := range []string{
+			"http://nas/x.png", "http://nas.lan/x.png", "http://nas.local/x.png", "http://mcp.corp.internal/x.png", "http://localhost:3000/x.png",
+			"http://127.0.0.1:3000/x.png", "http://[::1]/x.png", "http://10.0.0.7/x.png", "http://192.168.1.10/x.png", "http://[fd00::7]/x.png",
+			"http://169.254.169.254/latest/meta-data", "http://[fe80::1]/x.png",
+			"http://inside.example.com/x.png", "http://link.example.com/x.png", "http://here.example.com/x.png", "http://v6.example.com/x.png",
+		} {
+			asked, err := get(to)
+			if err == nil || !strings.Contains(err.Error(), "not public") && !strings.Contains(err.Error(), "not a public one") {
+				t.Errorf("by %s, a redirect to %s: %v", by, to, err)
+			}
+			if len(asked) != 1 || asked[0] != "site.example.com" {
+				t.Errorf("by %s, a redirect to %s: asked %v", by, to, asked)
+			}
+		}
+		for _, name := range looked() {
+			if publicName(name) != nil {
+				t.Errorf("by %s, %s was looked up", by, name)
+			}
+		}
+	}
+}
+
 // A fetch's client is that fetch's alone: the connection it made, left in
 // the transport's pool, is dropped by nobody else (#4824). The fetch
 // ends, the connection goes.
@@ -331,5 +472,111 @@ func TestFetchIconLeavesNoIdleConnection(t *testing.T) {
 	}
 	if closed.Load() == 0 {
 		t.Fatal("the fetch's connection is still idle: its pool was not closed")
+	}
+}
+
+// A picture a client the user named on the Requests page shows
+// (settings.ClientLooks) is kept when the icons no provider has are
+// removed, beside one nothing shows, which goes; and settings that can't
+// be read are unknown, so nothing is removed then.
+func TestPruneIconsKeepsClientIcons(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+
+	shown, err := StoreIcon([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-shown"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stray, err := StoreIcon([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-stray"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	at := func(ref string) string { return IconFile(strings.TrimPrefix(ref, "file:")) }
+	age := func() {
+		for _, ref := range []string{shown, stray} {
+			os.Chtimes(at(ref), old, old)
+		}
+	}
+	s := settings.Load()
+	s.ClientLooks = map[string]settings.ClientLook{"extension-bpoadfkc": {Name: "Translator", Icon: shown}}
+	if err := settings.Save(s); err != nil {
+		t.Fatal(err)
+	}
+
+	// unreadable settings: nothing is known to be unused
+	raw, err := os.ReadFile(settings.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(settings.Path()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(settings.Path(), 0o755); err != nil { // there, but can't be read as a file
+		t.Fatal(err)
+	}
+	age()
+	pruneIcons(file{})
+	for _, ref := range []string{shown, stray} {
+		if _, err := os.Stat(at(ref)); err != nil {
+			t.Errorf("%s removed while the settings couldn't be read", ref)
+		}
+	}
+	if err := os.Remove(settings.Path()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(settings.Path(), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	age()
+	pruneIcons(file{})
+	if _, err := os.Stat(at(shown)); err != nil {
+		t.Errorf("the client's icon was removed: %v", err)
+	}
+	if _, err := os.Stat(at(stray)); err == nil {
+		t.Error("an icon nothing shows was kept")
+	}
+
+	// an app's icon found holding a caller's connection is the client's
+	// until the user gives one (clientapp.Found)
+	var found string
+	clientapp.Remember("Cherry-Studio", clientapp.App{Name: "Cherry Studio", Icon: []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-found")}, func(b []byte) (string, error) {
+		ref, err := StoreIcon(b)
+		found = ref
+		return ref, err
+	})
+	if found == "" || clientapp.Found()["Cherry-Studio"].Icon != found {
+		t.Fatalf("found app's icon not kept: %q, %v", found, clientapp.Found())
+	}
+	os.Chtimes(at(found), old, old)
+	pruneIcons(file{})
+	if _, err := os.Stat(at(found)); err != nil {
+		t.Errorf("a found app's icon was removed: %v", err)
+	}
+
+	// found apps that can't be read: nothing is known to be unused
+	apps := filepath.Join(filepath.Dir(settings.Path()), "client-apps.json")
+	kept, err := os.ReadFile(apps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(apps, kept[:len(kept)/2], 0o600); err != nil { // half-written
+		t.Fatal(err)
+	}
+	stray, err = StoreIcon([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-stray"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Chtimes(at(found), old, old)
+	os.Chtimes(at(stray), old, old)
+	pruneIcons(file{})
+	for _, ref := range []string{found, stray} {
+		if _, err := os.Stat(at(ref)); err != nil {
+			t.Errorf("%s removed while the found apps couldn't be read", ref)
+		}
 	}
 }

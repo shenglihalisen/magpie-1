@@ -11,6 +11,22 @@
 // runs (SearXNG). They are set on their own; one magpie refuses is said in
 // the row, what was typed kept.
 let searchDraft = { vendor: "tavily", key: "", url: "", err: "" };
+// Tavily's search depth modes (#10799): "auto" sets auto_parameters: true
+// without search_depth so Tavily chooses depth, topic and time range per
+// query; the others send that search_depth ("basic" is the default).
+const TAVILY_DEPTHS = [
+  { v: "basic", name: "Basic", note: "1 credit, balanced (default)" },
+  { v: "auto", name: "Auto", note: "auto_parameters: Tavily picks depth, topic and time range" },
+  { v: "advanced", name: "Advanced", note: "2 credits, deeper snippets" },
+  { v: "fast", name: "Fast", note: "1 credit, lower latency" },
+  { v: "ultra-fast", name: "Ultra-fast", note: "1 credit, lowest latency" },
+];
+// a search API's name: one whose plugin isn't on now (switched off,
+// removed or withdrawn) is no vendor listed, and is named for its plugin's
+// provider as the Add sheet names it, never by its id (Guanran928 on X)
+function searchAPIName(s, a) {
+  return (s.searchVendors || []).some((v) => v.id === a.vendor) ? a.name : subNames([a.name]);
+}
 function renderSearch(s, keep) {
   const box = $("#searchList");
   box.replaceChildren();
@@ -34,6 +50,7 @@ function renderSearch(s, keep) {
     .then((ns) => { prefs = ns; searchDraft.err = ""; done?.(); renderSettings(); status(t("Saved"), "ok", 1500); })
     .catch((e) => { searchDraft.err = e.message; status(e.message, "err"); renderSettings(); });
   const vendors = s.searchVendors || [];
+  const nameOf = (a) => searchAPIName(s, a);
   const d = searchDraft;
   if (!vendors.some((v) => v.id === d.vendor)) d.vendor = vendors[0]?.id || "";
   const vendor = () => vendors.find((v) => v.id === d.vendor) || {};
@@ -51,7 +68,9 @@ function renderSearch(s, keep) {
   url.className = "words search-url";
   key.setAttribute("aria-label", t("API key"));
   const get = el("button", "link", t("Get a key ↗"));
-  get.onclick = () => vendor().keysURL && api("open", { url: vendor().keysURL });
+  // a plugin's search API names its own keys page: opened only once the
+  // reader has seen its host (openKeysPage)
+  get.onclick = () => vendor().keysURL && openKeysPage(vendor().keysURL);
   // a plugin's API that signs in as the plugin's provider takes no key: its
   // accounts are the provider's, on Providers
   const signs = el("span", "search-signs");
@@ -125,14 +144,39 @@ function renderSearch(s, keep) {
       : !auth.on ? t("No account of {name} is on", { name: auth.name })
       : t("Signed in to {name} · accounts on: {n}", { name: auth.name, n: auth.on });
     // its keys are listed under it, each with its own Show and Copy
-    const what = [signedIn || (a.ready ? "" : t("needs its key")), a.url].filter(Boolean).join(" · ");
-    const tools = [x];
+    const what = a.gone ? t("Not available: its plugin is off or not installed")
+      : [signedIn || (a.ready ? "" : t("needs its key")), a.url].filter(Boolean).join(" · ");
+    // Test asks it for one real search, alone, so the user sees it works;
+    // a search costs what it costs, so only a press asks
+    const test = el("button", "text search-test");
+    test.type = "button";
+    test.onclick = () => searchTest(a.vendor);
+    // nothing asks one whose plugin is gone, so it has no Test
+    const tools = a.gone ? [x] : [test, x];
+    if (a.vendor === "tavily" && !a.gone) {
+      const cur = a.depth || "basic";
+      const opt = TAVILY_DEPTHS.find((o) => o.v === cur) || TAVILY_DEPTHS[0];
+      const depth = el("button", "proto pick search-depth" + (a.depth ? " set" : ""));
+      depth.type = "button";
+      menuOpener(depth);
+      depth.setAttribute("aria-label", t("Search depth"));
+      depth.title = t("Search depth");
+      depth.append(el("span", "", t("Depth: {depth}", { depth: t(opt.name) })), svg(CHEV, 11, 1.6));
+      depth.onclick = (e) => {
+        e.stopPropagation();
+        if (depth.classList.contains("open")) return closeProtoMenu();
+        openProtoMenu(depth, TAVILY_DEPTHS, cur,
+          (v) => { if (v !== cur) set({ vendor: a.vendor, depth: v }); },
+          "Search depth", "search-depth-menu", "right");
+      };
+      tools.unshift(depth);
+    }
     // switched off it stays, key and all, and no search asks it (#2286)
     const sw = el("button", "lib-switch use-credits search-on" + (a.off ? "" : " on"));
     sw.type = "button";
     sw.setAttribute("role", "switch");
     sw.setAttribute("aria-checked", String(!a.off));
-    sw.setAttribute("aria-label", t("Ask {name}", { name: a.name }));
+    sw.setAttribute("aria-label", t("Ask {name}", { name: nameOf(a) }));
     sw.title = a.off ? t("Off: kept with its key, and never asked") : t("On: asked in its turn");
     sw.append(el("i"));
     sw.onclick = () => {
@@ -141,12 +185,14 @@ function renderSearch(s, keep) {
       set({ vendor: a.vendor, on: !!a.off });
     };
     tools.push(sw);
-    const r = row(`${n + 1}. ${a.name}`, a.off ? [t("Off"), what].filter(Boolean).join(" · ") : what, ...tools);
+    const r = row(`${n + 1}. ${nameOf(a)}`, a.off ? [t("Off"), what].filter(Boolean).join(" · ") : what, ...tools);
     r.classList.add("search-api");
-    if (auth && !a.off && !(auth.signedIn && auth.on)) r.querySelector(".sub").classList.add("err");
-    // with-keys, not :has(), which Safari before 15.4 can't parse
-    if (!auth && (a.keyList?.length || !vendors.find((v) => v.id === a.vendor)?.needURL)) { unit.classList.add("with-keys"); searchKeysRow(s, a, row, set); }
+    if (a.gone || (auth && !a.off && !(auth.signedIn && auth.on))) r.querySelector(".sub").classList.add("err");
+    // with-keys, not :has(), which Safari before 15.4 can't parse; one
+    // whose plugin is gone has a keys row only for keys it kept
+    if (!auth && (a.keyList?.length || (!a.gone && !vendors.find((v) => v.id === a.vendor)?.needURL))) { unit.classList.add("with-keys"); searchKeysRow(s, { ...a, name: nameOf(a) }, row, set); }
     into = box;
+    searchTestFill(a.vendor);
   });
   searchArrange(box, units, set);
   // which goes first when both a provider and a search API can search
@@ -200,19 +246,19 @@ function renderSearch(s, keep) {
   searchMore(s, asked, set);
 }
 
-// Web search's Advanced: the search APIs asked in order, or all at once
+// Web search's rows in Models' one Advanced (moreRows, its "search"
+// part, first): the search APIs asked in order, or all at once
 // with their results merged and repeats left out (#2845's mix, heyiwei5
-// on X), and what reads a page for web_fetch (iwinux on Discord). Seldom
-// changed, so folded, and open while some are mixed; with fewer than two
-// on there is nothing to mix, and with no API that reads pages, nothing
-// to read with but magpie's own fetch. A mix of some of them, made with
-// magpie search mix, has neither choice on, and the line names them.
+// on X), what reads a page for web_fetch (iwinux on Discord), and whether
+// a search turn without a fetch tool of its own gets magpie's web_fetch
+// (#9030). Seldom changed, so folded, and open while some are mixed or
+// searchFetch is on; with fewer than two on there is nothing to mix, and
+// with no API that reads pages, nothing to read with but magpie's own
+// fetch. A mix of some of them, made with magpie search mix, has neither
+// choice on, and the line names them.
 function searchMore(s, asked, set) {
-  const more = $("#searchMore"), list = $("#searchMoreList");
-  list.replaceChildren();
+  const more = $("#modelsMore"), list = [];
   const readers = (s.searchVendors || []).filter((v) => v.reads && asked.some((a) => a.vendor === v.id));
-  more.hidden = asked.length < 2 && !readers.length && !s.pageReader;
-  if (more.hidden) return;
   const pref = (id, name, sub, ...tools) => {
     const r = el("div", "row pref");
     r.id = id;
@@ -220,7 +266,7 @@ function searchMore(s, asked, set) {
     who.append(el("div", "name", name), el("div", "sub", sub));
     val.append(...tools);
     r.append(who, val);
-    list.append(r);
+    list.push(r);
     return r;
   };
   if (asked.length > 1) {
@@ -228,33 +274,41 @@ function searchMore(s, asked, set) {
     const cur = mixed.length < 2 ? "order" : mixed.length === asked.length ? "all" : "";
     pref("searchMixRow", t("Ask the search APIs"),
       cur ? t("In order, the next only when one fails or finds nothing; or all at once, their results merged without repeats")
-        : t("Asked together now: {names}", { names: mixed.map((a) => a.name).join(", ") }),
+        : t("Asked together now: {names}", { names: mixed.map((a) => searchAPIName(s, a)).join(", ") }),
       segs([["order", t("In order")], ["all", t("All at once")]], cur,
         (v) => set({ mix: v === "all" ? asked.map((a) => a.vendor) : [] })));
     if (mixed.length > 1) more.open = true;
   }
   // a search API a plugin gives can read pages too, in magpie's own
   // fetch's place; the page's address then goes to its vendor
-  if (!readers.length && !s.pageReader) return;
-  const own = t("magpie's own fetch");
-  const cur = readers.find((v) => v.id === s.pageReader);
-  const pick = el("button", "proto pick page-reader");
-  pick.type = "button";
-  pick.setAttribute("aria-label", t("Read pages with"));
-  pick.append(el("span", "", cur?.name || own), svg(CHEV, 11, 1.6));
-  pick.onclick = (e) => {
-    e.stopPropagation();
-    if (pick.classList.contains("open")) return closeProtoMenu();
-    openProtoMenu(pick, [{ v: "", name: "magpie's own fetch" }, ...readers.map((v) => ({ v: v.id, name: v.name, literalName: true }))], cur?.id || "",
-      (id) => writingPrefs(api("settings/page-reader", { vendor: id }))
-        .then((ns) => { prefs = state.settings = ns; renderSettings(); }).catch(settingsErr), "Read pages with");
-  };
-  const r = pref("searchReaderRow", t("Read pages with"),
-    cur ? t("web_fetch sends each page's address to {name}, and magpie reads the page itself when that fails", { name: cur.name })
-      : s.pageReader ? t("{name} can't read pages now, so magpie reads them itself", { name: (s.searchVendors || []).find((v) => v.id === s.pageReader)?.name || s.pageReader })
-      : t("A search API that reads pages can read them for web_fetch in magpie's place"),
-    pick);
-  if (s.pageReader && !cur) r.querySelector(".sub").classList.add("err");
+  if (readers.length || s.pageReader) {
+    const own = t("magpie's own fetch");
+    const cur = readers.find((v) => v.id === s.pageReader);
+    const pick = el("button", "proto pick page-reader");
+    pick.type = "button";
+    pick.setAttribute("aria-label", t("Read pages with"));
+    pick.append(el("span", "", cur?.name || own), svg(CHEV, 11, 1.6));
+    pick.onclick = (e) => {
+      e.stopPropagation();
+      if (pick.classList.contains("open")) return closeProtoMenu();
+      openProtoMenu(pick, [{ v: "", name: "magpie's own fetch" }, ...readers.map((v) => ({ v: v.id, name: v.name, literalName: true }))], cur?.id || "",
+        (id) => writingPrefs(api("settings/page-reader", { vendor: id }))
+          .then((ns) => { prefs = state.settings = ns; renderSettings(); }).catch(settingsErr), "Read pages with");
+    };
+    const r = pref("searchReaderRow", t("Read pages with"),
+      cur ? t("web_fetch sends each page's address to {name}, and magpie reads the page itself when that fails", { name: cur.name })
+        : s.pageReader ? t("{name} can't read pages now, so magpie reads them itself", { name: (s.searchVendors || []).find((v) => v.id === s.pageReader)?.name || s.pageReader })
+        : t("A search API that reads pages can read them for web_fetch in magpie's place"),
+      pick);
+    if (s.pageReader && !cur) r.querySelector(".sub").classList.add("err");
+  }
+  pref("searchFetchRow", t("Fetch pages in search turns"),
+    t("Give a client that searches without a fetch tool of its own magpie's web_fetch. A page's text can steer the model into fetching other URLs."),
+    segs([["off", t("Off")], ["on", t("On")]], s.searchFetch ? "on" : "off",
+      (v) => writingPrefs(api("settings/search-fetch", { on: v === "on" }))
+        .then((ns) => { prefs = state.settings = ns; renderSettings(); }).catch(settingsErr)));
+  moreRows($("#modelsMoreList"), "search", list);
+  if (s.searchFetch) more.open = true;
 }
 
 // Plugins › Built-in › Web search's own line (featGo): what a model that
@@ -320,6 +374,40 @@ function searchArrange(box, units, set) {
         () => { searchArranging = false; });
     };
   }
+}
+
+// searchTest: a search API row's Test, one real search asked of that API
+// alone (pipelines/check with its vendor), its keys in turn as a search
+// asks them. What it found stays with the vendor across draws.
+const searchChecks = {}; // vendor → { busy } or what its Test found
+function searchTest(vendor) {
+  if (searchChecks[vendor]?.busy) return;
+  searchChecks[vendor] = { busy: true };
+  searchTestFill(vendor);
+  api("pipelines/check", { kind: "search", vendor })
+    .then((r) => { searchChecks[vendor] = r.searches?.[0] || r; }, (e) => { searchChecks[vendor] = { error: e.message }; })
+    .finally(() => searchTestFill(vendor));
+}
+
+// searchTestFill draws a row's Test and what it found in place, so the
+// press keeps its focus; the line is there only once a Test found something
+function searchTestFill(vendor) {
+  const row = [...document.querySelectorAll("#searchList .search-unit")].find((u) => u.dataset.vendor === vendor)?.querySelector(".search-api");
+  const b = row?.querySelector(".search-test");
+  if (!b) return;
+  const c = searchChecks[vendor];
+  b.textContent = c?.busy ? t("Testing…") : t("Test");
+  b.disabled = !!c?.busy;
+  const text = !c || c.busy ? "" : c.ok ? t("Answered in {took}", { took: ledTook(c.ms) }) : t(c.error || "");
+  let line = row.querySelector(".search-said");
+  if (!text) return line?.remove();
+  if (!line) {
+    line = el("div", "sub say search-said");
+    line.setAttribute("role", "status");
+    row.querySelector(".who").append(line);
+  }
+  line.textContent = line.title = text;
+  line.classList.toggle("err", !c.ok);
 }
 
 // searchKeysRow: under a search API that takes keys, its list of them
@@ -524,6 +612,7 @@ function renderSearcher(s, keep, box) {
   };
   const icOf = (id) => choices.find((x) => x.id === id.split("/")[0])?.icon;
   const r = el("div", "row pref searcher-row");
+  r.id = "searcherRow"; // a link to it: a web search's (ownAsk)
   const who = el("div", "who");
   const sub = el("div", "sub", off ? (s.searchAll ? t("When provider search is off, only configured Search APIs are used, for every model. Without a Search API, magpie does not add a search tool.") : t("When provider search is off, only configured Search APIs are used. Without a Search API, magpie does not add a search tool. Providers' native web search is unchanged.")) : t("When a model can't search the web directly, the selected provider searches for it and returns the results. Searches may use the service's quota or incur charges; if the provider magpie picks fails, it tries other available sources, and a provider you select here gives way to the ones you add after it, in their order, then, when it can't search at all (out of quota or rate-limited), to other available sources, then to your Search APIs."));
   if (!off && v && s.searchUnused) {
@@ -563,7 +652,7 @@ function renderSearcher(s, keep, box) {
   else if (v && !s.searchUnused) b.append(icon(icOf(v) || "generic"), el("span", "", named(v)));
   else {
     if (s.searchAuto) b.append(icon(choices[0]?.icon || "generic"));
-    b.append(el("span", "", t("Automatic") + " · " + (s.searchAuto || t("no provider that searches"))));
+    b.append(el("span", "", tLead("Automatic", s.searchAuto || t("no provider that searches"))));
   }
   const options = [{ value: "", label: t("Automatic"), note: s.searchAuto || t("no provider that searches"), reset: true },
     { value: "off", label: t("Off"), note: t("Search APIs"), reset: true }];

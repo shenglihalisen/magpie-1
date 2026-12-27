@@ -2,11 +2,15 @@ package agent
 
 import (
 	"fmt"
-	"os"
+	"os/user"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/yetone/magpie/internal/access"
+	"github.com/yetone/magpie/internal/agentplug"
 	"github.com/yetone/magpie/internal/codexcat"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/lastgood"
@@ -32,10 +36,10 @@ const codexScopeKey = "codex.scope"
 const codexProfileFile = magpieID + ".config.toml"
 
 // codexProviderTable is magpie's [model_providers.magpie], with token as
-// the bearer key.
-func codexProviderTable(v1, token string) []edit.KV {
+// the bearer key and name as the name it shows.
+func codexProviderTable(v1, token, name string) []edit.KV {
 	return []edit.KV{
-		{Path: "name", Value: "magpie"},
+		{Path: "name", Value: name},
 		{Path: "base_url", Value: v1},
 		{Path: "wire_api", Value: "responses"},
 		{Path: "experimental_bearer_token", Value: token},
@@ -53,6 +57,129 @@ func codexProviderTable(v1, token string) []edit.KV {
 		// every model switch failed (wztlink1013 on Discord).
 		{Path: "http_headers", Value: edit.Inline{{Path: "x-openai-actor-authorization", Value: "magpie"}}},
 	}
+}
+
+// codexProviderName is the name of magpie's provider table in path. The
+// Codex app shows a provider's name as the account in its profile menu
+// when no ChatGPT account is signed in, and showed every magpie user as
+// "magpie" (YUZZ on Discord). So a name the table has already is kept,
+// whether the user wrote it there by hand or through the Account name
+// field: it was written over with "magpie" on every switch. With none,
+// it is the field's name (codexNameKey: the table wasn't there when it was
+// set, or magpie.config.toml went with a Disconnect), else this computer's
+// user's name. Only the provider's id ("magpie") is what Codex, its
+// threads and magpie key on; nothing compares the name.
+func codexProviderName(at place, path, table string) string {
+	if t, err := edit.GetTOMLTable(path, table); err == nil {
+		if n := t["name"]; strings.TrimSpace(n) != "" && n != magpieID {
+			return n
+		}
+	}
+	if n := at.stashShared()[at.key(codexNameKey)]; n != "" {
+		return n
+	}
+	return osUserName()
+}
+
+// codexNameKey is where the Account name field keeps the name it was given,
+// for a table written after it: "" for this computer's user's name.
+const codexNameKey = "codex.name"
+
+// codexTableWasKey is where a [model_providers.magpie] of the user's own
+// (the Codex app's custom provider named magpie) is kept, as written,
+// while magpie's is in its place: put back as Codex leaves magpie.
+const codexTableWasKey = "codex.table_was"
+
+// codexNameField is Codex's Account name, under Advanced in its settings
+// (YUZZ on Discord, with Codex on several computers): the name the Codex
+// app shows for magpie's provider, [model_providers.magpie]'s name in
+// path. The table is the one place it lives once written, so the field
+// reads it from there, a name the user wrote by hand included, and setting
+// it writes that key alone, the rest of the table and the file left as
+// they are. Empty is this computer's user's name, the field's default, so
+// the field reads empty while the table has that (or the old "magpie").
+// With no table yet it is kept for the next connect (codexNameKey). It is
+// the user's own (Own): Disconnect and a profile leave it, and a name
+// written by hand afterwards stays theirs (codexProviderName). Codex reads
+// it as it starts. `magpie codex account_name <name>` sets it too.
+func codexNameField(at place, path, table string) Field {
+	return Field{
+		Key: "account_name", Label: "account name", Quiet: true, Own: true,
+		Setting: &agentplug.Setting{
+			Key: "account_name", Type: "text", Default: osUserName(), Advanced: true,
+			File: filepath.Base(path), Path: table + ".name",
+			Label: "Account name",
+			Labels: map[string]string{
+				"zh":    "账号名称",
+				"zh-TW": "帳號名稱",
+				"ja":    "アカウント名",
+				"de":    "Kontoname",
+				"ko":    "계정 이름",
+			},
+		},
+		Get: func() string {
+			// a file that can't be read is unknown: the name kept for it
+			t, err := edit.GetTOMLTable(path, table)
+			if err != nil || t == nil {
+				return at.stashShared()[at.key(codexNameKey)]
+			}
+			if n := strings.TrimSpace(t["name"]); n == "" || n == magpieID || n == osUserName() {
+				return ""
+			}
+			return t["name"]
+		},
+		Set: func(v string) error {
+			v = strings.TrimSpace(v)
+			if strings.ContainsFunc(v, unicode.IsControl) {
+				return fmt.Errorf("account name: one line of text, not %q", v)
+			}
+			t, err := edit.GetTOMLTable(path, table)
+			if err != nil {
+				return err
+			}
+			if t != nil {
+				n := v
+				if n == "" {
+					n = osUserName()
+				}
+				if err := edit.SetTOMLKey(path, table, "name", n); err != nil {
+					return err
+				}
+			}
+			at.stash(map[string]string{at.key(codexNameKey): v})
+			return nil
+		},
+	}
+}
+
+// osUserName is the name of the user this runs as: their full name, else
+// the login name (without a Windows domain), else "magpie".
+var osUserName = func() string {
+	u, err := user.Current()
+	if err != nil {
+		return magpieID
+	}
+	return userNameOf(u.Name, u.Username, runtime.GOOS)
+}
+
+// userNameOf is the name to show for a user with this full name (GECOS
+// on Linux: "Full Name,room,phone,…") and login name.
+func userNameOf(full, login, goos string) string {
+	if goos != "windows" {
+		full, _, _ = strings.Cut(full, ",")
+	}
+	if n := strings.TrimSpace(full); n != "" {
+		return n
+	}
+	if goos == "windows" {
+		if i := strings.LastIndexByte(login, '\\'); i >= 0 {
+			login = login[i+1:]
+		}
+	}
+	if n := strings.TrimSpace(login); n != "" {
+		return n
+	}
+	return magpieID
 }
 
 // codexKeptToken is table's bearer token in path when it is one the gateway
@@ -81,13 +208,13 @@ func codexScopeField(at place, self func() *Agent, connected func() bool) Field 
 		if v != "" && v != "profile" {
 			return fmt.Errorf("applies to is all of Codex or the profile alone, not %q", v)
 		}
-		if v == stashLoad()[at.key(codexScopeKey)] {
+		if v == at.stashLoad()[at.key(codexScopeKey)] {
 			return nil
 		}
 		if connected() {
 			return fmt.Errorf("disconnect Codex from magpie first, then change what it applies to")
 		}
-		stash(map[string]string{at.key(codexScopeKey): v})
+		at.stash(map[string]string{at.key(codexScopeKey): v})
 		return nil
 	}
 	return Field{
@@ -148,13 +275,23 @@ func codexConnectOn(b *Agent, was map[string]string) error {
 // codexProfileIn is Codex wired by its profile alone.
 func codexProfileIn(at place) *Agent {
 	dir := at.codexHome()
-	path := filepath.Join(dir, codexProfileFile)
-	catalogPath := filepath.Join(dir, "magpie-models.json")
+	ask := func() { magpieModels("codex") } // slow the first time, and kept
+	return oneWrite(at, ask, func(at place, files []string) *Agent {
+		return codexProfileOn(at, files[1], files[0])
+	}, filepath.Join(dir, "magpie-models.json"), filepath.Join(dir, codexProfileFile))
+}
+
+// codexProfileOn is codexProfileIn on the profile at path, which names the
+// list at catalogPath: the files, or their text in memory (oneWrite).
+func codexProfileOn(at place, path, catalogPath string) *Agent {
+	dir := at.codexHome()
 	table := "model_providers." + magpieID
 	get := func(k string) string { v, _ := edit.GetTOMLTop(path, k); return v }
 	// the catalog as Codex reads it from this file: beside it, so by name
 	catalogRef := filepath.Base(catalogPath)
-	list := func() []byte { return codexcat.CatalogAt(magpieModels("codex"), get("model_reasoning_effort")) }
+	list := func() []byte {
+		return codexcat.CatalogUsedAudio(magpieModels("codex"), get("model_reasoning_effort"), nil, codexAudioAt(at))
+	}
 	ownList := func() []byte {
 		cur, _ := edit.Read(catalogPath)
 		return codexcat.Keep(cur, list())
@@ -167,32 +304,45 @@ func codexProfileIn(at place) *Agent {
 		}
 		b := list()
 		if string(codexcat.Keep(cur, b)) == string(b) {
-			if err := lastgood.KeepUnparsed(catalogPath, catalogParses); err != nil {
+			if err := lastgood.KeepUnparsed(at.real(catalogPath), catalogParses); err != nil {
 				return
 			}
-			os.Remove(catalogPath)
+			edit.RemoveLast(catalogPath)
 		}
 	}
 	wired := func() bool { return get("model_provider") == magpieID && isMagpie(get("model")) }
+	// voice is codexIn's: the profile's voice calls join through magpie. A
+	// value of the user's own in config.toml, which this file is read over,
+	// stays the one Codex takes.
+	voice := func() error {
+		if _, own := edit.GetTOMLTop(filepath.Join(dir, "config.toml"), codexVoiceKey); own {
+			return codexVoiceSync(at, path, false)
+		}
+		return codexVoiceSync(at, path, get("model_provider") == magpieID)
+	}
 	// put writes the profile as it should be, touching nothing else
 	put := func(model string) error {
-		if err := edit.SetTOMLTable(path, table, codexProviderTable(at.v1(), codexKeptToken(path, table, at.gwKey()))...); err != nil {
+		if err := edit.SetTOMLTable(path, table, codexProviderTable(at.v1(), codexKeptToken(path, table, at.gwKey()), codexProviderName(at, path, table))...); err != nil {
 			return err
 		}
-		if err := writeOwnList(catalogPath, ownList()); err != nil {
+		if err := writeOwnList(at, catalogPath, ownList()); err != nil {
 			return err
 		}
-		return edit.SetTOMLTop(path,
+		if err := edit.SetTOMLTop(path,
 			edit.KV{Path: "model_provider", Value: magpieID},
 			edit.KV{Path: "model_catalog_json", Value: catalogRef},
 			edit.KV{Path: "model", Value: model},
-		)
+		); err != nil {
+			return err
+		}
+		return voice()
 	}
 	// drop removes magpie's profile and its list: these two files only
 	drop := func() error {
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		if err := edit.RemoveName(path); err != nil {
 			return err
 		}
+		at.forget(at.key(codexVoiceMark))
 		dropList()
 		return nil
 	}
@@ -211,7 +361,7 @@ func codexProfileIn(at place) *Agent {
 				if get("model_provider") == magpieID && get("model_catalog_json") == catalogRef {
 					if cur, err := edit.Read(catalogPath); err == nil {
 						if b := ownList(); string(b) != string(cur) {
-							return writeOwnList(catalogPath, b)
+							return writeOwnList(at, catalogPath, b)
 						}
 					}
 				}
@@ -225,8 +375,11 @@ func codexProfileIn(at place) *Agent {
 			if t["base_url"] != at.v1() || t["experimental_bearer_token"] != codexKeptToken(path, table, at.gwKey()) {
 				return put(get("model"))
 			}
+			if err := voice(); err != nil {
+				return err
+			}
 			if b := ownList(); string(b) != string(fileBytes(catalogPath)) {
-				return writeOwnList(catalogPath, b)
+				return writeOwnList(at, catalogPath, b)
 			}
 			return nil
 		},
@@ -235,12 +388,13 @@ func codexProfileIn(at place) *Agent {
 				return ""
 			}
 			if t, _ := edit.GetTOMLTable(path, table); t["base_url"] != at.v1() {
-				return "Codex's " + codexProfileFile + " no longer points at magpie's gateway (" + at.v1() + ")"
+				return noticeCodexAway.say("key", codexProfileFile, "gateway", at.v1())
 			}
 			return ""
 		},
 		LastUsed: func() time.Time { return lastJSONLTime(filepath.Join(dir, "history.jsonl"), "ts", "text", nil) },
 		Reached:  func(since time.Time) (time.Time, string, bool) { return codexReached(dir, since) },
+		Answered: func(since time.Time) (time.Time, string, string) { return codexAnswered(dir, since) },
 		Notice: func() string {
 			if wired() {
 				return noticeCodexProfile.String()
@@ -275,13 +429,13 @@ func codexProfileIn(at place) *Agent {
 					if err != nil || !wired() {
 						return err
 					}
-					return writeOwnList(catalogPath, ownList())
+					return writeOwnList(at, catalogPath, ownList())
 				},
 				Options: func(cur map[string]string) []Option { return codexEfforts(magpieModels("codex"), cur["model"]) },
 			},
 		},
 	}, path, catalogPath)
-	a.Fields = append(a.Fields, codexScopeField(at, func() *Agent { return a }, wired))
+	a.Fields = append(a.Fields, codexScopeField(at, func() *Agent { return a }, wired), codexNameField(at, path, table))
 	return a
 }
 

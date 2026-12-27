@@ -1,8 +1,14 @@
 package gateway
 
 import (
+	"encoding/json"
 	"net/http"
+	"slices"
+	"strings"
 
+	"github.com/tidwall/gjson"
+	"github.com/yetone/magpie/internal/access"
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -27,32 +33,85 @@ type OpenCodeModel struct {
 
 // OpenCodeModels is magpie's models for OpenCode, in OpenCode 2's words
 // when two, their variants for the protocol api (the provider's in
-// OpenCode's config, "" for Chat Completions); set by the agent package,
+// OpenCode's config, "" for Chat Completions), for the OpenCode the app
+// client started ("" when the plugin doesn't say): OpenChamber runs one on
+// OpenCode's config, and is listed the models picked for it (plugins#2239).
+// agent is the agent whose models they are. Set by the agent package,
 // which writes OpenCode's config.
-var OpenCodeModels func(two bool, api string) []OpenCodeModel
+var OpenCodeModels func(client string, two bool, api string) (agent string, models []OpenCodeModel)
 
 // openCodeModels answers /v1/models?format=opencode and =opencode2:
 // {"models": [{"id", "entry"}]}, a list so the order stays magpie's (a
 // JSON object's integer-like keys come first in JavaScript). Only the
 // models of OpenCode's catalog the key asking may use (keyListed). api
 // is the protocol the plugin's provider is on, its variants in that
-// protocol's words.
+// protocol's words; client the app that started the OpenCode asking
+// (OpenChamber's is "openchamber"), whose models they are where the agent
+// package says so, kept to that agent's catalog.
 func openCodeModels(w http.ResponseWriter, r *http.Request, two bool) {
-	list := []OpenCodeModel{}
+	agent, list := "opencode", []OpenCodeModel{}
 	if OpenCodeModels != nil {
-		list = OpenCodeModels(two, r.URL.Query().Get("api"))
+		q := r.URL.Query()
+		var a string
+		if a, list = OpenCodeModels(q.Get("client"), two, q.Get("api")); a != "" {
+			agent = a
+		}
 	}
-	shown, _ := provider.CatalogFor("opencode")
-	may := map[string]bool{}
-	for _, e := range keyListed(r, shown, provider.ModelOff("opencode")) {
-		may[e.ID] = true
+	shown, _ := provider.CatalogFor(agent)
+	may := map[string][]string{} // each model the key may use, and its levels
+	for _, e := range keyListed(r, agent, shown, provider.ModelOff(agent)) {
+		may[e.ID] = e.Efforts
 	}
+	held := !access.Caller(r.Context()).Efforts.Open()
 	out := make([]OpenCodeModel, 0, len(list))
 	for _, m := range list {
-		if may[m.ID] {
-			out = append(out, m)
+		levels, ok := may[m.ID]
+		if !ok {
+			continue
 		}
+		if held {
+			m.Entry = openCodeAtLevels(m.Entry, levels)
+		}
+		out = append(out, m)
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, 200, map[string]any{"models": out})
+}
+
+// openCodeAtLevels is entry without the variants of the levels its caller's
+// key may not use (key_levels_routes.go): OpenCode 1 has them by name in an
+// object, OpenCode 2 in a list of ids, and one that asks for priority
+// processing too is a level's name with -fast after it. A variant named by no
+// level stays.
+func openCodeAtLevels(entry any, levels []string) any {
+	b, err := json.Marshal(entry)
+	if err != nil {
+		return entry
+	}
+	vs := gjson.GetBytes(b, "variants")
+	may := func(name string) bool {
+		level := strings.TrimSuffix(name, "-fast")
+		return !slices.Contains(catalog.EffortRank, level) || slices.Contains(levels, level)
+	}
+	var kept []string
+	open, shut := "[", "]"
+	switch {
+	case vs.IsArray():
+		for _, v := range vs.Array() {
+			if may(v.Get("id").String()) {
+				kept = append(kept, v.Raw)
+			}
+		}
+	case vs.IsObject():
+		open, shut = "{", "}"
+		vs.ForEach(func(k, v gjson.Result) bool {
+			if may(k.String()) {
+				kept = append(kept, k.Raw+":"+v.Raw)
+			}
+			return true
+		})
+	default:
+		return entry
+	}
+	return json.RawMessage(string(b[:vs.Index]) + open + strings.Join(kept, ",") + shut + string(b[vs.Index+len(vs.Raw):]))
 }

@@ -19,9 +19,9 @@ import (
 // rung (Failures) and when it ends — is kept in rests.json beside
 // providers.json, and read back once at start (loadRests), so the key
 // rests out what is left and climbs on from its rung. Only the ladder's
-// rests, and an account its vendor disabled (disabledKept), are kept: the
-// others are a minute to a few hours, or end when the vendor said, and a
-// reading finds them again.
+// rests, an account its vendor disabled (disabledKept) and a model an
+// account's plan lacks (planKept) are kept: the others are a minute to a
+// few hours, or end when the vendor said, and a reading finds them again.
 
 // restsPath is the file the ladder's rests are kept in.
 func restsPath() string { return filepath.Join(filepath.Dir(provider.Path()), "rests.json") }
@@ -34,22 +34,34 @@ const restsKeep = longestMonthly
 // ladderRest says r is a key's rest on creditLadder.
 func ladderRest(r Rest) bool { return r.Why == failCredit && r.By == "credit" && r.Failures > 0 }
 
-// disabledKept says r is an account's rest as one its vendor disabled
-// (disabledRest): kept too, or a restart asked it again and its row
-// said nothing until then.
-func disabledKept(r Rest) bool { return r.Why == failRestricted && r.By == "disabled" }
+// disabledKept says r is an account's rest as one its vendor disabled, or
+// one OpenAI won't let share its plan (disabledRest): kept too, or a
+// restart asked it again and its row said nothing until then.
+func disabledKept(r Rest) bool {
+	return r.Why == failRestricted && (r.By == "disabled" || r.By == "ineligible")
+}
+
+// suspendedKept says r is an Azure key's rest as a suspended subscription
+// (azure_suspended.go, #10844): kept across restarts so a restart neither
+// forgets the rest nor asks the suspended key before its probe sees Azure
+// answer again.
+func suspendedKept(r Rest) bool { return r.Why == failSuspended && r.By == "suspended" }
 
 // keptRest says r is kept in rests.json.
-func keptRest(r Rest) bool { return ladderRest(r) || disabledKept(r) }
+func keptRest(r Rest) bool {
+	return ladderRest(r) || disabledKept(r) || suspendedKept(r) || planKept(r)
+}
 
 // savedRest is a ladder rest as rests.json has it.
 type savedRest struct {
 	Rest
-	First bool      `json:"first,omitempty"`
-	AskAt time.Time `json:"askAt,omitzero"`
-	Agent string    `json:"agent,omitempty"`
-	User  string    `json:"user,omitempty"`
-	Said  string    `json:"said,omitempty"`
+	First bool `json:"first,omitempty"`
+	// Unsaid: one model's, whose limit it is not said (Rest.unsaid)
+	Unsaid bool      `json:"unsaid,omitempty"`
+	AskAt  time.Time `json:"askAt,omitzero"`
+	Agent  string    `json:"agent,omitempty"`
+	User   string    `json:"user,omitempty"`
+	Said   string    `json:"said,omitempty"`
 }
 
 var restsSaving struct {
@@ -83,7 +95,7 @@ func saveRests() {
 			continue
 		}
 		r.Until = until
-		out[k] = savedRest{Rest: r, First: r.first, AskAt: r.askAt, Agent: r.agent, User: r.user, Said: r.said}
+		out[k] = savedRest{Rest: r, First: r.first, Unsaid: r.unsaid, AskAt: r.askAt, Agent: r.agent, User: r.user, Said: r.said}
 	}
 	restingUntil.Unlock()
 	b, err := json.Marshal(out)
@@ -162,6 +174,36 @@ func loadRests() {
 			}
 			continue
 		}
+		if planKept(r) {
+			// by provider@user/model, as disabledKept's: not listed in
+			// providers.json either. One ended keeps its rung
+			if _, ok := restingUntil.m[k]; !ok && !r.Until.IsZero() && now.Sub(r.Until) <= restsKeep {
+				r.Failures = min(r.Failures, len(planLadder))
+				if longest := now.Add(planLadder[len(planLadder)-1]); r.Until.After(longest) {
+					r.Until = longest // a clock set back since is no longer rest
+				}
+				r.Key, r.unserved = k, true
+				r.first, r.agent, r.user, r.said = v.First, v.Agent, v.User, v.Said
+				restingUntil.m[k] = r.Until
+				restingUntil.note[k] = r
+			}
+			continue
+		}
+		if suspendedKept(r) {
+			if r.Until.IsZero() || now.Sub(r.Until) > restsKeep || !known(k) {
+				continue
+			}
+			if _, ok := restingUntil.m[k]; !ok {
+				if longest := now.Add(suspendedRest); r.Until.After(longest) {
+					r.Until = longest // a clock set back since is no longer rest
+				}
+				r.Key = k
+				r.first, r.askAt, r.agent, r.user, r.said = v.First, v.AskAt, v.Agent, v.User, v.Said
+				restingUntil.m[k] = r.Until
+				restingUntil.note[k] = r
+			}
+			continue
+		}
 		if !ladderRest(r) || r.Until.IsZero() || now.Sub(r.Until) > restsKeep || !known(k) {
 			continue
 		}
@@ -181,7 +223,8 @@ func loadRests() {
 			r.Until = longest // a clock set back since is no longer rest
 		}
 		r.Key = k
-		r.first, r.askAt, r.agent, r.user, r.said = v.First, v.AskAt, v.Agent, v.User, v.Said
+		r.first, r.unsaid = v.First, v.Unsaid
+		r.askAt, r.agent, r.user, r.said = v.AskAt, v.Agent, v.User, v.Said
 		restingUntil.m[k] = r.Until
 		restingUntil.note[k] = r
 	}

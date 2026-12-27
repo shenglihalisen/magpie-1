@@ -56,7 +56,7 @@ line; agents connected to magpie lose it when it quits.
   paste.
 - **Providers with one field.** Pick a preset (Anthropic, OpenAI, Gemini,
   Amazon Bedrock and its Mantle endpoint, DeepSeek, Kimi, GLM, MiniMax, StepFun, LongCat, Qwen, Baidu Qianfan, Tencent Cloud Token Plan,
-  Huawei Cloud MaaS, Volcengine Ark, Mistral, Groq, Nous Portal, xAI, OpenRouter, Synthetic, ai&, Together,
+  Huawei Cloud MaaS, Volcengine Ark, Mistral, Groq, Nous Portal, Meta Model API, xAI, OpenRouter, Cloudflare Workers AI, Synthetic, ai&, Together,
   Fireworks, Fireworks Nexus, SiliconFlow, NVIDIA NIM, ModelScope, AiHubMix, PipeLLM, 302.AI, Ollama, LM Studio…),
   paste a key, done. Custom vendors need a name and a base URL. magpie never
   reads keys from your shell environment.
@@ -103,7 +103,7 @@ line; agents connected to magpie lose it when it quits.
 | Codex        | `~/.codex/config.toml`            | provider, model, effort |
 | Gemini CLI   | `~/.gemini/settings.json`, `~/.gemini/.env` | auth, model |
 | OpenCode     | `~/.config/opencode/opencode.json(c)` (`$OPENCODE_CONFIG_DIR`) | model, small |
-| OpenChamber  | `~/.config/openchamber/preferences.json` (`$OPENCHAMBER_DATA_DIR`; magpie's provider in OpenCode's config) | model, small (its own defaults, over OpenCode's) |
+| OpenChamber  | `~/.config/openchamber/preferences.json` (`$OPENCHAMBER_DATA_DIR`; magpie's provider in OpenCode's config) | model, small (its own defaults, over OpenCode's); its OpenCode lists the models picked for OpenChamber |
 | MiMo Code    | `~/.config/mimocode/mimocode.json(c)` | model, small |
 | DevEco Code  | `~/.config/deveco/deveco.json(c)` (`$DEVECO_CONFIG_DIR`; its key is `magpie-deveco`, as parts of it send OpenCode's User-Agent) | model, small |
 | Pi           | `~/.pi/agent/settings.json`       | model           |
@@ -127,7 +127,7 @@ line; agents connected to magpie lose it when it quits.
 | Air (JetBrains IDEs) | `~/.jetbrains/acp.json` (`%USERPROFILE%\.jetbrains\acp.json` on Windows; the Air plugin in 2026.2+ IDEs, shared with AI Assistant's custom agents) + `magpie-opencode.json` beside it | model (the same `Magpie` ACP agent as the Air app's, in Air's agent menu in the IDE; needs OpenCode installed; a `Magpie (WSL <distro>)` agent too for each running WSL distro that has OpenCode, for WSL projects) |
 | Copilot CLI  | `~/.copilot/settings.json`        | model           |
 | Crush        | `~/.config/crush/crush.json`      | large, small    |
-| DeepSeek Harness (dsh) | `~/.dsh/profiles/*/cordis.patch.yml` (`$DSH_HOME`; a custom provider, Magpie, its key `MAGPIE_GATEWAY_KEY` in `~/.dsh/.env` and dsh's own key store `~/.dsh/.credentials.yaml`, which the desktop app reads; on one of magpie's models its `web-search-deepseek` row also goes to the gateway, which searches with the model or Settings › Models › Web search, unless dsh has a `DEEPSEEK_API_KEY` or a row of your own), or `~/.dsh/config.yaml` before dsh 0.1.5 | model, effort |
+| DeepSeek Harness (dsh) | `~/.dsh/profiles/*/cordis.patch.yml` (`$DSH_HOME`; a custom provider, Magpie, its key `MAGPIE_GATEWAY_KEY` in `~/.dsh/.env` and dsh's own key store `~/.dsh/.credentials.yaml`, which the desktop app reads; on one of magpie's models its `web-search-deepseek` row also goes to the gateway, which searches with the model or Settings › Models › Web search, unless dsh has a `DEEPSEEK_API_KEY` or a row of your own), or `~/.dsh/config.yaml` before dsh 0.1.5 | model, effort, protocol |
 | Reasonix Studio (2.x, or a native Go `reasonix` 2.x / 1.39.x CLI) | `~/.reasonix/config.toml` + `.env` (`%APPDATA%/reasonix` on Windows; `$REASONIX_HOME`) | model (Executor), planner (Plan), effort (a dedicated `magpie` provider, shared by Studio and the native CLI) |
 | Command Code | `~/.commandcode/settings.json` (+ `providers.json`) | model |
 | fx           | `~/.fx/settings.json`             | model (a keyless `magpie` provider) |
@@ -145,7 +145,7 @@ line; agents connected to magpie lose it when it quits.
 | Ante         | `~/.ante/catalog.json` and `settings.json` (`$ANTE_HOME`) | provider, model (a `magpie` provider on OpenAiCompatible, with no auth of magpie's: the gateway lets this machine in with any token and Ante counts a provider with none as authenticated; magpie's models in Ante's model picker, and Ante started on magpie, which is what its settings' `provider` decides) |
 | AstrBot      | `data/cmd_config.json` under `$ASTRBOT_ROOT`, else `~/.astrbot` (the desktop app's) | model (a `magpie` entry in `provider_sources` and magpie's models in `provider`, the user's own entries kept; the default chat model in `agent_runner.config.model.provider_id`, or `provider_settings.default_provider_id` on AstrBot before 4.28's agent runner; restart AstrBot after connecting; Docker installs aren't reached) |
 | QwenPaw      | each agent's `agent.json` in its workspace (`~/.qwenpaw/workspaces/<agent>`, the agents listed in `config.json`), under `$QWENPAW_WORKING_DIR`, else a legacy `~/.copaw`, else `~/.qwenpaw` | model (a `magpie` custom provider in `providers/custom/magpie.json` under QwenPaw's secret folder, `$QWENPAW_SECRET_DIR` or `~/.qwenpaw.secret`, OpenAI Chat at the gateway with magpie's models; the agent's `active_model` set to it, what was there put back on Disconnect; one row per agent, `qwenpaw` the default and `qwenpaw#<id>` the others; an agent on an ACP backend isn't listed; restart QwenPaw after the first connect), effort (the agent's `thinking_level`; magpie's models with reasoning levels are declared `thinking_param_style: "effort"` so QwenPaw applies it) |
-| OpenClaw     | `openclaw.json` in `~/.openclaw` (`$OPENCLAW_CONFIG_PATH`, `$OPENCLAW_STATE_DIR`, `~/.openclaw-<profile>` for `$OPENCLAW_PROFILE`, `~` as `$OPENCLAW_HOME`) | model (a `magpie` provider in `models.providers`, `openai-completions`, with magpie's models in it; `agents.defaults.model`'s primary set to it, what was there put back on Disconnect; `magpie/*` added to a `modelPolicy.allow` that would refuse it; the user's own keys in the provider and its models kept; a chat already on a model keeps it until `/model default`) |
+| OpenClaw     | `openclaw.json` in `~/.openclaw` (`$OPENCLAW_CONFIG_PATH`, `$OPENCLAW_STATE_DIR`, `~/.openclaw-<profile>` for `$OPENCLAW_PROFILE`, `~` as `$OPENCLAW_HOME`) | model (a `magpie` provider in `models.providers`, `openai-completions`, with magpie's models in it; `agents.defaults.model`'s primary set to it, what was there put back on Disconnect; `magpie/*` added to a `modelPolicy.allow` that doesn't let all of magpie's models through; the user's own keys in the provider and its models kept; a chat already on a model keeps it until `/model default`) |
 | jcode        | `config.toml` in `$JCODE_HOME`, else `~/.jcode` | model (a `[providers.magpie]` profile, `openai-compatible`, with magpie's models in it; `[provider] default_provider`/`default_model` set to it, what was there put back on Disconnect; the user's own keys in the profile, such as `headers` and a model's `reasoning_effort`, kept; restart open jcode sessions after connecting) |
 | Dim (alpha, `dima`) | Dim's built-in **Magpie** provider, through Dim's own daemon (`$DIMCODE_HOME`, else `~/.dimcode-alpha`), and magpie's own `dim.json` beside its settings | model (Dim's Magpie provider gets the gateway's `/v1` and magpie's key, is turned on and made Dim's model, so a plain `dima` runs on magpie; no other provider is touched, and a key or address you set on the Magpie entry yourself is kept. Picking Dim's own again turns the entry off and puts back the model Dim was on. When Dim's daemon can't be reached, a `dima` function in your shell profiles starts it with `DIM_BASE_URL`, `DIM_API_KEY`, `DIM_MODEL` and the token limits for that run instead) |
 | Mistral Vibe | `config.toml` in `$VIBE_HOME`, else `~/.vibe` | model (a `[[providers]]` entry named magpie with the gateway's `/v1` and the key as an `Authorization` header in `extra_headers`, since Vibe reads keys only from the environment; one `[[models]]` entry per model, aliased `magpie/<provider>/<model>`; `active_model` set to the alias, what was there put back on Disconnect; a `thinking` level the user set on a model kept; restart open vibe sessions after connecting). Vibe Desktop (bundle `ai.mistral.lechat.desktop`; `le-chat-desktop\Vibe.exe` on Windows) runs the same app server on the same file, lists the agent with no CLI installed, and reads the file when a chat starts |
@@ -156,13 +156,13 @@ line; agents connected to magpie lose it when it quits.
 | Cline (CLI)  | `~/.cline/data/settings/providers.json` (`$CLINE_DIR`) | model, effort (magpie takes its openai-compatible provider) |
 | Qoder (CLI)  | `~/.qoder/settings.json` (`$QODER_CONFIG_DIR`) | model, effort (a `magpie` custom provider; needs a Qoder plan with BYOK) |
 | Qoder CN (CLI) | `~/.qoder-cn/settings.json` (`$QODERCN_CONFIG_DIR`) | model, effort (as Qoder; its own accounts, a Qoder CN plan with BYOK) |
-| Grok Build   | `~/.grok/config.toml` (`$GROK_HOME`) | model, effort |
+| Grok Build CLI | `~/.grok/config.toml` (`$GROK_HOME`) | model, effort |
 | Kigi         | `~/.kigi/config.toml` (`$KIGI_SHARE_DIR`) | model, effort (Grok Build's tables; Kigi is its fork) |
 | Grok App     | `agent-home/config.toml` in its data folder (`$GROK_APP_HOME`, else `~/Library/Application Support/com.grokapp.grok-app`, `%APPDATA%\grokapp\grok-app\data`, `$XDG_DATA_HOME/grok-app`, or `~/.grok-app`) | model (a `[model.magpie]` custom provider under Accounts, with magpie's models and their effort levels in `app_models`; the route, `[models] default`, stays until the user presses Use on magpie there (one of the App's own routes picked in magpie is written as the route, and magpie's channel goes); a route an older magpie set to `magpie` is put back once; Disconnect drops the channel and puts the route back only if it is still `magpie`, else the one it was on before Connect if none is left; a model or default effort picked in the App kept; instructions, MCP and skills are the Library's Grok App row on agent-home; RTK has no hook for it or for Grok Build) |
 | ZCode        | `~/.zcode/v2/provider_config.json` and `config.json`, under the data folder moved in ZCode's settings (`dataBaseDir`); `~` is `$HOME` when set, on Windows too, as ZCode reads it before `%USERPROFILE%` | provider (magpie's models in ZCode's picker) |
 | WorkBuddy    | `~/.workbuddy/models.json` (`$WORKBUDDY_CONFIG_DIR`) | provider (magpie's models in WorkBuddy's picker) |
 | WorkBuddy AI | `~/.workbuddy-ai/models.json` (the international build) | provider (magpie's models in WorkBuddy AI's picker) |
-| CodeBuddy (CodeBuddy Code CLI, CodeBuddy IDE) | `~/.codebuddy/models.json` (`$CODEBUDDY_CONFIG_DIR` for the CLI), `settings.json` | model (magpie's models in its list; the CLI session's model; the IDE picks from the list) |
+| CodeBuddy (CodeBuddy Code CLI, CodeBuddy IDE) | `~/.codebuddy/models.json` (`$WORKBUDDY_CONFIG_DIR`, then `$CODEBUDDY_CONFIG_DIR`; in WorkBuddy's folder it is WorkBuddy's file, written as WorkBuddy's row writes it), `settings.json` (`$CODEBUDDY_CONFIG_DIR`) | model (magpie's models in its list; the CLI session's model; the IDE picks from the list) |
 | Raycast      | `~/.config/raycast/ai/providers.yaml` in the user's folder, on Mac and Windows | provider (a `magpie` entry in Raycast AI's Custom Providers, magpie's models in its model picker; Raycast Pro; the user's providers, `tools` and comments kept) |
 | Kiro Crew    | `~/.kiro/crew/config.json` (`$KIROCREW_HOME`; `config.local.json` over it is left alone) | provider, harness (`agent.acp_backend`, and `agent.member_acp_backend` for a harness that can dispatch: an agent connected to magpie, so its models are magpie's: the one Crew is set to is connected along with it when it isn't yet, and disconnected with it again; the user's value is put back on Disconnect) |
 | OpenPencil   | `openpencil/settings.json` in the config folder: `~/Library/Application Support` (macOS), `$XDG_CONFIG_HOME` or `~/.config` (Linux), `%APPDATA%` (Windows) | provider (a `magpie` entry in its `builtin_agents`, magpie's models in its chat's model picker; the user's entries and settings kept; refused while OpenPencil runs, as it writes the file back when it quits) |
@@ -173,7 +173,12 @@ line; agents connected to magpie lose it when it quits.
 | NewMax       | `newmax.db` (SQLite, the row `app` of its `settings` table) in `$NEWMAX_USER_DATA_DIR`, else `~/.newmax` (every OS) | provider (a `magpie-gateway` entry in its `providers` and `providerOrder`, magpie's models in its model picker; the rest of the row kept byte for byte; refused while NewMax runs, as it writes its settings back whenever one changes) |
 | PopAgent     | the data `providerSettings.document` in its defaults domain `ai.popagent.app` (macOS; the account's own, whatever HOME says) | provider (a custom provider with a fixed id, keyless at `<gateway>/agent/popagent/v1`, magpie's models in its model picker; the rest of the document kept byte for byte; refused while PopAgent runs, as it writes its providers back whenever one changes in it) |
 | Tinycast     | the data `aiConnections` in its defaults domain `com.abueammar.tinycast` (macOS; the account's own, whatever HOME says) | provider (an `openAICompatible` connection with a fixed id, keyless at `<gateway>/agent/tinycast/v1`, magpie's models with their reasoning levels in its AI chat's model picker; the user's connections kept byte for byte; Tinycast reads it at start, so the row offers a Restart) |
-| PI-Desktop   | `pi.sqlite` (SQLite, its `providers` table; the key in `secrets/`, AES-256-GCM under `secrets/.machine-key`) in `$PI_DESKTOP_DATA_DIR`, else the data root of `PI-Desktop/storage-location.json` in the app data folder (`~/Library/Application Support`, `%APPDATA%`, `$XDG_CONFIG_HOME` or `~/.config`), else `~/.pi-desktop` | provider (a `magpie` row on Chat Completions at the gateway's `/v1` with PI-Desktop's own key, magpie's models in its `config_json`; the user's name, on/off and other settings of the row kept; a running PI-Desktop lists it once restarted) |
+| Wox          | `wox.db` (SQLite, its `wox_settings` row `AIProviders`) in the folder `~/.wox/.userdata.location` names, else `~/.wox/wox-user` (every OS) | provider (an entry of Wox's own `magpie` provider type, no alias, at the gateway's `/v1` with the key that names Wox; the user's other providers kept byte for byte, and one of their own named `magpie` put back on Disconnect; Wox lists magpie's models from the gateway's `/v1/models`; a running Wox holds what it read at start, so the row says to restart it and offers a Restart on macOS) |
+| Juggler      | `accounts.json` and `credentials.json` in Juggler's config folder: `$JUGGLER_CONFIG_DIR`, else `~/.juggler` (macOS, Windows) or `$XDG_CONFIG_HOME/juggler`, `~/.config/juggler` (Linux) | provider (an `openai-compatible` account `custom-magpie` at the gateway's `/v1`, its key `custom_magpie_api_key` the one that names Juggler; the user's other accounts and keys kept byte for byte, and one of their own at `custom-magpie` put back on Disconnect; Juggler lists magpie's models from the gateway's `/v1/models`; a running Juggler lists its accounts as it starts, so the row says to restart it and offers a Restart on macOS) |
+| NextAI Translator | `config.json` in its config folder `xyz.yetone.apps.openai-translator` (`~/Library/Application Support` on macOS, `%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or `~/.config` on Linux) | model (`apiModel`; with it `provider` `OpenAI`, `apiURL` the gateway, `apiURLPath` `/v1/chat/completions` and `apiKeys` the key that names NextAI Translator; what the user had in those five is put back on Disconnect, every other setting kept byte for byte; NextAI lists magpie's models from the gateway's `/v1/models`; a running NextAI reads its settings as it starts, so the row says to restart it and offers a Restart on macOS) |
+| DeepTutor | `data/user/settings/model_catalog.json` in Open DeepTutor's runtime home `Open DeepTutor/workspace` (`~/Library/Application Support` on macOS, `%LOCALAPPDATA%` on Windows, `$XDG_CONFIG_HOME` or `~/.config` on Linux) | model (a profile `llm-profile-magpie` in `services.llm.profiles`, binding `custom`, `base_url` the gateway's `/v1`, `api_key` the key that names DeepTutor, `api_format` `openai_chat`, made the active one through `services.llm.active_profile_id` and `active_model_id`; Disconnect takes it out and puts back the active ids the user had; the user's own profiles, embedding and search are kept as written; written under DeepTutor's own lock; a running DeepTutor keeps the chat settings it resolved, so the row says to restart it and offers a Restart on macOS; its Settings list magpie's embedding, speech, transcription and image models too, each on its own page; which one a knowledge base or a voice uses is picked there, and magpie never sets or changes it; its Search page can add magpie as well, which then searches with what Settings › Models › Web search has, through the profile's `service_overrides.search`, and is never made the search in use by magpie; Disconnect takes a search added from magpie out too, as DeepTutor's searches fail with its provider gone, and connecting again puts it back); MCP servers from the Library in `data/user/settings/mcp.json` beside it, under `servers` |
+| PI-Desktop   | `pi.sqlite` (SQLite, its `providers` table; the key in `secrets/`, AES-256-GCM under `secrets/.machine-key`) in `$PI_DESKTOP_DATA_DIR`, else the data root of `PI-Desktop/storage-location.json` in the app data folder (`~/Library/Application Support`, `%APPDATA%`, `$XDG_CONFIG_HOME` or `~/.config`), else `~/.pi-desktop` | provider (a `magpie` row on Chat Completions at the gateway's `/v1` with PI-Desktop's own key, magpie's models merged into its `config_json`; the user's name, on/off, default model, per-model settings and other settings of the row kept; a running PI-Desktop lists it once restarted) |
+| GitHub Copilot | `data.db` (SQLite, its `model_providers` and `provider_models` tables) in `$COPILOT_HOME`, else `~/.copilot`, the folder Copilot CLI keeps its settings in (every OS) | provider (a `custom` provider `magpie` on Chat Completions at the gateway's `/v1`, keyless with an `Authorization` header naming GitHub Copilot, and one row per magpie model; the user's name, other settings and headers, their own providers and the models they added are kept; a running GitHub Copilot lists it once restarted) |
 | LiveAgent    | `config.json` (JSONC, K-brain's) in `$LIVEAGENT_HOME`, else `$K_BRAIN_HOME`, else the folder `~/.liveagent/data-dir.json` points to, else `~/.liveagent` (every OS) | provider (`magpie`, `magpie-responses` and `magpie-anthropic` entries in its `providers`, each model on the one of the API it is served on natively: Chat Completions and Responses at the gateway's `/v1` as OpenAI providers whose request format the user can switch in LiveAgent and magpie keeps, Anthropic Messages at its root; magpie's models in its model picker; a model or provider of magpie's deleted in LiveAgent stays out; a default still K-brain's own demo model becomes magpie's first; refused while LiveAgent or its `k-brain` backend runs, as it writes its settings back whenever one changes) |
 | T3 Code      | `~/.t3/userdata/settings.json` (`$T3CODE_HOME/userdata`) | provider (a `magpie` provider instance on Claude Code, magpie's models as its custom models; a `magpie-codex` instance on Codex, whose `launchArgs` are Codex's own `-c` overrides to magpie and a `magpie-codex-models.json` catalog beside the settings. The harness is picked in T3's model picker) |
 | OpenMausBot  | `~/.openmausbot/config.json` (`$OMB_DATA_DIR`) | provider (a `magpie` engine in `instances`: OpenMausBot's own Claude endpoint shape, Claude Code with `ANTHROPIC_BASE_URL` at the gateway and magpie's models as its `endpointModels`, in its own `CLAUDE_CONFIG_DIR` under `providers/magpie`; with no `claude` CLI for OpenMausBot to run (one named on magpie's engine counts, and is kept), OpenMausBot's own OpenAI-compatible engine instead, back to the Claude endpoint once one is found: `openai-compat`, `url` the gateway's `/v1`, magpie's key and models as `managedModels`. With no `instances` saved, OpenMausBot's default engines are written beside it. OpenMausBot reads it when it starts) |
@@ -359,6 +364,18 @@ running on another host. On macOS, if the configured binary does not resolve to
 a `.app` bundle, Magpie falls back to the standard Zed application locations
 when authorizing the gateway credential.
 
+#### ZCode's command
+
+Magpie finds ZCode by its desktop app or by a `zcode` command, such as the
+community's build for Windows (npm's `zcode-app-cli`): both keep their
+providers in `~/.zcode`. When the command has another name or is on no PATH, name it
+before starting Magpie:
+
+```sh
+export MAGPIE_ZCODE_BIN="$HOME/tools/zcode"
+magpie serve
+```
+
 ## Providers and the gateway
 
 Every model an agent can pick is spelled `provider/model` and served by
@@ -374,18 +391,30 @@ magpie providers                        # host, key, exposed models, who uses wh
 magpie provider deepseek                # one provider in detail
 magpie provider models deepseek         # re-fetch the vendor's list (add ids to choose which to expose)
 magpie provider models deepseek +deepseek-v4 -deepseek-chat   # expose one more, take one out; the rest stay
+magpie provider models codex +gpt-5.6-sol   # one ChatGPT's list hides or no longer has is offered too, as you named it
 magpie provider models deepseek a b c   # the whole list of models to expose, replacing it (all: the default)
 magpie provider refresh deepseek        # re-fetch it, and drop picks it no longer has (the TUI: m)
 magpie provider models openrouter free  # serve only the models it lists free, as they change (best: the newest of each family)
-magpie provider refresh-every relay 6h  # the gateway fetches its list every 6h (1d, 30m; off; at least 10m; a Remote magpie 10m, one under free or best 6h, unless set)
+magpie provider refresh-every relay 6h  # the gateway fetches its list every 6h (1d, 30m; off; at least 10m; a Remote magpie 10m, any other with a fetched list 6h, unless set)
 magpie provider auto-include relay 'gpt-*' 're:claude-.*'  # a newly listed model these match is exposed (none clears)
 magpie provider test deepseek           # one tiny request per API, with latency
 magpie provider key deepseek sk-…       # replace the key
 pbpaste | magpie provider key deepseek -   # read it from stdin, out of the shell's history (--stdin too; add takes - as well)
 magpie provider rm deepseek
+magpie provider budget deepseek day 5    # past $5 a day (week, month; ¥140 in yuan; off) routing passes it over
+magpie provider budget deepseek day 100m tokens  # past 100M tokens a day, from any agent or key (--cache-reads; tokens off)
+magpie provider agents claude claude    # only these agents may use it (claude,codex; all: every agent)
+magpie provider listed deepseek ungrouped  # agents list its models but for those in a routing group (yes: all; no: none, only its groups)
 magpie models                           # the catalog agents see
+magpie models infinitary                # what one agent is shown, and the address magpie writes it
 magpie claude deepseek/deepseek-chat    # use it
 ```
+
+`magpie models <agent>` ends on the address that agent is given, without
+a key: `/agent/<id>/v1` for an agent an address names (Infinitary,
+OpenBot, Craft Agents, Obsidian, PopAgent, Tinycast, Cindy), the distro's
+way to the gateway for one in WSL, the gateway's `/v1` otherwise
+(`Agent.V1`, #10853).
 
 A word that starts with `-` and is no flag of magpie's is refused with the
 command's usage, and nothing is written; a flag typed where a name, a key
@@ -396,6 +425,14 @@ Anthropic-compatible base), or both, plus `responses=` when the vendor has a
 separate Responses endpoint, `catalog=` to borrow a models.dev list, and
 `models=` to name the models to expose. Anything a preset does not know can
 be overridden the same way.
+
+`decisions=` is where OpenAI's Decisions API is asked with the provider's
+key, when that isn't where chat goes: a relay for chat, say, beside
+`magpie provider set relay decisions=https://api.openai.com/v1` (the
+editor's Decisions address). `magpie provider <id>` prints it, and an empty
+one asks where chat goes again. A sign-in, a plugin's provider, Azure
+OpenAI, Vertex AI and a Remote magpie are asked at their own address and
+refuse it.
 
 A model whose vendor answers that it is deprecated or retired (OpenCode
 Zen's 410 "Model exo-free has been deprecated.") leaves that provider's
@@ -450,10 +487,31 @@ the member a turn would go to first decides. `search=no`, the default,
 keeps magpie's search; Settings › Models › Web search set to magpie's
 search for models that search by themselves wins over it.
 
+`POST /firecrawl/v2/search` answers Firecrawl's search from the same
+searches Settings › Models › Web search has, for an app that takes an
+address for its Firecrawl: give it `http://127.0.0.1:3425/firecrawl`, or
+the whole path where the app wants one, and a gateway key where one is
+needed. It takes `query` and `limit` and answers each page's `url`, `title`
+and `description`; `scrapeOptions` is passed over, so no page's own text
+comes with it, and the rest of Firecrawl's API is a 501. A gateway key held
+to some MCP servers needs `magpie-web-search` among them.
+
 `magpie usage` (and `--csv`) takes `today`, `7d`, `30d` or `all`, each from a
 local midnight, or a window ending now: `--last 24h` (any Go duration, `90m`,
 or days as `1d` and `1.5 days`) or `--days 1.5`; the CSV then holds that
-window's calls only (#2075).
+window's calls only (#2075). `--agent <id>`, `--key <gateway key>` (its id
+or its name, or `none` for calls that carried no key), `--model <id>` (as
+the CSV's `model` column has it), `--provider <id>` and `--account <name>`
+narrow the summary and the CSV alike, together (#10921): `magpie usage
+--agent infinitary --key "Host A" today` is one host's calls when every
+host reports as the same agent. `--agent`, `--model` and `--provider` may
+be given more than once, for any of them. The token line ends with the
+calls' `cache hit` rate, worked out as the API's `cache_hit_rate` is
+(below). While magpie can't read its usage log, or an archived part of it,
+the command prints what it could read, then says which file it is and that
+calls may be missing, and exits with an error (#11204). With nothing read
+it prints that error alone, `--csv` too: no header, which would be a file
+of no calls.
 
 `magpie usage` also lists **upstream provider keys** to help check upstream bills.
 Each request records the fingerprint and saved name of the key that actually
@@ -492,7 +550,11 @@ whether Fast ran or not, so from it those are left empty too. The JSON
 log keeps them as `tier_asked`, `tier_sent` and `tier_served`, and each
 try in `/v1/magpie/route` has `tier` and `tier_served`. A request's row
 on the Requests page shows them as Service tier (asked, sent when it
-differs, answered). Then
+differs, answered), and the list puts a bolt after the model of a
+request sent Fast (`priority`, Claude's `fast`, or a reply that named
+`priority`), two for Ultrafast, after the model served where a narrow
+window leaves Sent out; a Fast only asked for has none (`ledFast` in
+the Usage page's `page.js`). Then
 `upstream_stop`, why the upstream said its reply ended, in its own
 words (`stop`, `tool_calls`, `end_turn`, a Responses reply's
 `completed`), empty when it said none; a request's row on the Requests
@@ -509,9 +571,11 @@ the time from the first output to the last, summed per request: the
 tokens of every timed request over the sum of their windows, so concurrent
 subagents never add up. The first output is the earlier of the first content
 and the first sign the stream gave of reasoning (a reasoning item's or a
-thinking block's start, or reasoning deltas over 100 ms or more; a summary is
-no sign). A reply whose stream didn't show its reasoning being written (none
-of it streamed, sealed thinking first, a summary, or deltas that came at once
+thinking block's start — a vendor's `encrypted_content` on the item seals it
+only when no reasoning follows the start — or reasoning deltas over 100 ms or
+more; a summary is no sign). A reply whose stream didn't show its reasoning
+being written (none of it streamed, sealed thinking that came whole, a start
+with nothing after it, a summary, or deltas that came at once
 or showed far fewer bytes than the reasoning tokens counted) is timed from
 when its request went to the vendor: its reasoning was written before the
 stream showed anything, so counting it in a window that starts after it read
@@ -583,8 +647,9 @@ It lists **accounts** too: each Codex, Claude or other subscription account's
 tokens and cost, by the account that actually answered — the one that took
 over after a failover, the one `X-Magpie-Account` pinned. The account is named
 as the Routing view names it (its email or login, never a token); the CSV
-adds `provider_account` (JSON `providerAccount`), `magpie usage --csv
---account <name>` keeps one account's calls, and the app's Usage page has an
+adds `provider_account` (JSON `providerAccount`), `magpie usage
+--account <name>` keeps one account's calls (`--provider <id>` one provider's,
+by the CSV's `provider` column), in the summary and with `--csv`, and the app's Usage page has an
 Accounts list and an Account filter on Requests. An older record names the
 account its call went out as when its host says so (`chatgpt.com as
 dee@example.com`); otherwise it appears as **account not recorded**, never
@@ -664,7 +729,28 @@ at a URL on the gateway kept for an hour (the same key reads it), a video at
 `--model`). Left out, the one in Settings is used. One that isn't listed, or
 that a gateway key may not use, is refused with the models that may be used.
 
-WorkBuddy (China)'s daily check-in (签到) is pressed from the app's Usage card
+Magpie Image Recognition (*Library → MCP → Discover*, or
+`/mcp/magpie/vision` as an HTTP MCP server) has `read_video` beside
+`analyze_image`, for a model that sees but takes no video from its agent,
+such as GPT on a ChatGPT subscription in Codex, where a video dropped into
+the chat arrives as a path. The model calls it with that `path`, and
+optionally `start` and `end` in seconds and `fps`, and gets still frames with
+their times and the sound as WAV. A picture that stays the same is given once,
+with until when. One call returns at most 32 frames of up to
+768 px, 60 seconds of sound and 8 MB, and says what it left out, so a model
+looks at the whole video first and then at a short part at a higher rate. The
+frames stay in the conversation and are sent again with each turn, so they
+use up allowance as pictures do. Whether the sound reaches the model is up to
+the agent and the model: some drop audio. It reads MP4, MOV, MKV, WebM and
+AVI. macOS decodes an MP4 or MOV with H.264 or HEVC itself; what it can't
+(WebM, MKV, and AV1 on most Macs) is read with your own `ffmpeg` and
+`ffprobe` when they are installed, from Homebrew too. Windows and Linux need
+both, on the `PATH`. magpie never installs them. It needs no image
+recognition model, and only an agent on the computer magpie runs on can use
+it, with a gateway key that isn't held to models, accounts or a spend limit.
+
+WorkBuddy's daily check-in (签到), in WorkBuddy (China) and, since its 5.12.5
+(plugin 0.2.71), WorkBuddy AI, is pressed from the app's Usage card
 (*Check in now*), `magpie accounts checkin`, or `c` on the TUI's Usage page,
 which checks in every account signed in on this computer at once; its
 WorkBuddy lines say how today's went. A shared magpie's accounts are checked
@@ -679,11 +765,32 @@ says its auto check-in is off. The choice is kept in `checkinOff` in
 (`workbuddy|<uid>`), and set with `POST /api/settings/checkin-account
 {key, on}`.
 
+*Check in all* (the Usage page's, `magpie accounts checkin` and the TUI's
+`c`) can leave a vendor's check-in out, or one of its accounts (#9907):
+*Take part in Check in all*, the last row of each check-in list in the
+provider's editor, is Off/On for one account and, for two or more, a menu
+of the ones it takes. The daily check-in and *Check in now* still check
+them in. The choice is kept in `checkinAllOffBy` (by the check-in's key:
+`workbuddy`, `trae`, `plugin:<provider>`, `relay:<provider>`) and
+`checkinAllOff` (by account, as `checkinOff`), and set with `POST
+/api/settings/checkin-all {by, off, skip}`.
+
 A plugin whose `auth` hook has `checkin` checks its own accounts in the same
 way: once a day while its switch under **Settings → Usage → Plugins** is on,
 with the result on each account's Usage card. A check-in the vendor wants a
-captcha for is shown as such (check in in the vendor's app); magpie never
-solves captchas. See [provider-plugins.md](subsystems/provider-plugins.md#a-plugins-daily-check-in).
+captcha for is shown as such, with the plugin's message saying where to
+answer it when it gives one (plugins#2220), else "check in in its own app";
+magpie never solves captchas. A claim only the user can finish on the
+vendor's page, such as picking a billing account and accepting its terms,
+is shown as "Needs your action" with the plugin's message (`action_required`,
+#9960); it isn't counted as checked in or failed, and *Check in now* asks
+again once you have done it. See [provider-plugins.md](subsystems/provider-plugins.md#a-plugins-daily-check-in).
+
+When a daily check-in magpie makes by itself keeps failing (three answers in
+a row, about an hour), or can only be finished by you, the app shows a
+notification, once until that account's check-in works again. It goes to
+your alert channels too. Turn it off with **Settings → Usage → Failed
+check-in alert** (`checkinAlertOff` in `settings.json`).
 
 A plugin can also declare its own switches for its provider (`auth.options`).
 They are listed under **Plugin options** in the provider's editor, an Off/On
@@ -704,14 +811,16 @@ sharing is on. Create a named key for each client and copy it from its row.
 To move from another gateway without touching its clients, enter the key they
 already send in **Your own key (optional)** (8–256 characters, no spaces, not
 starting with `sk-magpie-`, unlike any other key); left empty, magpie makes
-one. The list shows only its last four characters, and it is counted,
+one. A value that is one of your providers' API keys is taken only after you
+confirm it, since whoever has the gateway key can then use that provider's
+account directly, without magpie. The list shows only its last four characters, and it is counted,
 limited and restricted as any other key, from this computer too.
 Rename, disable, rotate or remove keys independently; rotation and removal
 ask for confirmation. Rotation keeps the name, enabled state, limits and usage
 history; other keys are unchanged. Its dialog takes an optional value of
 your own, checked as a new key's is (8–256 printable ASCII characters, no
-spaces, not starting with `sk-magpie-`, no other gateway key's and none of
-your providers' API keys); left empty, magpie makes one. While sharing is on, **Gateway → Connect**
+spaces, not starting with `sk-magpie-`, no other gateway key's, and one of
+your providers' API keys only once confirmed); left empty, magpie makes one. While sharing is on, **Gateway → Connect**
 offers loopback and shared addresses, plus enabled gateway keys, for all
 connection examples. With sharing off, Connect keeps the original **API key**
 field and local `magpie` token, without a gateway-key picker. Its arbitrary
@@ -730,6 +839,7 @@ magpie gateway-key limit <id> week --tokens 2m --cost 5   # its own limit
 magpie gateway-key limit <id> list     # each limit, used, left and reset
 magpie gateway-key limit <id> 10d --tokens 5m   # every 10 days, from now
 magpie gateway-key limit <id> total --cost 300  # $300 in total, until reset
+magpie gateway-key limit <id> month --reset-day 15 --reset-at 09:30 --zone Asia/Shanghai --cost 20   # a month from the 15th, 09:30 Shanghai
 magpie gateway-key limit <id> account --account codex/me@example.com --window 5h --tokens 2m   # with that account's 5 hours
 magpie gateway-key limit <id> account --account codex/me@example.com --window Weekly --stop-at 80   # stops once that week is 80% used
 magpie gateway-key limit <id> 5h --tokens 200k  # every 5 hours, from now
@@ -750,12 +860,22 @@ magpie gateway-key groups set Work codex/me@example.com   # every key naming Wor
 magpie gateway-key mcp <id> github fs/read_file   # only these MCP servers and tools
 magpie gateway-key mcp <id> none        # no MCP server (all: every one)
 magpie gateway-key quotas <id> on      # told the quotas of what it may use
+magpie gateway-key kinds <id> all      # /v1/models lists its image, video, embedding and rerank models too (chat: chat models alone)
+magpie gateway-key levels <id> low high  # the lowest and highest thinking levels it may use (any: an open end; one any: every level)
 magpie gateway-key admin <id> local     # may manage magpie through /v1/magpie/admin/, from this computer (any: from the network too; off)
+magpie gateway-key usage <id> on        # the magpie that uses it may show this computer's usage and routing (off)
+magpie gateway-key library <id> any     # may write the Library's instructions and skills through /v1/magpie/admin/library/, and nothing else there (local; off)
 ```
 
 Each gateway key can have its own **limit**: a token total, an estimated
 cost in US$, or both, per day, week or month (calendar windows in local
-time: from midnight, from Monday, from the 1st), every N days (#1509;
+time: from midnight, from Monday, from the 1st), a month with a reset of
+its own (**Per month with a custom reset…**, OoopsHh on X: a day from 1 to
+31, a time and an IANA time zone, as a provider key's spend cap has; days
+29 to 31 are the month's last day in a shorter one, and with no zone it
+follows Settings' time zone; CLI `month --reset-day <1-31> [--reset-at
+HH:MM] [--zone <zone>]`, kept as `monthly` beside `"period": "month"`; a
+month limit without one renews on the 1st as before), every N days (#1509;
 N from 1 to 3650) or every N hours (#2102; N from 1 to 8760, such as 5 for
 a subscription's 5-hour pace), or **in total** (`total`, @Cyrus_4433 on X):
 a limit that never resets by the clock, counted from when it is set and
@@ -775,7 +895,8 @@ ended, so a restart, a time-zone change or a daylight-saving shift doesn't
 move it. Changing only
 the caps or **Count cache reads too** keeps the cycle; changing N or the
 period, or turning the limit on, starts a new one then. Set it with **Limit** on
-the key's row (saved with Save) or `magpie gateway-key limit`; the row shows
+the key's row, or in the row's **⋯** where it doesn't fit (saved with Save), or
+`magpie gateway-key limit`; the row shows
 what the key has used, what is left and when it resets. A key can have up to
 five limits, each in a window of its own (#2227), such as $3 every 5 hours and
 $20 a week, as a subscription's two windows: **Add a limit** in the editor or
@@ -802,7 +923,7 @@ streamed reply is settled when it ends with the usage its vendor reported.
 editor's resets the limit it is open on, the CLI's every limit, or the nth
 with `reset <n>`. An
 N-day or N-hour key starts a new cycle then. A day, week or month key keeps
-its window's end (midnight, Monday, the 1st): only the calls before the
+its window's end (midnight, Monday, the 1st, or its own reset): only the calls before the
 reset stop counting, so it doesn't drift off the calendar. The reset is
 stored with the key (`since` in caller-keys.json, magpie's own: a value a
 client sends is ignored), so it survives a restart; the usage log itself is
@@ -819,7 +940,9 @@ cap on requests at once) is told `full: true`; a magpie that adds this
 one as a Remote magpie with such a key takes its MCP servers, skills and
 prompts at once. A magpie that has this
 one as a Remote magpie provider shows each of its keys' limits on its
-Usage page this way (#1547). Requests from
+Usage page this way (#1547), including model-scoped limits with their
+models in the window's name, and marks the whole key used up only when a
+whole-key limit is spent (#10867). Requests from
 this computer that send no gateway key are not limited; a gateway key used
 from this computer is.
 
@@ -851,7 +974,8 @@ providers. Gateway → Gateway keys shows that address with a Copy button,
 so it can be handed out with the keys.
 
 A gateway key can also be held to some **models** (#882): pick them with the
-**All models** badge on the key's row, or run `magpie gateway-key models <id>
+**All models** badge on the key's row (in the row's **⋯** where it doesn't
+fit), or run `magpie gateway-key models <id>
 openai/gpt-5 anthropic/*` (`all` takes the restriction off). A pattern is
 `<provider>/<model>` or `<provider>/*`, matched against the provider that
 serves the call, so a bare model name is resolved first, or a routing group,
@@ -936,7 +1060,12 @@ uses as its models allow. A key that lists accounts and **no model** may use
 only the models of those accounts' providers (`access.HeldModels`, each
 `<provider>/*`): ticking only an account narrows the key to it, where it
 used to leave the key every model of every other provider (Linka on
-Discord). The list keeps an account by its stable id, kept
+Discord). Models and accounts together hold each provider apart
+(mayne_wong on X): a provider with an account picked is every model of
+it on those accounts, unless some of its models are picked, which then
+narrow it; a model picked of another provider never takes it away. A
+regular expression, or a wildcard before a model's last `/`, may name
+any provider's models, so beside one no account adds its provider. The list keeps an account by its stable id, kept
 through renames, shown by who is signed in; one gone later — a key
 rotated, an account signed out, an account of an agent that keeps no
 logins renamed — is kept as it is, matching nothing, so the key is held
@@ -999,7 +1128,12 @@ model_catalog_url = "http://192.168.1.20:3425/v1/codex/models"
 env_key = "MAGPIE_API_KEY"   # the gateway key
 wire_api = "responses"
 supports_websockets = false
+http_headers = { "x-openai-actor-authorization" = "magpie" }   # Codex's image tool
 ```
+
+Codex offers its image tool (`image_gen`) on a provider of its own only with
+that header; without it the model says built-in image generation is
+unavailable.
 
 The list is the models the shared magpie shows Codex (its Agents page
 picks), each as the `model_catalog_json` magpie writes for a Codex on its
@@ -1017,18 +1151,76 @@ A request that reaches loopback through a proxy or tunnel on this computer
 HTTP proxy, Caddy, nginx) is someone else's, and is answered as one from
 another machine (#1022): it carries a forwarding header (`Forwarded`,
 `X-Forwarded-For`, `X-Real-IP`, `Cf-Connecting-IP`, `True-Client-IP`,
-`Tailscale-User-Login`), which no agent sends. Without sharing it is refused;
-with sharing, or a `MAGPIE_ADDR` on the network, it needs an enabled gateway
-key, as from the network. This
+`Tailscale-User-Login`, or a tunnel's own mark: `Cf-Ray`, `Cdn-Loop`,
+`Tailscale-Funnel-Request`, `X-Forwarded-Host`, `Via`), which no agent sends. Without sharing it is refused;
+with sharing, a `MAGPIE_ADDR` on the network, or **Settings → Network and
+sharing → Advanced → Answer tunnels on this computer** on, it needs an
+enabled gateway key, as from the network. This
 covers every route: the model APIs, quotas, MCP sign-ins. To serve magpie
-through a Cloudflare Tunnel, turn on **Settings → Network and sharing → Share on local network**,
-add a gateway key for each client, point the tunnel's service at
-`http://127.0.0.1:3425`, and give clients the tunnel's address with that key.
+through a Cloudflare Tunnel (a named one or a quick
+`cloudflared tunnel --url http://127.0.0.1:3425`), Tailscale Funnel or
+ngrok, to a cloud agent for instance, turn on **Answer tunnels on this
+computer** (`magpie lan tunnels on`), add a gateway key for each client,
+point the tunnel's service at `http://127.0.0.1:3425`, and give clients the
+tunnel's address with that key. The gateway keeps listening on loopback
+alone, so other computers on the network still don't reach it; **Share on
+local network** answers tunnels too, and opens it to them. A tunnel to
+`magpie web`'s page port still needs sharing on: that port may listen on
+the network, and passes on whoever reached it with an `X-Forwarded-For`.
 A tunnel that forwards bare TCP (frp's `tcp`, `ssh -R`, socat) adds no header
 and can't be told from an agent here: point it at this computer's LAN
 address with sharing on, not at loopback. A proxy here that signs its
 clients in itself can be trusted with `MAGPIE_TRUST_PROXY=1`, which keeps
-what it forwards local, as before.
+what it forwards local, as before. The refusal names each forwarding header
+that came and its value. Trae CN's custom models arrive this way with no
+proxy of the user's: Trae's servers make the call and Trae's client here
+replays it, with an `X-Forwarded-For` of an address on Trae's side
+(#3439, #5073), so it needs sharing and a gateway key too. No header's
+value makes a request local: a client behind a tunnel can write
+`X-Forwarded-For: 127.0.0.1` itself, and a proxy here in front of
+another (a tunnel into nginx with `X-Forwarded-For $remote_addr`) puts
+loopback in it for everyone.
+
+On loopback the gateway takes any token, since only this computer reaches
+it there. To ask a key of this computer's own programs too (another
+account on a shared computer, a container on the host's network), turn on
+**Settings → Network and sharing → Advanced → Require a key on this
+computer** (`magpie lan localkey on`; off by default). magpie makes a
+random key once, keeps it in its folder (`local-key`, readable by you
+alone), and writes it into every agent it connected, in its key or, for an
+agent it writes no key for, first in its address
+(`http://127.0.0.1:3425/local-…/v1`); its MCP router entries, the servers
+Codex is given through it, plugins (`MAGPIE_KEY`) and magpie's own
+commands send it too. Infinitary, whose key you paste in it yourself, has a
+random key of its own, set or not: **Copy key** on its row on the Agents
+page, ended by disconnecting it there. While the setting is on, the address
+in Infinitary's file holds the local key as well. A request on loopback is
+then answered only with one of these keys or an enabled gateway key, on every
+route: the model APIs, `count_tokens`, `/v1/models`, quotas, the MCP
+router and plugins' paths. A request without one is refused 401, with a
+reason that names the setting.
+What carries a proof of its own is still answered without a key, as from
+another computer: the key and join pages, magpie's CA, an image link, an
+artifact's page and its runtime's calls, and `GET /` and `/v1`, which
+only say which magpie answers. Claude Code signed in with claude.ai is
+given the key while the setting is on, in place of its sign-in; connect
+it to its own account again after turning the setting off. Turning it off
+writes every agent back without the key.
+
+Infinitary refuses a whole reply that has its key anywhere in it, so a key
+that is a word (`magpie`, `magpie-infinitary`) loses every turn that names
+it, a folder's name included. Infinitary's row on the Agents page names the
+old key once Infinitary has sent one (not `magpie` at the plain `/v1`
+address, which any agent may send). To change it, copy Infinitary's key on
+the Agents page, edit the magpie connection in Infinitary, and paste it over
+the old one. For a connection you typed in by hand, turn Infinitary on in
+the Agents page first and copy the key only: choosing the file there would
+add a second connection. As you save, Infinitary checks each model you added
+again, with a few small requests each, and saves nothing while one of them
+fails; the old key goes on working. Then leave that model out and save
+again: untick it in Infinitary's models on magpie's Agents page for a
+connection from magpie's file, or use Infinitary's own **Remove the failing
+models** for one typed in by hand.
 
 To let other computers in only from some addresses, list them as IPs and
 CIDR ranges in **Settings → Network and sharing → Allowed addresses**, or in
@@ -1230,10 +1422,16 @@ provider's editor is given the Alibaba Cloud account's AccessKey ID and Secret
 Chat Completions at `/compatible-mode/v1` and Anthropic Messages at
 `/apps/anthropic`, and carry the plans' documented text models for when the
 host lists none. Bailian's also answers its decision model,
-`decision-model-preview`, on System One at `/compatible-mode/v1/systemone`
+`decision-model`, on System One at `/compatible-mode/v1/systemone`
 with the same key, so a routing group can pick it as its classifier. The
 same model on the Qwen AI platform's pay as you go is `qwen-decision`
-(`maas.qianwenaiapi.com`), and on a Bailian workspace `bailian-decision`.
+(`maas.qianwenaiapi.com`), and on a Bailian workspace `bailian-decision`,
+at `https://<workspace id>.<region>.maas.aliyuncs.com/compatible-mode/v1`
+for each region Bailian's decision API doc lists (Beijing, Singapore,
+Virginia, Frankfurt, Tokyo, Hong Kong). Its preview id,
+`decision-model-preview`, which magpie asked until 2026-12-15 and the doc
+no longer names (a Test of it answered 404), is read as `decision-model` where it is still saved (a
+provider's picked models, its fetched list, a group's classifier).
 Neither plan has an API for its credits: the console's subscription page
 shows them, so magpie shows no plan usage for these keys.
 
@@ -1243,8 +1441,20 @@ the `ark-beta-systemone-api: true` header magpie adds on Ark's host, and its
 one decision model `doubao-seed-2-1-lite-260915`. The Coding and Agent
 Plans' paths don't serve it, so it bills as pay as you go.
 
+Perplexity's deciders are `perplexity-decision`: a Perplexity API key (made
+at console.perplexity.ai), asked at `https://api.perplexity.ai/v1/decisions`
+with `pplx-decider-v1.3` or `pplx-decider-flash-v1.3`. `/v1/systemone` sends
+them the state, the questions and `images` (as image parts of the state).
+An NVIDIA NIM provider (`integrate.api.nvidia.com`) decides with
+`perplexity-ai/pplx-decider-v1.3` on its own key with nothing to set; it
+takes text only, so an object state goes as its JSON text. A System One URL
+you give ending in `/systemone` or `/decisions` is asked as it is; any other
+has `/systemone` added.
+
 A Google Gemini provider with an AI Studio key (the `google` preset) decides
-with `google/gemini-decision-1` on Google's Decisions API, on the same keys.
+with `google/gemini-decision-2` or `google/gemini-decision-1` on Google's
+Decisions API, on the same keys; a later `gemini-decision-<n>` Google lists
+is one of its decision models once the provider's models are fetched again.
 `/v1/systemone` sends it the state, the questions, and `images` and `audio`,
 each a list of data: URLs or URLs. A decision model that can't take audio
 is refused a request with audio, with a 400 that says so.
@@ -1269,14 +1479,14 @@ can't drift:
 | Route | What it does |
 | --- | --- |
 | `GET providers` | the Providers list, as the app shows it (keys masked) |
-| `POST provider/{action}` | `save`, `delete`, `on`, `off`, `name`, `efforts`, `images`, `arrange`, `route`, `affinity`, `sink`, `usefirst`, `test`, `models`, `list`, and each key's or account's setting (`accountcap`, `accountname`, `windowcap`, `accountweight`, `keyspendcap`, `keyexpiring`, …) |
+| `POST provider/{action}` | `save`, `delete`, `on`, `off`, `name`, `efforts`, `images`, `arrange`, `route`, `affinity`, `sink`, `usefirst`, `test`, `models`, `list`, and each key's or account's setting (`accountcap`, `accountname`, `windowcap`, `accountweight`, `keyspendcap`, `budget`, `keyexpiring`, …) |
 | `POST keys/{action}`, `POST login/{action}`, `GET login/usage` | a provider's keys, and its signed-in accounts |
 | `POST signin` `{"agent": …}`, `GET signin/{id}`, `POST signin/{id}/cancel`, `POST signin/{id}/callback` | OAuth sign-in: the answer holds the vendor's page and the code to type there. Nothing is opened on this computer and no password is taken |
 | `GET gateway-keys[/models\|/mcp\|/account-windows]`, `POST gateway-keys/{action}` | gateway keys: `add-key`, `rename-key`, `rotate-key`, `limit-key`, `models-key`, `accounts-key`, `mcp-key`, `access-key`, `on-key`, `off-key`, `remove-key`, … |
 | `GET account-groups`, `POST account-groups/{action}` | named account groups |
 | `GET routing-groups`, `GET routing-groups/{id}` | the Routing page's groups and combos, as the app shows them; one by its id or `group/<id>` |
 | `POST routing-groups/create`, `POST routing-groups/update` | a group or combo made, or changed: `create` takes the editor's body (`name`, `members`, …) and is 409 for an id in use; `update` takes `id` and only the fields to change, the rest kept (`from` and a new `id` rename it, and the combos naming it follow) |
-| `POST routing-groups/{action}` | the Routing page's own: `save`, `delete` (`id` or `ids`; refused while a combo names it), `copy`, `switch`, `arrange`, `pick`, `defaults`, `template`, `share`, `import`, `show` |
+| `POST routing-groups/{action}` | the Routing page's own: `save`, `delete` (`id` or `ids`; refused while a combo names it), `copy`, `switch`, `arrange`, `pick`, `defaults`, `template`, `share`, `import`, `show`, `refind` (a found group you changed, magpie's again) |
 
 Bodies are the app's own JSON, and each is checked as the app checks it (a
 member a provider doesn't serve, an account it doesn't have, a combo of
@@ -1301,6 +1511,49 @@ reached loopback under another name (a rebound page's GET has neither).
 Answers are `Cache-Control: no-store`. The import and export of sign-ins
 is left out on purpose: it would hand a script every account's secrets
 ([#6307](https://github.com/yetone/magpie/issues/6307)).
+
+#### The Library's instructions and skills
+
+A key can be let write the Library's instructions (what agents are given
+as their system prompt) and its skills from a script, with no Git sync
+(new_niu_ma on X), and with it nothing else of magpie's:
+
+| Route | What it does |
+| --- | --- |
+| `GET library/instructions` | the instructions, as the Library page shows them; a set kept in a file of yours by its name, with `managed` |
+| `POST library/instructions/save` | the page's own save (`shared`, `agents`, `extra`, `texts`, `create`, `rename`, `remove`, `activate`, `setsOn`, `setAgents`, `join`, and the sub-rules' `subTexts`, `subAdd`, …) |
+| `GET library/skills` | `skills`, and `autoUpdateSkills` (Update by themselves) |
+| `POST library/skills/{action}` | `install` (`source`), `update` (`name`), `update-all`, `remove` (`name`), `auto-update` (`on`) |
+
+Who may call them: a key set with `magpie gateway-key library <id>
+local|any`, or in the app from the key's menu, Advanced, Library API; such
+a key says Writes the Library in its row. It is apart from `admin`: a
+Library key gets 403 on every other route, and a key that manages magpie
+gets 403 here, since what these write goes into every agent's prompt.
+Who can hold it, `local` and `any`, Origin and rebinding are as above,
+and neither the API nor a managing key can set it, rotate or remove such
+a key. A skill is installed only from a repository over https (a GitHub
+`owner/repo`, or an `https://` git address): a folder on this computer, a
+`file://` or SSH address (which git reaches with this computer's own key)
+and a project's folder (`dir`) are 400. `update` and `update-all` fetch as
+`install` does, what anyone can download: a skill of yours that needs your
+GitHub token or git's sign-in is left as it is and said (`unupdated`), and
+updated from magpie as before. A skill installed here is fetched so by
+every later update, the automatic one too, until you install it in magpie
+yourself; one installed here by an older version has no record of it and
+counts as installed by you, until it is removed and installed here again.
+`auto-update` turns the switch, and magpie looks within the hour. A skill
+removed here always goes to the backups; `noBackup` does nothing. A set
+kept in a file of yours, linked there in the Library or by a link in the
+library's own folder, is managed in magpie (the page, the TUI, `magpie library`): these routes
+list it by name, whether it is on and its agents, with `"managed": true`,
+and a save that would change it, or switch it off for another, is 400
+with nothing written. What an agent gets besides (`extra`), kept so, is
+the same. `create` adds a set with a text of its own (`texts`); one with
+a `file` is 400. The answers carry the
+instructions or the skills alone, never the MCP servers and their keys,
+which stay out, as do skill files one by one, plugins, hooks and
+subagents.
 
 ### Embeddings and rerank
 
@@ -1352,11 +1605,12 @@ conversation), and `questions`, each answered with a probability, a choice
 or a score. It takes the gateway's key, as chat does, and is sent as given,
 only `model` changed, to an OpenAI API key, to Azure OpenAI (at
 `/openai/v1/decisions`, the model your deployment's name) or to another
-magpie. Any other provider is refused with a 400 that says so. Only input
+magpie. An API key whose `decisions=` is set is asked there, whatever its
+chat URL. Any other provider is refused with a 400 that says so. Only input
 tokens are counted, cached ones apart.
 
 A decision model that answers System One instead (Qwen's
-`decision-model-preview`, Ark's, a Jev, a Clef, a plugin's, or a decision
+`decision-model`, Ark's, a Jev, a Clef, a plugin's, or a decision
 group) is asked there: a predicate goes as a `noul` question, a choice's
 values as its criteria, a score's levels as its criteria least first, and
 `input` as the state (a string as it is, messages as
@@ -1367,6 +1621,9 @@ model isn't a Clef, a tool call or its output, another field such as
 `reasoning`) is refused with a 400 that names it, and nothing is sent. The
 other way, `/v1/systemone` with a model only the Decisions API serves
 (`openai/gpt-6-luna`) is asked there and answered as System One answers.
+A body in System One's shape (`state` and a map of `questions`, as
+Perplexity's SDK sends) is taken at `/v1/decisions` too, and answered as
+`/v1/systemone` answers it.
 
 ```sh
 curl localhost:3425/v1/decisions -H "Authorization: Bearer $MAGPIE_KEY" \
@@ -1463,7 +1720,9 @@ starts with `claude-` is asked on Anthropic's Messages API in your project
 `:rawPredict` for one answer whole, `count-tokens:rawPredict` for Claude
 Code's token counts), as Claude Code asks it with `CLAUDE_CODE_USE_VERTEX`.
 Every agent can use it, whatever API it speaks. `global` lists the current
-models under the ids Claude Code gives them for Vertex AI; an older one goes
+models under the ids Claude Code gives them for Vertex AI, and a newer one
+once models.dev's `google-vertex` entry has it (Claude Opus 5.6 and Sonnet 5.6
+as `claude-opus-5-6` and `claude-sonnet-5-6`); an older one goes
 under Vertex's id with its date, such as `claude-sonnet-4-5@20250929`, typed
 in as any model is. At another location (`us-east5`, `europe-west1`), type in
 the Claude models it serves. Turn each Claude model on in Model Garden first,
@@ -1525,13 +1784,22 @@ magpie plugin logout google-plugin
 magpie plugin off opencode-gemini-auth  # on brings it back; rm removes it; update updates them all
 ```
 
+`magpie plugin add` reads a new plugin's own files before it is installed,
+as the app does. When the plugin check warns of them, it prints what it
+found and asks before any code of the plugin runs; where there is no
+terminal to ask on, the plugin isn't installed. `magpie plugin add --yes
+<plugin>` installs it all the same. The check is local rules, which can be
+wrong.
+
 A provider id magpie already has (google, openai, anthropic) is
 `<id>-plugin`. In the app, Settings → Plugins adds and removes them, and
 the providers they sign in to are in Add provider → From plugins.
 
 Sometimes two installed plugins sign in to the same provider id, for
 example a third-party plugin and your own copy of it. One of them serves
-that id: the one you picked, or else the one added last. Both plugins stay
+that id: the one you picked, or else the one added last, except that a
+third-party package added after a community plugin (`@magpie-community/`)
+doesn't take the id from it. Both plugins stay
 listed, and each row in Plugins › Installed says which one serves the
 provider. The other row has **Use for <provider>**, which switches the
 provider to it. `magpie plugin` prints the same thing, and
@@ -1595,9 +1863,9 @@ OpenCode ignores:
 - **Sign-in words in other languages**: beside OpenCode's English, a
   method's `labels`, a prompt's `messages`, and a select option's `labels`
   and `hints`, each an object of language code to text (`{"zh": "…",
-  "zh-TW": "…", "ja": "…", "de": "…"}`), as a page's `titles` are. The app
-  shows the window's language, then its first part (`zh` for `zh-TW`), else
-  the English; `magpie plugin login` stays English.
+  "zh-TW": "…", "ja": "…", "de": "…", "ko": "…"}`), as a page's `titles`
+  are. The app shows the window's language, then its first part (`zh` for
+  `zh-TW`), else the English; `magpie plugin login` stays English.
 
 ```js
 export const LemonPlugin = async () => ({
@@ -1735,7 +2003,7 @@ export function onEvent(ev, ctx) {
 Middleware runs inside the gateway in [moejs](https://github.com/MoeForge/moejs),
 a JavaScript engine written in Go (about a microsecond a streamed event),
 not on Bun: no timers, `fetch` or Node APIs, and imports only of files
-beside it. A hook that throws or takes too long (250 ms a request, 50 ms an
+beside it. A hook that throws or takes too long (15 s a request, 1 s an
 event) leaves what it was given as it was. Settings → Plugins shows each
 middleware's calls, time and failures. The [plugin guide](https://usemagpie.ai/docs/plugins#middleware)
 has the rest.
@@ -1744,7 +2012,7 @@ Middleware runs through the built-in plugin `middleware` (Gateway
 middleware in Plugins › Built-in), which stays on while one is on. Turned
 off, no middleware runs and agents' requests go as they came. Privacy
 masking is the built-in plugin `redact` (Privacy masking), on while
-Settings → Privacy asks for any masking; if masking is asked for and it
+Settings → Privacy & Security asks for any masking; if masking is asked for and it
 isn't serving, a request gets a 503 and nothing is sent.
 
 `ctx.options` is the middleware's entry's `options` in `plugins.json`: set
@@ -2141,9 +2409,18 @@ existing reasoning selection still narrows the levels offered. `none` is a
 level that explicitly asks for thinking off. The override survives catalog
 refreshes and restarts. Clear it with `--reasoning-override auto`.
 
+Codex's Persistent can be one of the levels, on a provider you added by its
+key that asks the model on the Responses API, whatever the model is called:
+`--reasoning-override low-persistent`. Codex offers it on that model and it is
+sent as Codex sends it, not lowered to `max`; other agents aren't offered it.
+On a model asked on another API it is refused, and one given before the API
+was changed is left out until it is Responses again. If the vendor turns it
+away, the request goes again at the strongest level the vendor names.
+
 In the app the same override is in a model's settings, under "Not in its
 list": the levels ticked replace the list's, and none ticked is the list's
-again. Beside it, "Serves Fast" (`modelFastOffered`) says a model on a
+again. Persistent is among them where the provider has a Responses URL, greyed
+while the model is asked on another API. Beside it, "Serves Fast" (`modelFastOffered`) says a model on a
 provider you added by its address serves Codex's Fast though its list
 offers no service tier: Codex is offered Fast on it and the `priority` an
 agent asks for is sent. It never makes Fast the default. If the upstream
@@ -2283,9 +2560,29 @@ magpie group set opus-anywhere models+=openrouter/anthropic/claude-opus-5.5 rout
 magpie group set opus-anywhere models-=copilot/claude-opus-5.5
 magpie group set opus-anywhere routing=weight weight=claude/claude-opus-5-5=3,copilot/claude-opus-5.5=1
 magpie group copy opus-anywhere "Opus test"  # the same models, routing and rules, to change on its own
-magpie group rm opus-anywhere           # one magpie found is hidden; magpie group restore <id> brings it back
+magpie group rm opus-anywhere           # refused while a setting names it; one magpie found is hidden, magpie group restore <id> brings it back
 magpie claude group/opus-anywhere       # use it
 ```
+
+A group can be shared as text or at a link (Share… in its menu, `magpie
+group share <id>`). To manage a link's share from another of your computers
+too, a server with only the terminal among them, carry its management token
+over:
+
+```sh
+magpie group token opus-anywhere --out share.token   # a file only you can read; without --out it is printed
+magpie group import - --to opus-anywhere < share.token  # there: manage it with a group of yours
+magpie group import - --add < share.token               # or with one added from the share
+magpie group share opus-anywhere                     # then share a new version, or --stop it
+magpie group share opus-anywhere --auto on           # take the other computers' versions by itself
+```
+
+In the app: the share sheet's Advanced → Copy management token, pasted into
+Import on the other computer. Anyone who has the token can change or take
+down the share, so it is read from stdin or asked for, never taken as an
+argument. When the other computer has shared a newer version since,
+sharing says so and changes nothing: review it, or put yours over it with
+Replace with mine (`--replace`).
 
 `routing=` is `smart` (the default: of the subscriptions with quota to
 spare, the one whose allowance renews soonest first), `order` (the first
@@ -2294,8 +2591,9 @@ member), `usage` (least used first) or `pace` (weekly pace: the account with
 the most of its week left per hour until it renews first, so less of a week
 is lost at its reset) or `weight` (each model takes its share of the
 requests by its weight, smoothly interleaved: `weight=claude/claude-opus-5-5=3`
-gives it three requests for every one a model left at weight 1 takes; a
-weight is 1 to 1000, `weight=` alone clears them all, and a group in the
+gives it three requests for every one a model left at weight 1 takes, and
+`=0.5` one for every two; a weight is 0.1 to 1000 with one decimal at most,
+`weight=` alone clears them all, and a group in the
 group counts as one member, `weight=group/fast=2`). `fast` (speed first; also `fastest`, `speed`) sends each request to
 the member that answered fastest lately, by the time to its first token
 and how fast it wrote: compare the same model on several API channels and
@@ -2334,11 +2632,24 @@ Gateway page's key picker offers each one.
 They are still served: the group routes over them, and a request naming one
 as `provider/model` is answered. A group in it keeps its own setting, and a
 group switched off keeps nothing out. `listed=yes` lists them again. To keep
-a whole provider for groups, use its **Only through routing groups** switch
-instead.
+a whole provider for groups, set its **In agents' lists** (under its models)
+to **Only through routing groups** instead.
+
+**In agents' lists** has a third choice, **Hide those in a routing group**
+(`magpie provider listed <id> ungrouped`; `u` on the provider in the TUI):
+the provider's models in a routing group are listed only as that group, and
+the rest stay listed by themselves. So with A and B on two providers, each
+listed as the group magpie found of it (`auto/A`, `auto/B`), and C on one,
+an agent's list has `auto/A`, `auto/B` and `one/C`; C leaves the list once
+it is put in a group, and is back once it is taken out. A model leaves a
+list only for a group in that same list: one whose only group is switched
+off, or hidden from that agent, stays, and so does a member of a manual
+group that isn't the one it uses. A gateway key that may use none of its
+groups is listed the model itself. Only lists change: a request naming the
+model as `provider/model` is answered as before.
 
 A group can also be of decision models alone (Jev and the like: TypeSafe's,
-Bailian's `decision-model-preview`, a plugin's marked models) — never mixed
+Bailian's `decision-model`, a plugin's marked models) — never mixed
 with models that hold a conversation. It is not offered to agents; it is asked
 at `POST /v1/systemone` with `"model":"group/<id>"` (or its id or name), and a
 chat group can take it as its classifier. Each of its models' keys and
@@ -2348,7 +2659,7 @@ key) rests and the next is asked, and the Routing page's Requests list shows
 every try. It takes no patterns, rules, classifier, effort or fast mode.
 
 ```sh
-magpie group add Jevs models=typesafe/jev-latest,bailian-token-plan/decision-model-preview routing=order
+magpie group add Jevs models=typesafe/jev-latest,bailian-token-plan/decision-model routing=order
 curl -s localhost:3425/v1/systemone -H 'Authorization: Bearer magpie' \
   -d '{"model":"group/jevs","state":{"message":"fix the login bug"},"questions":{"intent":{"type":"choice","choices":["bug","feature"]}}}'
 ```
@@ -2442,11 +2753,18 @@ result for every request: who went first, and why.
    last 5 minutes. A first turn reads nothing and writes the whole prompt,
     so the second stays to read it; a vendor that keeps a prompt cached
     without reporting it (OpenAI's automatic prefix cache, Gemini) is taken
-    to have written what it was sent. This
-   never brings back an account that is resting, nor one that has used 98%
+    to have written what it was sent. A change of yours counts at the
+   conversation's next turn, cached or not: another routing, the accounts
+   in another order, or a group's member put ahead of the one it is on.
+   This never brings back an account that is resting, nor one that has used 98%
    of a window (100% In order). *Stays: Strict* does, and asks no other:
    the conversation stays on its account, resting, spent or past its cap,
    and its errors go to the agent.
+   By weight in auto mode, a conversation whose account has taken more than
+   20 requests over its share, beyond the account the weights pick next,
+   goes to that account at its next turn (never within a turn) and is sent
+   afresh there once, so one long conversation doesn't keep every request
+   on one account while the others sit idle.
    With *Stays: Session* or *Strict* under Quota first, Least used first or
    Use before expiry, a new conversation goes to the account the fewest other
    conversations of the last 30 minutes are on (of those not resting and
@@ -2516,15 +2834,36 @@ each of these groups ordered by the share used.
   the most at its reset first.
 - **In turn**: each turn of a conversation goes to the next account. A new
   conversation goes to the account the fewest other conversations of the
-  last 30 minutes are on.
+  last 30 minutes are on. On DeepSeek's own API, which keeps a prompt
+  cache for hours, a conversation with Stays on Auto stays on its key while
+  its cache is warm (an hour since its last answer) and goes round after. An account with any window used up (its week as
+  much as its 5 hours) is passed over while another has room, under every
+  routing; alone, or with every one used up, it is still asked.
 - **Least used first**: the lowest share used first; then the account
   magpie sent the fewest tokens lately (half of them stop counting after an
-  hour). An account not known counts as unused.
+  hour). An account not known counts as unused. For images, videos, speech,
+  transcriptions, embeddings and rerank, which are charged by the picture,
+  the second or the character, it is the fewest such requests lately
+  instead, counted apart from the tokens of chats, and the Routing page
+  says so: "took the fewest requests lately — 2".
 - **Use before expiry**: the account with the highest pace first. Pace is the
   share of the week left divided by the hours until the week renews (at
   least 1): 60% left with 20 hours to go is 3 per hour. With two weekly
   windows that count the model (Opus's own and the general one), the lower
-  pace counts. An account with no week goes by its 5 hours. Credits in a
+  pace counts. Beside a week, the 5 hours cap what of the week can be
+  spent before they renew: what they have left, as a share of the week,
+  divided by the hours until they renew (at least 1), is the pace when it
+  is the lower. How many 5 hours a week holds is the vendor's own counts of
+  the two when it tells both in one unit, else what magpie measured from
+  its own calls in each whole window (the Usage cards' figure: cost at API
+  prices, else tokens), else 7, scaled to the windows' spans; a ratio under
+  1 or over the 5 hours a week could hold is not believed. An account 40%
+  into its week with 100 hours to go (0.6 per hour) but 12% left of its 5
+  hours renewing in 4.5 hours goes by 12 / 7 / 4.5 = 0.38, after one 50%
+  into its week with fresh 5 hours (0.5). A window of under an hour is a
+  rate cap and doesn't count here. An account with no week (Claude
+  Enterprise) goes by its 5 hours, divided by the at most 5 hours until
+  they renew, so it almost always goes first. Credits in a
   window that expire before it renews (WorkBuddy's check-in credits) count
   as lost then: their share of the window, divided by the hours until they
   expire (at least 1), is the window's pace when it is the higher, so 70 of
@@ -2546,13 +2885,38 @@ each of these groups ordered by the share used.
   streamed answers took to their first token and how many tokens a second
   they wrote after it, newer answers counting more (a 20-minute
   half-life), and ranks them by the time a 200-token reply would take.
+  A request bigger than those it was timed by (images in it, a very long
+  conversation) counts what it takes more to go up, too, where the upload
+  was measured in the last hour. No request is sent to measure it, and
+  only a big one tells, as the buffers on the way take a smaller one
+  whole. On a Mac that is from about 1 to 1.5 MB sent directly, 2 to 5 MB
+  through a proxy on your computer. On Linux such a proxy can take a
+  request of several MB at once (6 MB over HTTP/1.1, seen in magpie's own
+  tests), and then nothing is measured. From what size other ways tell
+  on Linux, and any on Windows, wasn't measured. Where it is measured
+  on Linux, the upload speed can read higher than it is, so a provider
+  with a slow upload may not be put behind (seen in magpie's own tests;
+  how often on a real connection wasn't measured). Until one such
+  request has gone there in the last hour, the order is as it is
+  without it, and requests a plugin or a CLI sends itself are never
+  measured. The Routing page says how fast a try's request went up
+  beside the time it took ("Sending 3.2 s (310 KB/s)").
   Those within a tenth of each other count as alike and keep their order.
   One with no answer in the last hour isn't measured: one request in five
-  goes to such a one, so a channel that was slow once is tried again. One
+  goes to such a one, so a channel that was slow once is tried again, and
+  so it is before any is measured. An agent's conversation is counted by
+  its new turns: the turn a probe falls on goes to the one not measured,
+  its tool calls stay there, and the turn after goes back to the fastest.
+  Tool calls within a turn, and a conversation kept where it is by Stays:
+  Session or Strict, aren't counted in the five. One
   resting after a failure goes behind the others, as in any routing.
   Replies that aren't streamed tell no speed, and a restart starts the
-  measuring over. The Routing page says why the first went first:
-  "answered fastest lately — first token in 0.8s, 62 tokens a second".
+  measuring over. Images, videos, speech, transcriptions, embeddings and
+  rerank tell none either: for them Speed first keeps the list order, and
+  no request is spent on measuring. A decision (System One) goes by the
+  speed the model's chats told, with none spent on measuring too. The
+  Routing page says why the first went first: "answered fastest lately —
+  first token in 0.8s, 62 tokens a second".
 - **Cheapest first** (routing groups only): the member whose model costs
   least now first, by its price a million tokens in and out at the hour of
   the request, as Usage would count a call made then: the price you set
@@ -2567,15 +2931,33 @@ each of these groups ordered by the share used.
   cost the same keep their order, and one with no known price goes after
   every priced one. For a schedule of your own instead, a rule with a
   time window sends a member first at its hours, and a Pause rule leaves
-  one out at its hours. The Routing page says why the first went first:
+  one out at its hours, or only once it has used so many tokens in them
+  (`after=100m`). The Routing page says why the first went first:
   "costs least on Ollama now — $0.150 in, $0.600 out a million tokens".
+  Images, videos, speech and transcriptions go by what their vendors bill
+  for: an image, a second, a minute, a million characters; embeddings and
+  rerank by the token. Free ones go first and one with no known price
+  last; when those between are billed by different units, they keep the
+  list order, which the Routing page says too. The group's preview shows
+  each one's price.
+- **Free quota by expiry** (routing groups only): the accounts on a free
+  plan, or whose model costs nothing there, go first, the one whose free
+  quota is lost soonest first: at its next reset, or when its credits
+  expire if sooner. For an account that also has weekly or monthly quota,
+  its 5-hour reset doesn't count. A paid one takes requests only when no
+  free one has quota left, the paid as Quota first orders them. An image,
+  video, speech, transcription, embedding or rerank model counts as free
+  only where its provider or you say so: a public list's price of 0 is as
+  often one it lacks.
 - **Free, then cheapest** (routing groups only): the accounts on a free
   plan, or whose model costs nothing there, go first, the one whose free
-  quota is lost soonest first. Once no free one has quota left, the member
-  whose model costs least now goes first, priced as Cheapest first prices
-  it; of those that cost the same, the one whose allowance renews or
-  expires soonest. One with no known price goes after every priced one,
-  and a used-up one last. The Routing page says why the first went first:
+  quota is lost soonest first, as Free quota by expiry tells it. Once no
+  free one has quota left, the member whose model costs least now goes
+  first, priced as Cheapest first prices it; of those that cost the same,
+  the one whose allowance is lost soonest. One with no known price goes
+  after every priced one, and a used-up one last. Of images, videos and
+  the like billed by different units, the one whose allowance is lost
+  soonest goes first. The Routing page says why the first went first:
   "its free quota is lost soonest, in 1d 2h", or "costs least on relay now
   — $0.500 in, $1.000 out a million tokens".
 - **Small context first** (routing groups only): each request goes to the
@@ -2601,8 +2983,12 @@ finds for a model two providers serve don't need it. Turned off, the gateway
 doesn't list or serve a group of your own, and the Routing groups page has no New
 group button; `magpie groups` still lists them.
 
-**Make first** sets the accounts' order. How much that order counts
-depends on the routing:
+**Make first** sets the accounts' order. Under Quota first, the default,
+it also sets the routing to In order, so the account made first takes the
+next request: Quota first would keep the requests on the account whose
+quota renews soonest, and a newly added account's windows, not started
+yet, renew last. A routing you picked yourself is kept. How much the order
+counts depends on the routing:
 
 | Routing | What the order decides |
 | --- | --- |
@@ -2612,7 +2998,7 @@ depends on the routing:
 | Least used first | Only between accounts with the same share used and the same tokens sent lately. |
 | Use before expiry | Only between accounts in the same pace band that magpie sent the same tokens lately, in practice none since magpie started. |
 | Speed first | Only between those within a tenth of each other's speed, and among those not measured lately. |
-| Cheapest first | Only between those that cost the same now, and among those with no known price. |
+| Cheapest first | Only between those that cost the same now, or are billed by different units (an image, a megapixel), and among those with no known price. |
 | Free, then cheapest | Only between those whose quota is lost in the same hour, and among those that tell no such time or have no known price. |
 | Small context first | Only between those whose context windows are the same size, after Quota first's order, and among those whose window isn't known. |
 
@@ -2640,7 +3026,11 @@ named. A five hours started again while its week is still used up doesn't
 bring it back. A 429 that is a short rate limit rests
 the account for as long as the vendor asks (an hour at most), or a
 minute, doubled each time it comes back right after its rest, up to 30
-minutes. Out of credit rests half an hour. Any other failure rests a minute, longer each time it fails
+minutes. A limit that names one model rests that model alone. So does one
+from a custom provider or a relay that doesn't say whose limit it is: the
+key's other models are still asked, and the key rests once a second of them
+is refused so while the first rests. Words about the key or its user (its
+quota, its budget) rest the key at once. Out of credit rests half an hour. Any other failure rests a minute, longer each time it fails
 again, up to 10 minutes; a subscription that fails with a window used up
 rests until that window renews. `magpie provider rest-cap <id> 4h` moves
 both of those caps, 30 and 10 minutes, for one provider's keys and
@@ -2650,7 +3040,45 @@ pool whose unknown errors come now and then: a key or account of it that
 fails without saying why (a 5xx, a dropped connection) doesn't rest at all,
 and the next request asks it again. A refused key (401, 403), a model it
 doesn't serve, being out of quota or credit, or a rate limit still rests
-it as above.
+it as above. `magpie provider limit-rest-cap <id> 30m` bounds those last
+ones, out of quota or credit or rate limited, a reset time the vendor names
+included, so a key told it is back in five hours is asked again after
+half an hour (5 minutes up to 8 days; `default`, as long as the vendor
+says). `magpie provider limit-rest <id> quota` rests them only once a quota
+is used up: the vendor says so, a window magpie reads is at 100%, or the
+vendor names a wait of more than 5 minutes. A 429 with quota left, or with
+nothing to tell it by, then rests nothing, and the next request asks it
+again; `never` rests nothing for a limit at all, and `both` is the default.
+It is *Rests* in a provider's editor, under Advanced, for one you added and
+a plugin's. The last key or account left is asked again in place after a 429, a
+busy moment or a dropped connection before its error reaches the agent;
+`magpie provider retry-in-place <id> no` sends the agent that error at once,
+for an agent that retries and fails over by itself. A provider you added
+has both in its editor's Advanced fold (#1421).
+
+**When a reply is slow to start, or a queue is full.** *Slow to start* in a
+provider's editor, under Advanced, is how many seconds (up to 600) one of its
+streamed replies may take to begin. Past it the next key or account, or the
+routing group's next member, is asked. The last one left is asked once more,
+then waited for as long as it takes. Empty, a request through a routing group
+goes by the group's own *Slow to start*. *Queue size* and *Queue wait*, beside
+it, bound how many requests wait for each key or account and for how long. A
+request that finds the queue full, or has waited that long, goes to the next
+one too; with none left its agent gets a 429.
+
+**How often, and at which errors.** Settings › Models › Advanced
+has *Retries*: how many times a failed request is asked again before its
+agent is told (Default is magpie's own, two for a busy moment, three for a
+429), *Retry on*: the status codes asked again, single codes or ranges as
+`429, 500-599` (empty: magpie's own), and *Pass to the agent*: codes the
+agent gets at once, never asked again nor sent on to another provider.
+While retries remain the agent sees no error; only the last one goes back.
+A 429 never waits less than magpie's own pause or its Retry-After, and a
+refusal of the request's content or policy, or of the account, is never
+asked again, whatever is listed. A provider you added has its own in its
+editor's Advanced fold, over Settings' (empty: as in Settings);
+`magpie provider retries <id> count=3 on=429,500-599 pass=400-403` sets
+them from the terminal, `default` giving each back (#10287).
 
 **When the safety filter refuses.** A reply the vendor's safety filter
 refuses before any of it is said rests nobody: it is about what was asked,
@@ -2663,6 +3091,22 @@ vendor said it, `stop_reason` `refusal` with its category, which Claude Code
 answers by switching to its own fallback model, as it does on Anthropic's
 API. Codex and Chat clients get a 400 saying the model refused the request,
 which they don't ask again for. Any other 400 is never asked again.
+
+**How long an agent is told to wait.** When a limit has every account
+resting, the agent is told when to ask again, which can be hours away.
+Settings › Models › Routing › *Longest wait an agent is told* makes that 1, 5
+or 15 minutes at most, so an agent with fallback models of its own moves on
+sooner. The accounts rest as long either way.
+
+**A held stream.** A streamed request that may still go to another account
+is held while magpie tries. After 3 seconds the agent is sent the stream's
+start and kept alive, so a proxy in front doesn't hang up on it; magpie
+goes on trying other accounts, but from then a failure reaches the agent
+inside the stream, not as an error status.
+Settings › Models › Advanced › *Start a held stream after* sets
+the wait: 10 or 30 seconds, or *Don't start early*, for an agent that reads a
+failure's status to retry or fail over by itself (`keepHeldAfter` in
+settings.json, in seconds, -1 for never; #1421).
 
 **Through the gateway, or on its own.** Everything above is the gateway's,
 for requests sent through magpie. Claude Code or Codex used on its own
@@ -2720,6 +3164,24 @@ fallback or a Claude Code connected to magpie, is refused as kept to
 Claude Code, so no turn runs through Claude Code's SDK mode, which
 spends more of the allowance than Claude Code used on its own (myduso on
 Discord). Their usage is still read and shown.
+
+With either of those ticked, *Switch Codex's account automatically* or
+*Switch Claude Code's account automatically* (or `magpie accounts
+auto-switch <codex|claude> off`) turns magpie's own move off: the agent
+stays on the account you sign it in to, even once that is used up, till
+you pick another (xiaoyumuxi on Discord). It is on till you turn it off.
+
+Pi's own ChatGPT login (its `openai-codex` entry in `auth.json` under
+`PI_CODING_AGENT_DIR`, else `~/.pi/agent`) can be signed in to a saved
+ChatGPT account too (ErEbus on Discord): tick *Use in Pi* under ⋯ on its
+row under Providers › ChatGPT (or `magpie accounts pi <email>`; `off`
+signs Pi out of it again). It is off till you pick an account, and magpie
+writes no other entry of Pi's file. OpenAI renews an account's sign-in
+with a new token each time, so the account Pi uses is renewed in Pi's
+file, under Pi's own lock: magpie reads Pi's renewals back into its copy,
+and when both want a fresh token at once, the one that takes the lock
+second finds the other's and spends nothing. Codex isn't switched to that
+account meanwhile, and it isn't kept to an access token.
 
 *Only switch agy's sign-in* under Providers › Antigravity CLI (or
 `magpie accounts switch-only agy-cli on`) does the same for agy (#1908):
@@ -2796,16 +3258,36 @@ quota is read again at once; if a reading was already under way as it
 failed, the account is read again as soon as that reading is back. A
 reading the Usage page made counts as one, its age from when it was made.
 Codex and most other subscriptions read every
-account from the vendor this way. A Codex account is also known from each
+account from the vendor this way, one after another: the account in use
+first, the last within 8 seconds. With no requests, an account not in use
+is read about every 15 minutes, or 5 while its card is on screen or a
+usage alert is set, and the one in use as often as before. So after a quiet
+spell the number of an account not in use may be older for the first few
+seconds, until its reading is back, and no request waits for it. Refresh
+reads every account. A Codex account is also known from each
 reply ChatGPT sends magpie for it, which says what the account has used:
 an account near its usage cap is held from the next turn on (#1295). A
 usage cap is set on the account's row for each of its windows, and a
 window can have one of its own, set from its meter: a five-hour window at
 50% and a weekly one at 40%, or no cap on one window. The account is held
-while any window is past its own. A
-usage cap is still a stop on what magpie has read, not a guarantee: a turn
-already under way can take an account past it, so a 99% cap doesn't
-promise 1% is left. Claude is different: magpie never asks
+while any window is past its own. A window can also keep pace, set from
+the same meter (or `magpie provider account-cap <id> <account> --window
+<window> pace`): the account is held once it has used a larger share of
+the window than the share of its time gone by, the gray line on its bar,
+and goes on by itself once time is two points past what was used, so the
+window lasts until it resets. The first 5% of a window is always free to
+use, so the first requests of one that has just begun go through, on your
+only account too; and those two points mean it doesn't stop and start
+with every request after that. Nothing is held in the last 2% of the
+window's time, and a window whose length or reset isn't known can't keep
+pace. Where a row has no meter to turn it off on (its usage can't be
+read, or a key's with Usage switched off), its usage cap's menu does. A cap and the pace can both be set on one
+window; whichever comes first holds. A magpie older than this one
+doesn't know the setting and drops it when it saves the provider, on
+every computer that syncs with it. A usage cap is still a stop on what
+magpie has read, not a guarantee: a turn already under way can take an
+account past it, so a 99% cap doesn't promise 1% is left.
+Claude is different: magpie never asks
 Anthropic itself. It reads only the account Claude Code is signed in to,
 by running Claude Code's `/usage`:
 
@@ -2863,13 +3345,15 @@ serves Gemini CLI's sign-in to individual accounts, only to Gemini Code
 Assist Standard and Enterprise, which need a Google Cloud project named
 (`magpie accounts project gemini <email> <project-id>`, or
 `GOOGLE_CLOUD_PROJECT` in `~/.gemini/.env`). Google may suspend an
-Antigravity account it sees used from another agent, the built-in's and
-agy-cli's (Google's own agy) alike, so magpie asks before adding the first
-one; use an account you can afford to lose.
+Antigravity account it sees used from another agent, the built-in's,
+agy-tui's and agy-cli's (Google's own agy) alike, so magpie asks before
+adding the first one; use an account you can afford to lose. A new
+Antigravity account goes through Antigravity (agy TUI): `magpie accounts
+add antigravity` installs it and signs in.
 
 Accounts signed in elsewhere can be imported from their files instead of
 signed in again: *Import accounts from a file…* under a subscription's
-accounts, or `magpie accounts import <codex|claude|antigravity|factory|<plugin>>
+accounts, *Import instead…* where Add provider asks how to sign in, or `magpie accounts import <codex|claude|antigravity|factory|<plugin>>
 <file>... [--yes]`. For ChatGPT that takes Codex's `auth.json`, codexbar's
 `~/.codexbar/config.json` (every ChatGPT account it switches between) and
 the exports of Cockpit Tools, CLIProxyAPI and Sub2API, as many files as
@@ -3001,7 +3485,7 @@ account. A path with a `.` or `..` segment (encoded too), a backslash, a
 leading or encoded slash, or a scheme is refused. It takes the gateway key
 every route does, and a key held to models, accounts or a spend limit is
 refused it. A provider set to Select none is refused its chat models here
-too, while Ark's media paths below still reach it. With Settings › Privacy
+too, while Ark's media paths below still reach it. With Settings › Privacy & Security
 masking on, a JSON body is masked and
 put back in the answer, and a body that isn't JSON is refused. Each
 request is a Requests row and a usage record, with tokens when the
@@ -3047,19 +3531,30 @@ models are named `provider/model`.
   groups off, it goes to the first of them in that order alone.
 - Speech to text (`/v1/audio/transcriptions`, `/v1/audio/translations`)
   takes OpenAI's multipart form, its `model` a magpie id such as
-  `openai/whisper-1`, `groq/whisper-large-v3` or a custom provider's own
-  (a vLLM `qwen3-asr`). The form goes to that provider's OpenAI-style base
-  as it was sent, the audio byte for byte; only the model is set to the
-  provider's own id, and a `prompt` masked as your redaction settings say.
+  `openai/gpt-transcribe`, `groq/whisper-large-v3` or a custom provider's
+  own (a vLLM `qwen3-asr`). The form goes to that provider's OpenAI-style
+  base as it was sent, the audio byte for byte; only the model is set to
+  the provider's own id, a `prompt` masked as your redaction settings say,
+  and `language` sent to OpenAI's `gpt-transcribe` as the `languages[]` it
+  reads.
   The answer comes back in the vendor's own format (`json`, `text`, `srt`,
   `vtt`). A provider with no OpenAI-style API is refused; one that has no
   such endpoint answers its own 404.
 - Text to speech (`/v1/audio/speech`) takes OpenAI's JSON body
   (`model`, `input`, `voice`, `response_format`, `speed`, `instructions`,
   `stream_format`), its `model` a magpie id such as
-  `openai/gpt-4o-mini-tts` or `groq/playai-tts`. The body goes to that
-  provider's OpenAI-style base with only the model set to the provider's
-  own id; any other field (Mistral's `voice_id`) goes as sent. The answer
+  `google/gemini-3.8-flash-tts` or `groq/canopylabs/orpheus-v1-english`.
+  The body goes to that provider's OpenAI-style base with only the model
+  set to the provider's own id; any other field (Mistral's `voice_id`)
+  goes as sent. A Gemini model on Google's own API or Vertex AI is asked
+  there instead: `voice` is one of Gemini's (an OpenAI voice becomes the
+  nearest), `instructions` say how to speak, `speed` is left out, and the
+  answer is a WAV, or its samples alone for `pcm`. Xiaomi MiMo's
+  `mimo-v2.5-tts` takes MiMo's own voices (`冰糖`, `Mia`; an OpenAI voice
+  becomes `mimo_default`), `instructions`, and `mp3`, `wav` or `pcm`;
+  `mimo-v2.5-tts-voicedesign` needs `instructions` that describe the voice,
+  and `mimo-v2.5-tts-voiceclone` a recording of it as `voice`
+  (`data:audio/wav;base64,…`). Any other answer
   is passed on as it comes, in the vendor's own type: audio (`mp3`,
   `opus`, `aac`, `flac`, `wav`, `pcm`), SSE for `stream_format: "sse"`,
   or the vendor's own JSON (Mistral answers `{"audio_data": base64}`).
@@ -3068,14 +3563,29 @@ models are named `provider/model`.
   placeholder.
 - Every reply names who answered in `X-Magpie-Provider` (the provider)
   and `X-Magpie-Model` (`provider/model`), and so does the usage log. A
+  conversation's reply, a stream too, also says its route's id in
+  `X-Magpie-Route`: once the reply is over,
+  `GET /v1/magpie/usage/requests?period=last:24h&route=<id>` has a row for
+  each of its tries, with its tokens and its `cost` in US dollars
+  (`priced` is false when no price is known), and
+  `GET /v1/magpie/route?id=<id>` the tries themselves. A
   caller with a gateway key, or from another computer, isn't told: its
-  replies carry neither, nor a vendor's names for your organization or
+  replies carry none of the three, nor a vendor's names for your organization or
   account (`Openai-Organization`, `Anthropic-Organization-Id`). Its
   `/v1/models` gives each model in the fields clients read alone (`id`,
-  `object`, `created`, `owned_by`, `display_name`, the window, reply
+  `object`, `created`, `owned_by`, `display_name` and `name`, the window, reply
   limit, reasoning levels, modalities, tools and `pricing`), without
   magpie's own (`magpie_label`, `magpie_via`, `native_endpoints`,
   `service_tiers` and the rest).
+- The `model` in a reply is the one the agent asked for, even when the
+  request went out under another name (a routing group's member, an alias, a
+  fallback). Settings › Models › Replies › *Model name in replies* changes it
+  for every agent, routing groups included: *The model asked for* (the
+  group, alias or `provider/model` in the request; a reply the vendor already
+  gave that name keeps the vendor's), *The member that answered*
+  (`workbuddy/glm-5.3-flash`) or *The vendor's own name*
+  (`glm-5.3-flash-202606`). A request can pick for itself with the header
+  `X-Magpie-Response-Model: asked`, `member` or `vendor`.
 
 Anything with a base-URL setting can use it:
 
@@ -3110,7 +3620,7 @@ agents are offered of a provider with no picks), less a model the user
 keeps off that account and one on none of the provider's APIs. Each is
 asked as `<provider>/<id>`, offered to agents or not. `?models=full`
 gives the same models as `/v1/models`' rows instead of ids, built by the
-same code: `id` (`<provider>/<id>`), `display_name`, `reasoning_levels`,
+same code: `id` (`<provider>/<id>`), `display_name` and `name`, `reasoning_levels`,
 `context_window`, `max_output_tokens`, `modalities`, `pricing`,
 `magpie_label` and the rest. It is asked as
 `/v1/magpie/quotas` is: this machine, or another with a key of a gateway
@@ -3138,17 +3648,81 @@ another only with the key of a gateway shared on the local network. A key
 held to a budget, to some models or to some accounts is told the routes of
 its own requests alone: another key's session answers `route: null`.
 
+To see why one request went where it did (#10922), take its `route_id` from
+`GET /v1/magpie/usage/requests`, `magpie usage --csv` or `usage.jsonl` and
+ask `GET /v1/magpie/route?id=<route id>`, or run `magpie route <route id>`
+(`--json` for the same object). Requests are found while Routing's history
+keeps their day; `&at=<unix seconds>`, when it was, only makes an old one
+quicker to find, and one no longer kept is a 404. `route` is as above, with:
+
+- `order`: every account, key or provider it could go to, in the order they
+  were to be tried, each with `account` (its pin, `<provider>/<id>`, as
+  `/v1/magpie/accounts` lists it), `used` (the percent of its allowance used,
+  when the vendor said), `fallback`, and `rest` when it was sitting out a
+  failure as the request came (`why`, `until`, `status`, `failures`);
+- `left`: those left out, each with `why`: `no_credits`, `usage_unread`,
+  `budget`, `spend_cap`, `spend_unread` (what it spent of either can't be
+  read), `usage_cap`, `usage_pace` (ahead of the pace it is kept to),
+  `model_off`, `not_allowed` (not for the gateway key, agent or group that
+  asked), `no_stand_in`, `context_window`, `not_listed` or `other`;
+- each try's `account`, `error`, `ttft_ms`, `wire` and the `rest` it
+  brought on;
+- `affinity`: whether the conversation was `kept` on who answered it last,
+  and `why`;
+- where the time went: `sent_ms` (until the answering request was sent), and
+  in it `queued_ms`, `retried_ms`, `own_ms` (magpie's own) and `masking_ms`.
+
+`&redact=1` leaves out who each account and key is and masks emails, phone
+numbers, keys, public IP addresses and the user's name in a path, in an
+error, a name or an id alike; `magpie route` does so unless it is given
+`--accounts`. The names of providers, groups and models stay: look it over
+before others read it. A key held to a budget, models or accounts is told its
+own requests' tries, and nothing of the accounts.
+
 To show the one in use without a session, `GET /v1/magpie/quotas` (and
 `magpie quota --json`, the same list) has `lastServedAt` on each
 subscription account, plan and key that answered a request through the
 gateway in the last 30 days, and `last: true` on the latest. It is kept
 in `served.json` beside `providers.json`, so a restart keeps it.
 
+To show what is left of a model's allowance (#9883), match the model to
+its accounts, then each account to its entry in `/v1/magpie/quotas` by
+`pin`. Every entry that is one account or key of this computer's has
+`pin`, the same `"<provider>/<id>"` as `/v1/magpie/accounts` lists and
+`X-Magpie-Account` takes. For a `/v1/models` row, take the accounts of
+`GET /v1/magpie/accounts?models=1` that are `on`, whose `provider` is the
+row's `owned_by` and whose `models` hold the rest of its `id`:
+
+```
+GET /v1/models               → {"id":"codex/gpt-5.5","owned_by":"codex",…}
+GET /v1/magpie/accounts?models=1
+  → {"provider":"codex","id":"acct-1","pin":"codex/acct-1","kind":"account",
+     "user":"a@example.com","plan":"plus","on":true,"models":["gpt-5.5",…]}
+GET /v1/magpie/quotas?kept=1
+  → {"provider":"codex","kind":"subscription","user":"a@example.com",
+     "pin":"codex/acct-1","windows":[{"name":"5 hours","used":38,"remaining":62,
+     "resetsAt":"2026-12-12T15:00:00Z"},{"name":"Weekly","used":59,…}]}
+```
+
+One such account: its entry's `windows` (`used`, `remaining` in percent,
+`resetsAt`) or `balance` is the model's allowance. Several: routing picks
+among them for each request, so the model has no one allowance; list each
+account's, or send `X-Magpie-Account: <pin>` and show that account's
+alone. The accounts are known before the first request; `lastServedAt`
+only says which answered last. Show none for a routing group's name
+(`group/…`, `auto/…`, the user's groups), a key's alias or a bare id
+(which aren't `<provider>/<model>`), a model no account that is on lists,
+and an account no entry has the `pin` of (a remote magpie's card, a card
+two accounts go by). A key held to accounts is told only those of the
+accounts it may use, and none until its owner lets it see quotas (403
+`gateway_key_held`, `magpie gateway-key quotas <id> on`).
+
 Each subscription window there also has the Usage page's whole-window
 estimate (#2333): `holds` (`tokens`, `cost` at API list prices, `priced`)
 reckoned from magpie's own calls through the account since the window
 began, over the share used. Where it can't be told honestly, `holdsWhy`
-says why instead: `low` (under 5% used), `clock` (no reset clock), `log`
+says why instead: `low` (under 5% used), `clock` (no reset clock), `span`
+(a reset clock but no length, so no known start), `log`
 (the window began before magpie's log), `none` (nothing routed in it) or
 `credits` (a call in it may have been paid from credits). A window with
 neither is one no whole is told for: a pool, a family, money, or a card
@@ -3156,7 +3730,8 @@ with a balance or read on another computer.
 
 `GET /v1/magpie/quotas?kept=1` answers the same list from what magpie last
 read, asking no vendor and never waiting for a read, for something that asks
-often. `magpie statusline` is built on it for Claude Code's status line
+often; `&holds=0` leaves out each window's whole (`holds`, `spend`), a pass
+over the usage log that a status line doesn't show. `magpie statusline` is built on it for Claude Code's status line
 (#1997): Claude Code runs it on every message with the session's JSON on
 stdin, and it prints one line, the model the session's latest turn went to
 (from `/v1/magpie/route`), then each subscription and plan with its windows'
@@ -3308,6 +3883,40 @@ prints the app's alone, `-n N` its last N lines and `-f` follows it,
 across a rotation, until Ctrl+C. `magpie serve`, `magpie web` and the TUI
 write no `app.log`: their log is the terminal's, or the service's.
 
+`magpie doctor [--json] [--accounts] [--addr host:port]` says what of this
+computer's magpie doesn't work, and why (#10922). It writes no file, asks no
+model and reads no usage or model list again:
+
+- `gateway`: whether magpie answers there, its version, or what holds the port;
+- `reach`: whether each provider's address takes a connection, by the proxy a
+  request to it would take. The connection is closed before a request is put
+  on it. A provider whose requests its plugin or Claude Code makes is
+  `unknown`;
+- `accounts`: each provider's accounts and keys that are on, and for one that
+  can't serve now why and until when, by what magpie last read. One resting
+  or used up while another can serve is no problem;
+- `models`: every listed model and routing group, a problem when nobody is
+  left to serve it, its fallbacks included, and the members and picks that
+  lead nowhere any more;
+- `agents`: what the Agents page says of each connected agent: what keeps it
+  off what magpie set, or its copies still running on older models;
+- `effort`: a reasoning level a model is listed with and wouldn't be sent at,
+  worked out and not asked;
+- `usage`: whether `usage.jsonl` can be written, and what its disk has left;
+- `config`: a fingerprint of the setup, the same until the setup changes, so
+  two reports can be told apart. It says what it covers; a changed key, an
+  account's name or a sign-in doesn't change it.
+
+Each finding's `state` is `ok`, `problem` or `unknown`; what can't be told is
+`unknown` and never counted as fine. The exit code is 0 when nothing is
+wrong, 1 when something is, and 2 when the running magpie couldn't be asked.
+With no magpie running, that is the problem, and only the usage log is
+checked beside it. Accounts and keys are told by their id, and emails, phone
+numbers, keys, public IP addresses and your name in a path are masked, in
+`--json` as well; `--accounts` names them. Your providers' names and
+addresses are shown, a private relay's or an office host's too: look it over
+before you post it.
+
 A gateway key held to a budget, to some models or to some accounts is told
 none of this magpie's accounts (#1981): `/v1/magpie/quotas`,
 `/v1/magpie/quotas/history`, `/v1/magpie/quotas/cards`,
@@ -3317,13 +3926,16 @@ reads its own limit from `GET /v1/magpie/limit`. Another magpie that uses
 such a key shows only that key's own card.
 
 Its owner can let such a key be told the quotas of what it may use
-(#2216): the **Quotas** badge on the key's row (on hover; it reads
-*Quotas shown* while on), or `magpie gateway-key quotas <id> on` (`off`
-again, or no argument to see which). The four quota routes then tell it
-the cards of the providers whose every model it may use — a key held to
-some of a provider's models is told nothing of that provider, since the
-models it may not use spend the same quota — and of those only the
-accounts and keys it may use, account names and balances included. A
+(#2216): the **Quotas** badge on the key's row (on hover, or in the
+row's **⋯** where it doesn't fit; it reads *Quotas shown* while on), or
+`magpie gateway-key quotas <id> on` (`off` again, or no argument to see
+which). The four quota routes then tell it
+the cards of the accounts and keys that serve a model it may use, by
+the model's id or through a routing group it may use (a key held to one
+model is told the cards of the accounts that serve that model, and of no
+other provider; one held to a group, only those of the accounts the
+group sends it on), and of those only the accounts and keys it may use,
+account names and balances included. A
 card it isn't told is refused a refresh (403 `gateway_key_held`), and a
 refresh that names none reads again only the cards it is told. A key
 told none of the cards is answered `/v1/magpie/quotas/cards` 403
@@ -3365,8 +3977,21 @@ access, from this computer too, and never answers a browser page: a
 read-only key is refused 403 `gateway_key_read_only` and a held key 403
 `gateway_key_held`.
 
+A Remote magpie can also be pushed its update from here, for a computer
+whose own link to GitHub is poor: a saved Remote magpie's editor shows
+Update, with the version it runs and the one out, and Push update, while
+it is behind and can take one. This magpie downloads the release file
+for that computer's system (or sends its own copy) with the release's
+signed checksums and signature, `POST /v1/magpie/update-push`, and the
+remote checks it as its own download: the signature against its
+built-in key, the checksum, a version newer than its own and the file it
+installs from. It refuses anything else with the reason, which the
+editor shows, and restarts into the update once nothing is in flight. It
+takes the same key as the ask above. A container, a package manager's
+copy, a folder it can't write and a build from source take no push.
+
 An app of your own can read the Usage page's numbers too.
-`GET /v1/magpie/usage?period=<today|7d|30d|all>` is the gateway summary,
+`GET /v1/magpie/usage?period=<period>` is the gateway summary,
 the same JSON as the window's `/api/usage` (`path` is left out for another
 machine), with every session in `sessions` where the window's lists the
 top 100 by tokens; `sessionCount` is how many there are. It counts calls
@@ -3380,12 +4005,70 @@ including the session-file calls, while `rows` holds one row. Without
 `period`, `day`, `agent`, `provider`, `model`, `account`, `callerKey`,
 `purpose`, `failed`, `retried`, `q`, `via`, `computer`. `callerKey=none`
 keeps the calls no gateway key made, and `by.callerKey` splits the page's
-calls by key, `none` among them (#2521). What was said in a call is not
-in either. Like `/v1/magpie/quotas`, they answer this machine, and another
+calls by key, `none` among them (#2521). The summary takes `agent`,
+`callerKey`, `model`, `provider`, `account`, `purpose` and `computer` too,
+and every filter given is kept together on both routes (#10921):
+`?agent=infinitary&callerKey=<id>` is one host's calls when every host
+reports as one agent. `agent`, `model` and `provider` may be given more
+than once (`agent=a&agent=b`) for any of them; an agent may be named as its
+app shows it (`Infinitary`). What was said in a call is not in either.
+While magpie can't read its usage log, or an archived part of it, both
+carry `unread`, that file (only `usage log` for another machine): calls may
+be missing from what they count until it can be read again (#11204).
+
+Both say how much of the prompt was read from the cache as
+`cache_hit_rate`, a fraction from 0 to 1, on the whole reply and on each
+group of the summary (by agent, model, provider, account and gateway key):
+
+    cache_read / (input + cache_read + cache_write - cache_unknown)
+
+the same rate the Usage page's Cache hit rate shows and `magpie usage`
+prints as `cache hit`. magpie records `input` as the prompt's tokens that
+were neither read from nor written to the cache, for every vendor, so the
+three together are the whole prompt; `cache_read / (input + cache_read)`
+would leave the tokens written to the cache out of it. `cache_unknown` is
+the prompt of calls whose vendor didn't say what it cached (Kiro), left out
+of both sides. `cache_hit_rate` is missing when no call's vendor counted
+its prompt (#10921).
+
+A period is `today`, `7d`, `30d` or `all`, which begin at a local
+midnight; days picked as `YYYY-MM-DD..YYYY-MM-DD` (either end may name its
+minute, `YYYY-MM-DDTHH:MM`); or a window ending now, `last:<duration>`
+(`last:24h`, `last:90m`). No `period` is `30d`. A parameter either route
+doesn't take, or a value it can't read, is answered 400
+(`invalid_request_error`, `code` `invalid_parameter`) with the parameter in
+`param` and the way to write it in `message`, never as the 30-day default
+(#10921): `period=1d` says `period=last:24h`, and
+`failed`, `retried` and `stream` take `1`, `true`, `0` or `false`. Like `/v1/magpie/quotas`, they answer this machine, and another
 only with a gateway key. A key held to a budget, to some models or to some
 accounts is told its own calls alone: `/v1/magpie/usage` refuses it with a
 403, and `/v1/magpie/usage/requests` keeps only its rows, filter lists and
 share of the split by key.
+
+A key can let the magpie on another computer show this one's usage (#6211):
+**This computer's usage** in the key's menu, under **Advanced**, or
+`magpie gateway-key usage <id> on` (`off` again, or no argument to see
+which). It is off until its owner turns it on, and a sync or a restore never
+does. A read-only or short-lived key, the sharing key and the Magpie Browser
+extension's can't have it. The computer that has this magpie as a **Remote magpie** with that key then
+lists it in **Usage** › **Requests** among the computers, with its requests
+in the totals, and reads them only while that page is open; when this
+computer is off, the last ones read stay, with the time they are from. A
+request the other computer sent through this one is in both logs and counts
+once, as the other computer's.
+
+What it reads is `GET /v1/magpie/usage/days?from=&to=` (`YYYY-MM-DD`; the
+last 31 days with neither, 90 days back at most): this computer's id and
+name, and by day each request's time, agent, provider, model, kind,
+reasoning level, service tier, tokens, durations, status, retries and cost.
+Never the conversation, a folder or repository, a session, an account, a
+key's name, a provider's address or an error's text: an app this magpie
+knows only by its key's name is `other`, and a provider named by its
+address is `Custom provider`. Requests that reached this computer through
+another magpie aren't among them. Any other key is
+answered 403 with `"code": "gateway_key_no_usage"`, and a web page is always
+refused. The same permission adds to `GET /v1/magpie/plan` why and until
+when a group member's accounts sit out.
 
 To keep a ledger of your own from those requests (rdsaltbo on X, #6060),
 read them as changes: `GET /v1/magpie/usage/requests?cursor=start&limit=500`
@@ -3394,6 +4077,26 @@ answers `rows`, `deleted`, `next_cursor` and `has_more`; read again with
 `next_cursor`, and poll with it. `cursor=now` gives the cursor of this
 moment with no rows, to take only what comes after. Without `cursor` the
 offset and `limit` read above are unchanged.
+
+To be told each change as it happens instead of polling, ask for the
+same read as a stream: `Accept: text/event-stream` (or `stream=1`), with
+`cursor=<next_cursor>` (no cursor is `cursor=now`). Each `event: rows` is
+one read, the same JSON as above, and its `id` is its `next_cursor`, so a
+client that reconnects with `Last-Event-ID` goes on from there. A row is
+sent once it is in the ledger, a request magpie turned away itself (a 404
+for a model it doesn't know, which no route event tells) included; rows
+read from the agents' session files come within 15 seconds, when an idle
+stream is sent `event: heartbeat`. A cursor the feed refuses is answered
+with the same 400 or 410 before the stream starts, and as `event: reset`
+with that error after it, which ends the stream. It is told and ended as
+the route events are: this machine, another only with a gateway key while
+magpie is shared, a held key its own rows alone, and the stream ends when
+its key is turned off or magpie stops being shared.
+
+```sh
+curl -N 'http://127.0.0.1:3425/v1/magpie/usage/requests?cursor=now' \
+  -H 'Accept: text/event-stream'
+```
 
 - **Rows** are upserts by `id`. The `id` (`u_…`) is made of what the record
   itself says (when, whose, the ids below), never a token count, status,
@@ -3438,6 +4141,30 @@ offset and `limit` read above are unchanged.
 - A key held to a budget, models or accounts gets its own rows and its own
   deleted ids, and a cursor given to another key is refused. `client_ip`
   is left out, as in the offset mode.
+
+A row of a call the gateway served may tell four more things, in both
+modes and in `usage.jsonl` (LoneFireBlossom on Discord, #6060). Each is
+left out when it has nothing to say, and rows written before they came
+have none of them:
+
+- `usage_unknown: true`: the vendor answered (a status under 400) and its
+  reply said no usage (a vendor that sends none, a stream cut before its
+  usage event). Its `in`, `out` and cache figures are 0 because nobody
+  counted them, not because the call was free; the Requests page shows
+  them as a dash.
+- `asked_effort`: the reasoning effort the request's body asked for, in its
+  API's words (`reasoning_effort`, `reasoning.effort`, Anthropic's
+  `output_config` effort or thinking budget as the nearest level), before a
+  routing group or the model's own levels changed it. `effort` is still
+  the one the model took. Codex's Persistent reads `persistent` in both
+  here, in `/v1/magpie/route` and in `--csv`: the Responses API says it as
+  `disabled`, the word `usage.jsonl` keeps. Any other API's `disabled` is
+  given as it was said.
+- `upstream_status`: the HTTP status of the vendor's reply to the
+  request's last try, which may differ from `status`, what magpie
+  answered its client (a fallback after a 500, a reply magpie rewrote).
+- `request_type`: `stream` or `sync`, whether the client asked for a
+  streamed reply.
 
 What is in flight now, for a status bar such as SketchyBar (#2132):
 `GET /v1/magpie/concurrency` answers `requests`, every agent request the
@@ -3491,6 +4218,12 @@ curl -s http://127.0.0.1:3425/v1/magpie/usage/requests \
   required. `in`, `out`, `cache_read`, `cache_write`, `cache_write_1h`,
   `reasoning`, `ms`, `ttft_ms`, `first_text_ms`, `flow_ms`, `status`,
   `cost` (USD), `effort`, `session` and `err` may be left out.
+- **Account and key, as labels:** `providerAccount` (the account the app's
+  call went out as) and `providerKeyName` (the name of the vendor key it
+  went on) may be given, so the Usage page's Account filter and the rows'
+  names find the call beside the gateway's own. They are labels only: a
+  reported row spends from no account's windows, no provider budget and no
+  gateway key. A key id is not taken.
 - **Asked and answered:** `req` is the model the app asked for (an alias
   or a group of its own) and `served` the one its vendor's reply said
   answered (#3534); the Requests page shows them as the requested and
@@ -3585,6 +4318,14 @@ spend them and those that spend them first or last, `magpie quota credits
 <account>` says one's. Off and last change the gateway's routing only,
 never the account Codex is signed in to. The credits an account holds show beside its windows in `magpie quota`,
 `magpie accounts`, the Usage page and the menu bar panel.
+
+Open Design bills a request to the account's wallet once a plan window is
+used up. magpie doesn't spend that wallet unless you let it: by default an
+Open Design account with a window used up, by magpie's latest reading, is
+held till the window renews, even when it is the only account or every
+account is used up, and the request goes to the other accounts, groups and
+fallbacks, or gets a 429 saying why. *Use wallet balance* on the account's
+Usage card or menu bar card (off by default) lets that account spend it.
 
 An account can have a name of your own, for telling apart seats the vendor
 names alike (a team's GLM seats under masked emails): click the account's
@@ -3864,28 +4605,53 @@ answer of Don't Allow stays until it is turned on there, or until
 Every build keeps itself current: the app
 downloads a new version in the background and installs it when you restart
 (*Restart to Update* in the menu) or quit; `magpie update` does the same from
-a terminal. A restart first asks for a release newer than the one
-downloaded, and downloads that one before it restarts, so you land on the
-newest (unless downloads wait for a click). Every release is on
+a terminal. A restart goes into the version already downloaded, even with
+a newer one out, so a slow network doesn't download again before every
+restart. A newer one is downloaded first when it is marked urgent, or when
+the one downloaded was the newest three days ago or more. Every release is on
 [yetone/magpie-releases](https://github.com/yetone/magpie-releases/releases).
+
+A magpie that uses another magpie (a Remote magpie provider, switched on)
+asks it for the file first, at `GET /v1/magpie/update/<sha256>` with its
+key, and downloads it as usual when that one hasn't it, can't be reached in
+10 seconds, stops sending, or sends other bytes. So on a slow network one
+computer downloads a version and the others take it from there. The other
+magpie only gives bytes: the release, its signed `SHA256SUMS` and the
+attestation are still checked as below, and the bytes are held to the
+signed checksum before anything is done with them. It gives only a file of
+its own with that hash: the update it holds for its next restart (the
+macOS app's zip is kept until then), and on Windows and Linux the program
+it runs. Another computer gets it only while magpie is shared on the local
+network and the request carries a gateway key. A Remote magpie reached
+with a client certificate or through magpie's own HTTPS certificate isn't
+asked this way; the update downloads as usual.
 
 
 ### Plugin links
 
-A plugin's author, or a page that lists plugins, can link to one:
+A plugin's author, a page that lists plugins, or the *Share* button on a
+plugin's detail sheet can link to one:
 
 ```
+https://usemagpie.ai/p/opencode-acme-auth
+https://usemagpie.ai/p/@magpie-community/opencode-zed-auth
+https://usemagpie.ai/p/github/owner/repo
 magpie://plugin?name=opencode-acme-auth
 magpie://plugin?name=%40magpie-community%2Fopencode-zed-auth
+magpie://plugin?name=github%3Aowner%2Frepo
 ```
 
-Opening one brings up magpie's Plugins on the package's sheet: its README,
-publisher, license and *Install*. Nothing is installed until you press
-*Install*. A package magpie's list doesn't have says that nobody at magpie
-has reviewed it. Only an npm package's name is taken (no version, path,
-git repository or URL), and a link that comes within two seconds of the
-last is dropped. `magpie import <link>` prints the package and the
-`magpie plugin add` command for it, and installs nothing.
+Opening a `usemagpie.ai/p/…` share link in a browser automatically launches
+the matching `magpie://plugin?name=…` link (with *Open in magpie* and
+*Download* buttons if the browser needs a click or magpie isn't installed).
+Opening the `magpie://plugin` link brings up magpie's Plugins on the
+plugin's sheet: its README, publisher, license and *Install*. Nothing is
+installed until you press *Install*. A plugin magpie's list doesn't have
+says that magpie doesn't review it. Only an npm package's name or
+`github:owner/repo` is taken (no version, ref, path, other git host or URL),
+and a link that comes within two seconds of the last is dropped.
+`magpie import <link>` prints the plugin and the `magpie plugin add` command
+for it, and installs nothing.
 
 A plugin's own page asks the same with `magpie.openPlugin(name)`
 ([Pages in the window](https://usemagpie.ai/docs/plugins#pages)).
@@ -3961,6 +4727,59 @@ testing, lifts the requirement (a signature the server does give is still
 checked). `install.sh` does not verify the signature: its first download is
 trusted to the site over HTTPS and the SHA-256 the site gives.
 
+### Patches
+
+A release carries, beside each file an update installs, a patch from the
+release just before it, and `DELTAS.json` listing them: each patch's
+file, the release it is from, and the SHA-256 of what it applies to and
+of what it makes. A magpie that runs that release's file as it came takes
+the patch, about 4.5 MB, in place of the whole file (45 to 115 MB):
+between v0.1.6314 and v0.1.6315 the Linux app's patch is 4,440,457 bytes
+for 115,740,504, the Mac app's (arm64) 4,587,443 for its 45,481,383-byte
+zip. From further back, or from a build of its own, there is no patch
+and the whole file is downloaded as before.
+
+The patches are `zstd -19 --long --patch-from` frames, made in
+`yetone/magpie-releases`' publish job by `build/delta` before
+`SHA256SUMS` is written, so they and `DELTAS.json` are in the signed list
+and attested like every other file (a release has 31 files with them, 17
+without). The job decodes each one again with magpie's decoder and fails
+when one doesn't make its file. A Mac app's zip changes almost whole from
+one version to the next, so its patch is between the two apps' files laid
+end to end (`internal/update/delta`, a Tree), and the app is unpacked from
+what the patch makes.
+
+Nothing is trusted more for it (`internal/update/patch.go`). The manifest
+and the patch are downloaded and checked as any release file is (signed
+SHA-256, attestation); what a patch makes for Windows and Linux must have
+the signed SHA-256 of the file it stands for, and a Mac's app must match
+the manifest's Tree checksum and then passes the same `codesign` and
+team check as an app from the zip. A patch that can't be had, doesn't
+apply or makes anything else is logged and dropped, and the whole file
+is downloaded. An update pushed by another magpie is the whole file.
+A Mac updated from a patch keeps no zip, so it can't hand that zip on to
+another magpie that updates through it; that one downloads its own.
+
+### Automatic downloads
+
+The app checks for a newer version every six hours by default
+(*Settings → About → Update check interval*: 30 minutes, 1, 6 or 24
+hours). Each update is the whole app, 43 to 115 MB (a patch of about
+4.5 MB from the release just before, above), and magpie releases
+many times a day, so with *Download updates automatically* on, magpie
+downloads one by itself at most once a day: the newest out when the day
+since the last download is over. A check in between only shows that a
+newer version is out, with its size, in the Version row and the header's
+Update. A version downloaded and waiting for a restart stays until it was
+the newest three days ago, then a newer one takes its place. A release
+marked urgent is downloaded at once. *Check* in the Version row,
+*Download update*, and changing the update channel or the proxy download
+at once too. A download under way is never started over for a newer one;
+it finishes first. The time of the last
+download is kept in `update-fetched.json` beside settings.json, so a
+restart into the new version doesn't start the day over. With the switch
+off, nothing is downloaded until you click.
+
 ### Update channel
 
 magpie takes every version as it comes out unless you choose Daily or
@@ -3972,7 +4791,7 @@ in settings.json, and the app and `magpie update` both follow it.
 
 Daily is one version a day. Each day at 20:00 UTC it becomes the newest
 release out by then whose Test run on `main` passed (the run on the
-release's own commit) and that has all of its 17 files; a day with no
+release's own commit) and that has all of its 31 files; a day with no
 such release keeps the day before's. A release marked urgent goes to Daily
 at once. What's new lists every version since yours as one list, and the
 Version row names the newest out on Every version as it does on Stable.
@@ -4037,8 +4856,18 @@ make release-linux    # dist/: the Linux app for this machine's arch
 
 The release targets and `make app` pack the UI's files into one zip first
 (`make assets-pack`, `build/assetpack`; embedded by `-tags packedassets`),
-which takes about 6 MB off each binary. `make build`, `make cli` and the
-tests embed the tree as it is.
+which takes about 6 MB off each binary. Each file's SHA-256 goes in as its
+entry's comment, so a page load names its scripts without unpacking them. `make
+assets-pack` also writes the page's scripts without their comments and
+indentation, every statement on its own line still (`internal/jsslim`, which
+reads what it wrote again and stops the build when it isn't the same script),
+and in ASCII (`internal/jsascii`: WebKit keeps a script with one character past
+Latin-1 at two bytes a character for as long as a window is open).
+`build/datapack` gzips the JSON snapshots the library's market and Codex's
+catalog ship with, about 0.9 MB more. The chat page's zip goes in with its text
+as Zstandard and without the KaTeX .woff and .ttf fonts no browser loads beside
+their .woff2 (`build/chatpack`), about 0.6 MB more. `make build`, `make cli`
+and the tests embed the tree as it is.
 
 Linux needs `libgtk-3-dev` and `libwebkit2gtk-4.1-dev` for the app build
 (the Makefile adds the `gtk3` tag; with plain `go build`, pass `-tags gtk3`);
@@ -4256,12 +5085,20 @@ pods share pid numbers). The work only one magpie may do, what
 `ListenAndServe` starts after binding (renewing saved sign-ins, check-ins,
 retiring moves, plugin and Bun updates, `WhileServing`), runs only in the
 magpie holding `gateway.serving.lock` in the config folder: the old pod
-until its gateway ends, then the new one, which asks each second. A
+until that work has ended, which its stop asks of it at once, beside the
+requests it finishes (a loop that doesn't end is waited for 10s at most),
+then the new one, which asks each second. A
 ReadWriteOnce volume needs the new pod on the old one's node, so the
 example Deployment in the Docker page has a required `podAffinity` on its
 own label with `topologyKey: kubernetes.io/hostname`. A pod on a version
 before v0.1.4526 doesn't take the lock: update from it once with
 `strategy: Recreate`.
+
+`/config` belongs on a local disk or block storage (a ReadWriteOnce volume),
+not NFS, SMB or another network filesystem, whose locks can't keep magpie's
+SQLite files whole (Artifacts' `data.db`, the Sessions search index). On
+Linux magpie says so once as it starts, in its log and on the page, when
+its config or cache folder is on one (`internal/netfs`).
 
 #### NAS with agents on other machines
 
@@ -4317,12 +5154,18 @@ through this gateway, never this machine's agents' session files
 model names) and the desktop's alerts and tray. Codex's and Claude Code's own
 settings (Codex subagents, long conversations, Codex thread titles and the
 rest) are on the Agents page, in the agent's opened row, so a gateway has
-none of them. `magpie web` is in it by itself in a container
-(`gateway.InContainer`), even when it finds a CLI there that a
-subscription's sign-in installed (Cursor's, Devin's), when it finds no
+none of them. `magpie web` is in it by itself in a container that runs
+magpie as its app (`gatewaymode.ContainerApp`: PID 1 is magpie or starts
+it, as the Docker image does), even when it finds a CLI there that a
+subscription's sign-in installed (Cursor's, Devin's); a container that is
+a machine you log into (an LXC VPS, a cloud server or GPU box that is a
+Docker container) is decided by its agents, as any server is; and when it finds no
 agents on its machine, and with `magpie web --gateway`. *Settings › General › Gateway mode* picks Automatic,
 On or Off for this machine (it wins over both); Off brings every page back.
 The app's own window is never in gateway mode.
+`magpie tui` decides it the same way (`magpie tui --gateway` for the flag)
+and then has no Agents page; in gateway mode, or with no agent to set on
+its machine, it opens on Providers.
 
 For a bind-mounted configuration directory, the directory must be writable by
 the non-root container user (uid 65532):
@@ -4446,6 +5289,7 @@ application:
     - /muse-code/models
     - /backend-api/codex
     - /alpha/search
+    - /firecrawl
     - /mcp
     - /v0/management
     - /me
@@ -4534,7 +5378,7 @@ gateway translates.
 ```sh
 magpie                          # open the app: a window plus the menu bar icon
 magpie tray                     # menu bar icon only (use this in your login items)
-magpie tui                      # the same thing, in the terminal; serves the gateway while open when no other magpie does
+magpie tui                      # the same thing, in the terminal; serves the gateway while open when no other magpie does; --gateway
 magpie web                      # the app's window in a browser (WSL, a server over SSH); --lan, --addr, --no-open, --gateway, --tls-cert/--tls-key
                                 # (a new key each run; MAGPIE_WEB_KEY keeps one, for a page run as a service)
                                 # (in a LazyCat app, MAGPIE_WEB_SIGN_IN=lazycat lets the box's administrators in without it)
@@ -4556,6 +5400,7 @@ magpie codex deepseek/deepseek-chat   # any catalog model, through the gateway
 magpie claude moonshot/kimi-k2.5
 magpie claude haiku deepseek/deepseek-v4-flash   # one tier on its own model
 magpie claude haiku ""          # back to the main model
+magpie codex fast openai/gpt-6.1-sol on   # Codex's requests for it in the vendor's fast mode (off, ultra; the bolt in its model list); with no word, which it is
 magpie gemini auth api-key
 magpie opencode anthropic/claude-sonnet-5
 magpie oc small anthropic/claude-haiku-4-5
@@ -4566,15 +5411,17 @@ magpie use work                 # switch back
 magpie profiles
 magpie rm work
 
-magpie sync                     # refresh the models.dev catalog and every live model list
+magpie sync                     # refresh the models.dev catalog and every live model list; one that isn't read is named with why, and stays as it was; a provider's keys that weren't read are counted
 
 magpie settings                 # every setting the window's Settings saves, its value and default (--json too)
 magpie settings get usageAlert
 magpie settings set noBird on   # checked and saved as the window saves it
 magpie settings set redactWords acme,globex
+magpie settings set maskingOff on   # masking off as a whole, your own words too; every choice under it is kept for when it is on
 magpie settings reset theme     # back to its default
 magpie settings set dayStart 4   # a day starts at 4:00 (0 to 6): the Usage page and daily and monthly key caps cut days there; the Sessions page does not yet
-magpie settings set timeZone Asia/Shanghai   # this magpie's days and times in that zone, not the computer's: Usage, Sessions, the TUI and CLI, key caps, the menu bar, quota alerts, and every time the window shows; reset follows the system
+magpie settings set cardColumns 3   # the Usage page's allowance cards in 3 columns at every window width (1 to 4; 0 fits as many as there is room for)
+magpie settings set timeZone Asia/Shanghai   # this magpie's days and times in that zone, not the computer's: Usage, Sessions, the Routing page's days, each card's credits per day, the day card, the TUI and CLI, key caps, the menu bar, quota alerts, and every time the window shows; reset follows the system
 
 magpie quota                    # what is left of every subscription, plan and key balance
 magpie quota refresh codex      # read Codex's cards again now (once per 30s)
@@ -4588,15 +5435,16 @@ magpie tools generate_image     # one tool in full
 magpie tool generate_image "a magpie on a branch, watercolour" --size 1536x1024 -o hero.png
 magpie tool generate_image --n 2 --quality high --background transparent "an app icon"   # hero.png, then numbered
 magpie tool analyze_image ./shot.png --prompt "what does the error say?"
+magpie tool read_video ./clip.mp4 --start 12 --end 13 --fps 20 -o frames/   # its frames and sound, as files
 magpie tool web_search "go 1.27 release notes"
 ```
 
 `magpie tool` calls a tool through the running magpie's own MCP servers
-(image generation, image recognition, web search and plugins' tools), as an
+(image generation, image recognition and video reading, web search and plugins' tools), as an
 agent's MCP call does, so it has the same tools and parameters, models from
 Settings, and the same usage counting. A parameter is `--<param> <value>`; the
 words left over are the tool's one required text. An unknown or missing
-parameter is refused before anything is called. An image or video it makes is
+parameter is refused before anything is called. An image, video or sound it gives is
 saved at `-o` (a file or a folder) or in the current folder, never over a file
 that is there; `--json` prints the raw answer. It needs magpie running (the
 app, `magpie serve` or the service); `MAGPIE_GATEWAY=<url>` points it at
@@ -4657,7 +5505,9 @@ Keys in the terminal version:
 | `q`        | quit                                  |
 
 Agents read their config at startup, so a running session keeps its model
-until you start a new one.
+until you start a new one. In Claude Code, `/model` switches an open session.
+When the model is a routing group, what the group routes to can change under an
+open session: it follows at its next turn.
 
 ### Moving to another machine
 
@@ -4670,6 +5520,7 @@ magpie restore --no-library b.magpie-backup # the library here left as it is
 magpie backup --no-usage ~/b.magpie-backup  # no usage history in it
 magpie backup --no-skills --no-mcp ~/b.magpie-backup # the library without its skills and MCP servers
 magpie restore --no-mcp b.magpie-backup     # the MCP servers here left as they are
+magpie restore --plugins b.magpie-backup    # its plugins installed without asking; --no-plugins: none
 ```
 
 `--no-skills` and `--no-mcp` leave the library's skills or MCP servers out
@@ -4702,14 +5553,26 @@ only for agents installed on that machine. Subscriptions are not in it: sign
 in to them on each machine. Their model picks and settings come along, and
 show once signed in; the restore, and a sync's status on the other machine,
 name the ones still to sign in to. The plugins added from npm or git come
-along too and are installed where it is put back (one added from a folder
-stays on its machine; without keys, an option whose name looks like a key
-is left out); a plugin's sign-in is not carried, a plugin already there is
-left as it is, and one removed on one machine stays on the others. The usage history comes
+along too (without keys, an option whose name looks like a key is left out);
+a plugin's sign-in is not carried, a plugin already there is left as it is,
+and one removed on one machine stays on the others. Restoring installs them,
+since v0.1.1225. It names the ones that aren't there yet first, a git one by
+its address, and asks: Import in the app shows them under a ticked
+*Install these, not on this computer yet*, and Import again installs the
+ones shown; `magpie restore` asks once. `--plugins` installs them without
+asking and `--no-plugins` none. With no terminal to ask on and neither flag,
+none is installed, and the restore names them: a script that restores a
+backup with its plugins needs `--plugins`. One whose package turns out to be
+a plugin already there, from another address, isn't added, and the restore
+says so. A plugin added from a folder or a file is never in a backup: making
+one and restoring it both name the ones left out (sync carries them, see
+below). The usage history comes
 along too (unless `--no-usage`): every call in `usage.jsonl`, gzipped, and
 the quota cards' history. Restoring merges it with the history there: a call
 already there is never added again, so restoring the same backup twice counts
-nothing twice (`magpie restore --no-usage` leaves it out). Piped
+nothing twice (`magpie restore --no-usage` leaves it out). The labels you put
+on sessions go with the usage history, and are merged the same way: of two
+changes to one label of a session, the later stands. Piped
 in, the passphrase is the first line of stdin.
 
 ### Keeping machines in sync
@@ -4724,6 +5587,9 @@ the gateway runs. Choose one of these:
   NAS or any other S3-compatible server.
 - **Azure Blob**: a container in an Azure Storage account, reached with the
   container's SAS URL or the account key.
+- **Google Drive**: a folder in your My Drive, signed in with Google in the
+  browser. No key is pasted. Only in a build that has magpie's Google
+  client; others don't offer it.
 - **GitHub**: an existing repository, using a fine-grained token
   with Contents read and write permission. The repository must be private:
   sync refuses a public one, whose history would give anyone every sealed version.
@@ -4743,12 +5609,63 @@ there, and its picks stay there, while everything else keeps syncing.
 Settings → Sync lists those fields under **Kept on this computer**, and
 **Follow the others** takes the synced value again.
 
+A plugin added from a folder or a file goes to the other machines too, as part
+of the providers, with its files, whether it is on and its options (without
+keys, not the ones whose name looks like a key). There it is a copy in
+magpie's own folder, `plugins/synced`, and its dependencies are installed
+again. Your folder is only read, on the machine you added it on:
+
+- An edit in your folder reaches the copies within about 15 minutes, or at
+  once with **Sync now** on both sides.
+- Removing the plugin on any machine removes it on all of them. Your folder
+  stays as it is, and so does a copy whose code was changed.
+- A copy whose code was changed on its machine isn't updated. Settings → Sync
+  says so, and **Update** (`magpie webdav update-plugin <plugin>`, the same
+  for `s3`, `azure`, `drive` and `github`) takes the newer version and keeps
+  the changed files in magpie's `sync/plugins` folder.
+- When a machine already has a plugin of that name with other code, the copy
+  comes switched off beside it; removing that copy removes it on that machine
+  alone. With the same code, no copy is made.
+- Dependencies (`node_modules`), `.git` and other dot folders, logs and
+  databases are left out. The dependencies are installed again on the other
+  machines; when that fails, the status there says why, and it is tried again
+  an hour later, or at once with **Sync now**.
+- Files whose name says they hold secrets (`.env`, keys, tokens) and files
+  over 16 MiB stay on the machine too, and so do the biggest ones of a plugin
+  over 32 MiB; the status names these. When one of the big ones is code, or
+  the plugin has more than 5,000 files, it isn't carried at all, and the
+  status says so.
+- Every machine needs a magpie that has this. An older one syncs the rest as
+  before and leaves these files alone.
+- What sync did to these plugins isn't in the preview before the first sync,
+  and undoing a sync leaves them as they are.
+
+The Artifacts pages go too when **Artifacts** is ticked in the sync's form
+(`magpie webdav set artifacts=yes`, the same for `s3`, `azure`, `drive` and
+`github`), on each machine that should have them. It is off by default. Every
+page goes with all its versions, sealed with the passphrase:
+
+- A page's data, comments, permissions and shared link stay on their own
+  machine, and so does a version with more than 32 MiB of new files. The
+  status names the pages whose newest version is one of those.
+- A page deleted on one machine is deleted on the others. Where it has data,
+  comments or a shared link, it is archived instead.
+- When two machines change the same page before they sync, both pages are kept:
+  one at the page's address, the other at a new one.
+- Turned off on a machine, its pages stay there and leave the server, except
+  those another machine still syncs.
+- A GitHub repository keeps everything that was ever synced in its history,
+  deleted pages too (sealed, as all of it is), and grows with every version.
+- What this did isn't in the preview before the first sync, and undoing a sync
+  leaves the pages as they are.
+
 ```sh
 magpie webdav on https://dav.jianguoyun.com/dav/ user=me@example.com
 magpie s3 on s3://my-bucket/magpie endpoint=https://<account>.r2.cloudflarestorage.com access-key-id=…
 magpie s3 on s3://backups endpoint=http://nas.local:9000 path-style=yes access-key-id=…
 magpie s3                       # where it syncs to and how the last sync went; magpie s3 now, off
 magpie azure on https://<account>.blob.core.windows.net/<container>/magpie
+magpie drive on folder=Backups   # signs in with Google in the browser
 magpie github on github://owner/private-backups/settings branch=main
 magpie github                   # where it syncs to and how the last sync went; magpie github now, off
 ```
@@ -4759,6 +5676,12 @@ For S3:
 - `region` defaults to `us-east-1`, or to `auto` on R2.
 - `path-style=yes` puts the bucket in the path, which MinIO and most servers
   you run yourself need.
+- `user-agent=` is an app's name, for a server that takes a key only from the
+  app it was made for, and answers 401 AccessDenied to any other:
+  `user-agent=rclone/v1.71.0` on 中科院数据胶囊 (`s3.cstcloud.cn`) with a key
+  made for Rclone. WebDAV sync has it too, for an app's password
+  (`user-agent=Zotero/8.0`). In Settings it is **User-Agent**, under
+  **Advanced** in the sync form. `user-agent=` alone takes it away.
 - The secret is asked for and saved like the WebDAV password. It is used only
   with the endpoint and access key it was given for.
 - The bucket must already exist.
@@ -4795,6 +5718,32 @@ For Azure Blob:
 - With sync on Azure Blob, the request archive goes to the container, as
   it does to an S3 bucket.
 
+For Google Drive:
+
+- Settings → Sync → **Google Drive** → **Sign in with Google** opens
+  Google's page in the browser. Once allowed there, the form says the
+  account; the folder in My Drive is under **Advanced** (none is My Drive
+  itself). `magpie drive on [folder=…]` does the same from the CLI, and
+  prints the page's address too.
+- magpie asks Google only for `drive.file`: it sees and changes the files
+  and folders it made itself, never the rest of your Drive. A folder you
+  made by hand isn't one it can see, so a `folder=` of that name gets a
+  folder of magpie's own beside it.
+- The sign-in is kept on this computer like any sync password, used only
+  with the Google account it was made with, and never put in a backup, the
+  synced file or **Copy setup**. Each computer signs in itself. Google ends
+  it when the account's password changes or magpie's access is removed
+  (Google Account → Security → Third-party connections); sync then says to
+  sign in again.
+- Drive has no conditional write magpie can rely on, so each write first
+  checks that the file is still the revision this computer read, as on an
+  S3 server without conditional writes, and a write that lands in the same
+  moment as another computer's is merged again at the next sync. Shared
+  usage is reconciled only after a complete listing.
+- Google sends the browser back to this computer (`127.0.0.1`), so sign in
+  from a browser on the computer magpie runs on, not from another one over
+  the LAN or magpie web.
+
 For GitHub:
 
 - Create the repository before enabling sync. Leaving Branch empty uses its
@@ -4810,7 +5759,7 @@ For GitHub:
   the GitHub token. The token and sync connection settings stay on each computer.
 - The file limit is 64 MiB. Repository history retains encrypted old versions,
   including usage files if sharing is enabled.
-- Switching between WebDAV, S3, Azure Blob and GitHub keeps the other services' settings
+- Switching between WebDAV, S3, Azure Blob, Google Drive and GitHub keeps the other services' settings
   and credentials for switching back; one service syncs at a time.
 
 ## OTLP export
@@ -4895,6 +5844,13 @@ duplicate it. Attempt timings include any wait for a concurrency slot, while
 routing and retry delays remain visible as gaps inside the parent span.
 Tool execution inside the caller is outside the gateway's trace.
 
+Generation spans include `gen_ai.agent.name` with the recorded agent ID when
+it identifies a registered built-in or plugin agent or workflow (#9085).
+`magpie.agent` retains its recorded value on every span. Generic clients,
+SDKs, unknown labels and Magpie's own routing label omit the standard agent
+name. Model calls keep their existing operation name, such as `chat`.
+The standard agent name adds no metric dimension.
+
 Model-call spans also send estimated USD input, output and total costs to
 Langfuse via `langfuse.observation.cost_details`, using the same effective
 prices as Magpie's usage ledger (custom prices first, then catalog prices).
@@ -4923,9 +5879,9 @@ client session ID takes precedence over a Magpie routing override; unknown
 sessions retain gateway traces, including WSL mirrored and Docker Desktop
 clients whose sessions are not visible locally. Requests without a session ID
 fall back to recent observations for that agent.
-Claude Code/Cowork readers also follow `<session>/subagents/*.jsonl` and a
-workflow's (ultracode) `<session>/subagents/workflows/<run>/agent-*.jsonl`
-(not its `journal.jsonl`). Child
+Claude Code/Cowork readers also follow `<session>/subagents/*.jsonl` and
+`agent-*.jsonl` in any folder below it, as a workflow's (ultracode)
+`<session>/subagents/workflows/<run>/` (not its `journal.jsonl`). Child
 interactions share their parent session and use separate trace/span IDs, even
 when a user UUID is copied. Child final responses are combined across content
 blocks and exported when the transcript is unchanged for two seconds; no
@@ -4954,7 +5910,7 @@ Supported clients and formats:
 | Codex | JSONL rollouts (`token_usage_record`, `item_completed`, `response_item`) | Recorded operations and paired native tools; inferred model/native-tool intervals |
 | Pi | Version-3 JSONL; optional `timing-final` | Recorded model times; inferred tool intervals |
 | Oh My Pi | Pi-compatible JSONL, including `model_usage` | Pi timing; auxiliary calls have inferred zero duration |
-| Claude Code / Cowork | `projects/*/*.jsonl`, `<session>/subagents/*.jsonl` and `<session>/subagents/workflows/*/agent-*.jsonl`, repeated assistant blocks and paired tool results | Inferred model/tool starts; recorded transcript boundaries |
+| Claude Code / Cowork | `projects/**/*.jsonl` (a project's sessions and those in folders below it), `<session>/subagents/*.jsonl` and `agent-*.jsonl` at any depth below it, repeated assistant blocks and paired tool results | Inferred model/tool starts; recorded transcript boundaries |
 | OpenCode | SQLite V1/V2 (`message`/`part` or `session_message`); legacy JSON storage | Recorded model and tool timestamps |
 | Gemini CLI | `~/.gemini/tmp/*/chats/session-*.json[l]`, including patches and rewinds | Inferred intervals from message/tool event boundaries |
 
@@ -5099,6 +6055,9 @@ Accounts and sign-ins:
   (`cursor-agent about`), so a start doesn't wait for the CLIs
 - `redact.key` — the key behind the placeholders privacy masking puts in
   place of what it hides
+- `redact-sent` — where privacy masking masked each text it sent before,
+  by a keyed hash of the text and nothing of a value, so a conversation
+  goes on with the same bytes, and its vendor's cache, after a restart
 
 What magpie set on your agents:
 
@@ -5110,21 +6069,36 @@ What magpie set on your agents:
 The gateway and usage:
 
 - `usage.jsonl` — one line per request: the Usage page's numbers
-- `routing/` — each day's routing attempts (`<date>.jsonl`), the Routing
-  page's history
+- `routing/` — each day's routing attempts (`<date>.jsonl`, the day in
+  magpie's time zone), the Routing page's history
 - `affinity.json` — which key or account answered each conversation, so a
   restart keeps it there while the vendor has it cached
+- `turn-rules.json` — what a smart group's rules decided for each
+  conversation (its rule, reasoning and who answered it), so a turn after a
+  restart keeps the member and reasoning its cache is under
 - `vision-cache.jsonl` — successful inline-image descriptions reused after a
   restart (0600); `vision-cache.jsonl.lock` serializes writers during handover
 - `served.json` — when each account and key last answered
 - `quotas.json` — the last allowance each account reported
 - `quota-history.json`, `balance-history.json` — allowance and balance
   readings over time, for the Usage page's charts
+- `quota-misses.json` — each account's stretches with no new allowance
+  reading and why (a failed read, a cached reading that stood in), for the
+  Usage page's charts
 - `usage-alerts.json` — the usage alerts already shown, so a restart
   doesn't show them again
+- `checkin-alerts.json` — the failed check-ins already told of, so they
+  aren't told again
 - `client-shapes.json` — the headers the gateway last let through for each
-  client, for a test from the CLI
+  client, and the `client_metadata` of Codex's last Responses body, for a
+  test asked as that client (from the CLI too)
 - `gateway-sessions-hidden.json` — gateway sessions you deleted
+- `session-labels.json` — the labels you put on sessions: each session's id,
+  its labels and when each was put on or taken off (0600). It goes to your
+  other computers with shared usage, and into a backup with its usage history
+- `session-titles.json` — with session titles shared by sync
+  (`session-titles=yes`), the masked titles this computer has put on the
+  server (0600). It goes once they are off the server again
 - `kept-calls/` — what the calls of sessions you deleted, or whose files
   went, spent, numbers only, so Usage still counts them
 
@@ -5175,10 +6149,14 @@ and models to look after first, by magpie's own ids only:
   (`codex`, `copilot`), a community plugin's (`plugin:kiro`); a provider you
   added yourself is only `custom`, another plugin only `plugin`;
 - the models the connected agents are set to, as the provider's id and the
-  vendor's model id (`deepseek/deepseek-v4`); on a key's provider, a model
-  id that [models.dev](https://models.dev) doesn't list (a local model, a
-  fine-tune) is only `<provider>/other`; one on a provider of your own is
-  only `custom`, a routing group only `group`;
+  vendor's model id (`deepseek/deepseek-v4`). An id goes as it is only when
+  [models.dev](https://models.dev) lists that very id, for a key's provider
+  under that provider, or when a subscription's vendor listed it itself
+  (`vendorLists` and `pluginLists` in
+  [public_model.go](../internal/provider/public_model.go)); any other (a
+  local model, a fine-tune, an id typed by hand or changed) is only
+  `<provider>/other`. One on a provider of your own is only `custom`, a
+  routing group only `group`;
 - how many of each, and how many routing groups you have.
 - for each partner (a sponsor listed first in the add sheet, or in the
   Plugins page's Discover), by its id, how many times a day it was shown,
@@ -5222,9 +6200,9 @@ and models to look after first, by magpie's own ids only:
   [site/libshares.js](../site/libshares.js).
 
 No names, base URLs, accounts, keys, prompts or usage go. Turn that part off
-in Settings → Privacy → Share the agents, providers, models and plugins I use; the
+in Settings → Privacy & Security → Share the agents, providers, models and plugins I use; the
 day's event then has the id, version and system only. Turn it all off in
-Settings → Privacy → Count me as a user, or with `DO_NOT_TRACK=1` or
+Settings → Privacy & Security → Count me as a user, or with `DO_NOT_TRACK=1` or
 `MAGPIE_NO_STATS=1`. Builds from source never send it. The code is
 [internal/stats](../internal/stats/stats.go). Deleting `install-id` makes a
 new one at the next send. The [Privacy page](https://usemagpie.ai/docs/privacy)

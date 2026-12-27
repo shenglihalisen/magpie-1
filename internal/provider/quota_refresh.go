@@ -103,13 +103,33 @@ func RefreshUsage(ctx context.Context, provider, user string) {
 // gateway key told some cards has every one of them read again on a
 // Refresh of them all, and one after another, a saved Claude account's
 // /usage about 5 seconds each, a few of them outlasted the gateway's 30
-// seconds (#5443). Each read is bounded as RefreshUsage's is.
+// seconds (#5443). Each read is bounded as RefreshUsage's is. Those of
+// one subscription's accounts begin one after another (usage_pace.go).
 func RefreshEach(ctx context.Context, cards []SubscriptionQuota) {
+	turns := map[string]time.Time{}
+	if usageGap > 0 {
+		of := map[string][]string{}
+		for _, q := range cards {
+			if q.Kind == "" && q.User != "" && q.Provider != "claude" {
+				host := usageHost(Login{Agent: q.Provider})
+				of[host] = append(of[host], q.Provider+"/"+strings.ToLower(q.User))
+			}
+		}
+		now := time.Now()
+		for host, keys := range of {
+			for i, at := range takeTurns(host, keys, 1, now) {
+				turns[keys[i]] = at
+			}
+		}
+	}
 	var wg sync.WaitGroup
 	for _, q := range cards {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if at, ok := turns[q.Provider+"/"+strings.ToLower(q.User)]; ok {
+				new(usagePass).wait(ctx, at)
+			}
 			refreshCards(ctx, q.Provider, q.User)
 		}()
 	}
@@ -127,7 +147,7 @@ func RefreshEach(ctx context.Context, cards []SubscriptionQuota) {
 func RefreshReport(ctx context.Context, provider, user string, now time.Time) []Quota {
 	subs, plans, balances := refreshCards(oneCardAsked(ctx), provider, user)
 	plans, subs = seatCards(plans, subs)
-	subs, plans, balances = withAccountNames(subs), withKeyNames(plans), withKeyNames(balances)
+	subs, plans, balances = withSignInEnds(withAccountNames(subs), now), withKeyNames(plans), withKeyNames(balances)
 	return withServed(quotaReport(subs, plans, balances, now), LastServed())
 }
 
@@ -170,6 +190,7 @@ func refreshCards(ctx context.Context, provider, user string) (subs, plans, bala
 	go func() { defer wg.Done(); balances = asked(KeyBalances(ctx)) }()
 	go func() {
 		defer wg.Done()
+		began := allowancesBegan()
 		out := fetchSubscriptionUsage(ctx)
 		now := time.Now()
 		noteDailyCredits(out, now)
@@ -178,6 +199,7 @@ func refreshCards(ctx context.Context, provider, user string) (subs, plans, bala
 		c.Lock()
 		c.data = cacheCards(c.data, out, seq, true)
 		c.Unlock()
+		landCards(out, began)
 		subs = out
 	}()
 	wg.Wait()
@@ -210,7 +232,61 @@ func keepCardRead(q SubscriptionQuota, seq uint64) {
 		c.data = cacheCards(c.data, out, seq, true)
 	}
 	c.Unlock()
+	landCards(out, allowancesBegan())
 	toldUsage()
+}
+
+// landCards gives routing the accounts' allowances the Usage page has just
+// read (began: allowancesBegan before they were). Left to its own next
+// reading, up to a minute on and only once something asks, the Routing page
+// showed an account at the 95% it had before its window was reset while its
+// card said 0%, and requests were weighed on the 95% (a user on Discord).
+// Nothing is asked of the vendor for it. An agent routing hasn't read yet is
+// left to its first reading, which is of all its accounts.
+func landCards(cards []SubscriptionQuota, began uint64) {
+	readings := map[string]map[string]SubscriptionQuota{}
+	states := map[string]map[string]readState{}
+	for _, q := range cards {
+		if q.Kind != "" || q.User == "" || q.Error != "" || len(q.Windows) == 0 {
+			continue
+		}
+		agent := q.Provider
+		if pp, ok := PluginOf(q.Provider); ok {
+			agent = pluginAgent(pp)
+		}
+		user := q.User
+		key := agent + "/" + strings.ToLower(user)
+		usedCache.Lock()
+		reads, known := usedCache.m[agent] != nil, usedCache.read[key]
+		usedCache.Unlock()
+		if !reads {
+			continue
+		}
+		st := readState{at: time.Now(), failed: q.AsOf != nil}
+		if q.AsOf != nil {
+			st.at = *q.AsOf
+		} else if q.ReadAt != nil {
+			st.at = *q.ReadAt
+		}
+		// the account's own entry when it is as new: what its replies told
+		// since the reading is in it (NoteCodexLimits)
+		loginUsageCache.Lock()
+		e, ok := loginUsageCache.m[key]
+		loginUsageCache.Unlock()
+		if ok && e.q.Error == "" && len(e.q.Windows) > 0 && !e.state().at.Before(st.at) {
+			q, st = e.q, e.state()
+		}
+		if st.failed || st.at.Before(known.at) {
+			continue // no newer than what routing goes by
+		}
+		if readings[agent] == nil {
+			readings[agent], states[agent] = map[string]SubscriptionQuota{}, map[string]readState{}
+		}
+		readings[agent][user], states[agent][user] = q, st
+	}
+	for agent, rs := range readings {
+		landAllowances(agent, rs, states[agent], landing{began: began, share: renewalShare(agent), alone: true})
+	}
 }
 
 // cacheCards commits a batch without overwriting cards read by a newer
@@ -241,9 +317,7 @@ func mergeCards(kept, got []SubscriptionQuota) []SubscriptionQuota {
 	}
 	out := slices.Clone(kept)
 	for _, g := range got {
-		i := slices.IndexFunc(out, func(q SubscriptionQuota) bool {
-			return q.Provider == g.Provider && strings.EqualFold(q.User, g.User)
-		})
+		i := slices.IndexFunc(out, func(q SubscriptionQuota) bool { return sameCard(q, g) })
 		if i < 0 {
 			out = append(out, g)
 		} else if g.readSeq >= out[i].readSeq {
@@ -251,4 +325,21 @@ func mergeCards(kept, got []SubscriptionQuota) []SubscriptionQuota {
 		}
 	}
 	return out
+}
+
+// sameCard reports whether a and b are one card: of one provider, and of
+// one key (Key) when either is a key's, else of one account (User). A
+// key's card keeps the name its key had when it was read (withKeyNames
+// names it as it is now), so a key renamed after the last read of every
+// card is read again, from its card's refresh, under its new name: by
+// the name, that read was a second card of the same key (smartodoapp on
+// X: an Ollama Cloud key named, then shown twice under its name).
+func sameCard(a, b SubscriptionQuota) bool {
+	if a.Provider != b.Provider {
+		return false
+	}
+	if a.Key != "" || b.Key != "" {
+		return a.Key == b.Key && a.From == b.From
+	}
+	return strings.EqualFold(a.User, b.User)
 }

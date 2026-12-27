@@ -60,7 +60,7 @@ func remoteCardScope(p Provider) cardScope {
 	// exposed is whatever the remote lists, and a provider the remote set to
 	// usage only lists no model, so its cards would be dropped (fcooji on X,
 	// 0.1.3959: Claude Code usage only there, its usage gone here)
-	if len(p.Models) == 0 {
+	if !p.picking() {
 		return all
 	}
 	ms := p.Exposed()
@@ -291,4 +291,24 @@ func oneCardPerAccount(cards []SubscriptionQuota) []SubscriptionQuota {
 		}
 	}
 	return out
+}
+
+// RemotePath is the provider path there that the Remote magpie p has its
+// model under, by p's own id of it: "codex" for codex/gpt-6, "relay/strata"
+// for relay/strata/m. ok is false where no one provider is told: a routing
+// group there or behind it (home/group/x), a model with no provider before
+// its name, or another provider than a Remote magpie.
+func RemotePath(p Provider, model string) (path string, ok bool) {
+	i := strings.LastIndex(model, "/")
+	if i <= 0 || !p.IsRemoteMagpie() {
+		return "", false
+	}
+	path = model[:i]
+	for id := range strings.SplitSeq(path, "/") {
+		// no provider can be named either (Rename)
+		if id+"/" == GroupPrefix || id+"/" == AutoPrefix {
+			return "", false
+		}
+	}
+	return path, true
 }

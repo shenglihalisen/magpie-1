@@ -492,7 +492,7 @@ func TestUsageRequestContentAgy(t *testing.T) {
 	for _, w := range []struct {
 		agent    string
 		sessions bool
-	}{{"kimi", true}, {"antigravity", true}, {"droid", false}} {
+	}{{"kimi", true}, {"antigravity", true}, {"droid", true}, {"no-such-agent", false}} {
 		c = get(url.Values{"agent": {w.agent}, "session": {"s"}, "from": {ts(step)}, "to": {ts(step)}})
 		if c.Found || c.Why != "agent" || c.Sessions != w.sessions || !slices.Contains(c.Readers, "Antigravity CLI") || !slices.Contains(c.Readers, "Codex") {
 			t.Errorf("%s: %+v", w.agent, c)
@@ -506,6 +506,9 @@ func TestUsageRequestContentAgy(t *testing.T) {
 func TestUsageRequestContentCindy(t *testing.T) {
 	sandboxHome(t)
 	cindy := sessions.CindyDirs()
+	if len(cindy) != 2 {
+		t.Fatalf("Cindy's folders: %v", cindy)
+	}
 	const id = "019a5c2e-0000-7000-8000-00000000c1d1"
 	const own = "01a0bdc9-b5fd-7e63-9658-68bc8dce5ecd"
 	name := "rollout-2026-09-20T15-48-28-" + own + ".jsonl"

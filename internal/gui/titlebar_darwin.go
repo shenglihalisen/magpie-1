@@ -169,21 +169,28 @@ static BOOL toolbarRounder(NSWindow *w) {
 	return r < 0 || pr < 0 || r - pr >= 0.5;
 }
 
-// The Mac's title bar with no toolbar (the design of macOS 26). The main
-// window has an empty toolbar only to inset the traffic lights into the
-// page's header (MacTitleBarHiddenInset), and on macOS 26, in that design, a
-// window with a toolbar has the larger corners of one: the size of Finder's,
-// where every other window with a plain title bar has smaller ones
-// (TextEdit's, and an Electron app's that insets its lights by moving them).
-// The toolbar is taken off, and the lights are kept where it had them, so
-// the header still fits them. The window is left as it was where a toolbar
-// doesn't change the corners: in the earlier design (see designOf26), and
-// on macOS 27, which gives a toolbar's window a plain title bar's corners
-// (toolbarRounder); with its lights on the right (a right-to-left language);
-// or with a title bar not laid out as expected.
+// The main window has an empty toolbar only to inset the traffic lights
+// into the page's header (MacTitleBarHiddenInset), centred 26pt below the
+// top, level with the logo in the header and in the sidebar. In the earlier
+// design (see designOf26: macOS 15 and before, or a program linked against
+// an earlier SDK) the toolbar's automatic style centres them at 19pt (u-00a0,
+// #10714), so the toolbar is made unified, which puts them at 26pt; in the
+// design of macOS 26 the automatic style puts them there already.
+//
+// In the design of macOS 26 a window with a toolbar has larger corners
+// (Finder's) than one with a plain title bar (TextEdit's, and an Electron
+// app's that insets its lights by moving them). The toolbar is taken off,
+// and the lights are kept where it had them, so the header still fits them.
+// The toolbar stays where it doesn't change the corners: in the earlier
+// design, and on macOS 27, which gives a toolbar's window a plain title
+// bar's corners (toolbarRounder); with its lights on the right (a
+// right-to-left language); or with a title bar not laid out as expected.
 static void insetLights(void *p) {
-	if (!designOf26()) return;
 	NSWindow *w = (NSWindow *)p;
+	if (!designOf26()) {
+		if (w.toolbar != nil && w.toolbarStyle != NSWindowToolbarStyleUnified) w.toolbarStyle = NSWindowToolbarStyleUnified;
+		return;
+	}
 	if (w.toolbar == nil || objc_getAssociatedObject(w, &lightsKey) != nil) return;
 	if (!toolbarRounder(w)) return;
 	if (w.windowTitlebarLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft) return;
@@ -224,6 +231,30 @@ static void insetLights(void *p) {
 	[l apply];
 }
 
+// solidFrame makes a titled window opaque, its background the page's own
+// ground in light and dark (app.css's --bg). Wails makes every window
+// see-through (setOpaque:NO, a clear background), and the window server
+// then draws such a window's frame and shadow from its rectangle, not
+// AppKit's rounded shape: picked from Stage Manager's strip, or brought
+// forward after another app, magpie's window showed a square frame behind
+// its rounded corners (aetroxxx on Discord, macOS 27). An opaque titled
+// window is rounded by the window server itself, as every other app's is.
+// The page covers the whole window, so the background shows only where it
+// hasn't drawn yet, as an edge in a resize. A borderless window (the tray
+// panel, see-through for its frosted backdrop and rounded by its own
+// layer) is left alone.
+static void solidFrame(void *p) {
+	NSWindow *w = (NSWindow *)p;
+	if (w.isOpaque || !(w.styleMask & NSWindowStyleMaskTitled)) return;
+	w.backgroundColor = [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *a) {
+		BOOL dark = [[a bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqualToString:NSAppearanceNameDarkAqua];
+		return dark ? [NSColor colorWithSRGBRed:0x1a/255.0 green:0x1a/255.0 blue:0x1e/255.0 alpha:1]
+			: [NSColor colorWithSRGBRed:0xf4/255.0 green:0xf4/255.0 blue:0xf6/255.0 alpha:1];
+	}];
+	w.opaque = YES;
+	[w invalidateShadow];
+}
+
 // quietToolbar takes the menu off the main window's toolbar: a right-click
 // on the title bar (by the traffic lights) offered Icon and Text, Icon Only
 // and Text Only, for a toolbar that is empty and there only to inset the
@@ -247,14 +278,26 @@ import "C"
 import "github.com/wailsapp/wails/v3/pkg/application"
 
 // plainTitlebar gives the main window, in the design of macOS 26, the
-// corners of a window with a plain title bar (see insetLights); the traffic
-// lights stay inset into the page's header. Where the toolbar stays, it has
-// no menu (quietToolbar).
+// corners of a window with a plain title bar, and in the earlier design a
+// unified toolbar (see insetLights); either way the traffic lights stay
+// inset into the page's header, level with its logo. Where the toolbar stays, it has
+// no menu (quietToolbar). The window is opaque (solidFrame).
 func plainTitlebar(w *application.WebviewWindow) {
 	application.InvokeSync(func() {
 		if p := w.NativeWindow(); p != nil {
+			C.solidFrame(p)
 			C.quietToolbar(p)
 			C.insetLights(p)
+		}
+	})
+}
+
+// solidFrame makes a titled window opaque, so its frame and shadow follow
+// its rounded corners (see the C solidFrame); on the main thread or off it.
+func solidFrame(w *application.WebviewWindow) {
+	application.InvokeSync(func() {
+		if p := w.NativeWindow(); p != nil {
+			C.solidFrame(p)
 		}
 	})
 }

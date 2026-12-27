@@ -16,11 +16,14 @@ package gateway
 // requests' bodies the trace holds in memory (keepBody).
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/yetone/magpie/internal/lazyre"
@@ -36,8 +39,16 @@ const (
 	PartFiles   = "files"   // files and images the tools read in
 	PartResults = "results" // the tools' other output
 	PartChat    = "chat"    // what the user and the model said, the model's calls
+	// PartUpstream is what the vendor counted beyond the agent's request:
+	// added on its way, by the provider or its plugin (an agy-cli
+	// plugin's agy puts its own system prompt and tools before the
+	// agent's) or by magpie. It has no items and no text: the body the
+	// card reads is the agent's (addedUpstream).
+	PartUpstream = "upstream"
 )
 
+// partOrder is the parts of the request the agent sent; PartUpstream,
+// shown last, isn't one of them.
 var partOrder = []string{PartSystem, PartTools, PartSkills, PartMemory, PartFiles, PartResults, PartChat}
 
 // Prompt is a request's prompt, part by part.
@@ -96,17 +107,132 @@ const promptItems = 24
 // for ASCII, a token a character for the rest (CJK, mostly).
 func tokensOf(s string) int {
 	ascii, other := 0, 0
-	for i := 0; i < len(s); {
+	i, n := 0, len(s)
+	for i+8 <= n {
+		w := uint64(s[i]) | uint64(s[i+1])<<8 | uint64(s[i+2])<<16 | uint64(s[i+3])<<24 |
+			uint64(s[i+4])<<32 | uint64(s[i+5])<<40 | uint64(s[i+6])<<48 | uint64(s[i+7])<<56
+		if w&0x8080808080808080 != 0 {
+			break
+		}
+		ascii += 8
+		i += 8
+	}
+	for i < n {
 		if s[i] < utf8.RuneSelf {
 			ascii++
 			i++
 			continue
 		}
-		_, n := utf8.DecodeRuneInString(s[i:])
+		_, sz := utf8.DecodeRuneInString(s[i:])
 		other++
-		i += n
+		i += sz
 	}
 	return (ascii+3)/4 + other
+}
+
+func promptHex4(b []byte) rune {
+	if len(b) < 6 || b[0] != '\\' || b[1] != 'u' {
+		return -1
+	}
+	var r rune
+	for _, c := range b[2:6] {
+		r <<= 4
+		switch {
+		case '0' <= c && c <= '9':
+			r |= rune(c - '0')
+		case 'a' <= c && c <= 'f':
+			r |= rune(c - 'a' + 10)
+		case 'A' <= c && c <= 'F':
+			r |= rune(c - 'A' + 10)
+		default:
+			return -1
+		}
+	}
+	return r
+}
+
+// tokensAndLenJSONString returns tokensOf(decoded) and len(decoded) for a valid
+// JSON string token raw (with quotes) without allocating the unquoted string.
+func tokensAndLenJSONString(raw []byte) (tokens, byteLen int, ok bool) {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return 0, 0, false
+	}
+	s := raw[1 : len(raw)-1]
+	if plainASCII(s) {
+		return (len(s) + 3) / 4, len(s), true
+	}
+	ascii, other := 0, 0
+	for r := 0; r < len(s); {
+		for r+8 <= len(s) {
+			w := uint64(s[r]) | uint64(s[r+1])<<8 | uint64(s[r+2])<<16 | uint64(s[r+3])<<24 |
+				uint64(s[r+4])<<32 | uint64(s[r+5])<<40 | uint64(s[r+6])<<48 | uint64(s[r+7])<<56
+			if stopsPlainASCII(w) {
+				break
+			}
+			ascii += 8
+			byteLen += 8
+			r += 8
+		}
+		if r >= len(s) {
+			break
+		}
+		c := s[r]
+		if c < utf8.RuneSelf && c >= ' ' && c != '\\' && c != '"' {
+			ascii++
+			byteLen++
+			r++
+			continue
+		}
+		if c == '\\' {
+			r++
+			if r >= len(s) {
+				return 0, 0, false
+			}
+			switch s[r] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				ascii++
+				byteLen++
+				r++
+			case 'u':
+				rr := promptHex4(s[r-1:])
+				if rr < 0 {
+					return 0, 0, false
+				}
+				r += 5
+				if utf16.IsSurrogate(rr) {
+					if dec := utf16.DecodeRune(rr, promptHex4(s[r:])); dec != unicode.ReplacementChar {
+						r += 6
+						other++
+						byteLen += utf8.RuneLen(dec)
+						break
+					}
+					rr = unicode.ReplacementChar
+				}
+				if rr < utf8.RuneSelf {
+					ascii++
+					byteLen++
+				} else {
+					other++
+					byteLen += utf8.RuneLen(rr)
+				}
+			default:
+				return 0, 0, false
+			}
+			continue
+		}
+		if c == '"' || c < ' ' {
+			return 0, 0, false
+		}
+		rr, sz := utf8.DecodeRune(s[r:])
+		other++
+		if rr == utf8.RuneError && sz == 1 {
+			byteLen += 3
+		} else {
+			byteLen += sz
+		}
+		r += sz
+	}
+	return (ascii+3)/4 + other, byteLen, true
 }
 
 func rawTokens(b json.RawMessage) int { return (len(b) + 3) / 4 }
@@ -121,11 +247,17 @@ const imageTokens = 1600
 // pieces read out before PromptText returns). Each item's content and
 // output copied out was 0.8 of the 14.9 MB a 680 KB Codex request
 // allocated (#3383).
+type itemKeyPair struct {
+	tag, name string
+}
+
 type promptBuilder struct {
-	parts map[string]map[string]*PromptItem
+	parts map[string]map[itemKeyPair]*PromptItem
 	turn  int
 	held  bool
 	calls map[string]toolCall // call id → what was called, for its result
+	// past: the calls of the messages gone on from (goOn), never written
+	past map[string]toolCall
 	// keep: each item's text is kept too, in pieces, by part and item
 	// (itemKey), for PromptText; off when only the sizes are read
 	keep   bool
@@ -187,7 +319,7 @@ type toolCall struct {
 }
 
 func newPromptBuilder() *promptBuilder {
-	return &promptBuilder{parts: map[string]map[string]*PromptItem{}, calls: map[string]toolCall{}}
+	return &promptBuilder{parts: map[string]map[itemKeyPair]*PromptItem{}, calls: map[string]toolCall{}}
 }
 
 func (b *promptBuilder) add(kind, name, tag string, tokens int, pc PromptPiece) {
@@ -196,14 +328,15 @@ func (b *promptBuilder) add(kind, name, tag string, tokens int, pc PromptPiece) 
 	}
 	m := b.parts[kind]
 	if m == nil {
-		m = map[string]*PromptItem{}
+		m = map[itemKeyPair]*PromptItem{}
 		b.parts[kind] = m
 	}
-	key := itemKey(tag, name)
-	it := m[key]
+	pk := itemKeyPair{tag: tag, name: name}
+	it := m[pk]
 	if it == nil {
-		it = &PromptItem{Name: name, Tag: tag}
-		m[key] = it
+		cn, ct := strings.Clone(name), strings.Clone(tag)
+		it = &PromptItem{Name: cn, Tag: ct}
+		m[itemKeyPair{tag: ct, name: cn}] = it
 	}
 	it.N++
 	it.Tokens += tokens
@@ -220,7 +353,8 @@ func (b *promptBuilder) add(kind, name, tag string, tokens int, pc PromptPiece) 
 		}
 	}
 	if b.keep {
-		b.pieces[kind+"\x00"+key] = append(b.pieces[kind+"\x00"+key], pc)
+		k := kind + "\x00" + itemKey(tag, name)
+		b.pieces[k] = append(b.pieces[k], pc)
 	}
 }
 
@@ -363,9 +497,66 @@ func (p *Prompt) calibrate(counted, window int) {
 	if counted <= 0 || p.Counted {
 		return
 	}
-	if p.scale(counted) {
+	if p.addedUpstream(counted) || p.scale(counted) {
 		p.Counted = true
 	}
+}
+
+// A count at least upstreamRatio times the estimate, and upstreamMin
+// tokens over it, is more than the agent sent: the rest was added on the
+// way (PartUpstream). The estimate is chars/4 (tokensOf); real tokenizers
+// count the same text at 0.74x to 1.28x of it (o200k, Gemma 3, DeepSeek
+// V3, Qwen3 and the legacy Claude tokenizer over eleven agents' requests
+// in testdata, and Chinese prose), and Claude's newer tokenizer
+// counts up to 1.35x what the one before did: 1.73x at most. 2x is past
+// that, and the 1024 tokens past a vendor's own few hundred per request
+// (Anthropic's tool-use system prompt is 346), so a small request with
+// tools isn't one. supermc5657 on Discord: Pi's 1.5K prompt through the
+// agy-cli plugin was counted 11.3K, and spread over Pi's parts its
+// 651-token prompt showed as 5K.
+const (
+	upstreamRatio = 2.0
+	upstreamMin   = 1024
+)
+
+// addedUpstream keeps the parts at their size and puts what counted has
+// over them in a part of its own, when that is more than the estimate
+// can be off by (upstreamRatio); false, and p as it was, when it isn't,
+// or when p names a previous response the vendor holds (Held: the rest
+// is those turns), or already has the part (anchored brought it along:
+// the counted prompt is scaled as a whole).
+func (p *Prompt) addedUpstream(counted int) bool {
+	if p.Held || p.Tokens <= 0 || p.Upstream() > 0 {
+		return false
+	}
+	if float64(counted) < upstreamRatio*float64(p.Tokens) || counted-p.Tokens < upstreamMin {
+		return false
+	}
+	p.Parts = append(p.Parts, PromptPart{Kind: PartUpstream, Tokens: counted - p.Tokens})
+	p.Tokens = counted
+	return true
+}
+
+// Upstream is the tokens added on the request's way (PartUpstream).
+func (p *Prompt) Upstream() int {
+	if p == nil {
+		return 0
+	}
+	for _, x := range p.Parts {
+		if x.Kind == PartUpstream {
+			return x.Tokens
+		}
+	}
+	return 0
+}
+
+// Sent is the prompt less what was added on its way: the agent's request,
+// as the parts' sizes have it. The card's text scales its items to it.
+func (p *Prompt) Sent() int {
+	if p == nil {
+		return 0
+	}
+	return p.Tokens - p.Upstream()
 }
 
 // scale scales the parts to counted tokens, the largest taking what rounding
@@ -444,11 +635,17 @@ func (b *promptBuilder) splitMemory(text string) string {
 		pi          bool
 	}
 	var ss []section
-	for _, m := range contentsOf.FindAllStringSubmatchIndex(text, -1) {
-		ss = append(ss, section{at: m[0], body: m[1], path: text[m[2]:m[3]], desc: text[m[4]:m[5]]})
+	// a pattern that opens at a line's start is tried at every byte: most
+	// texts don't have its words at all, which is told at once
+	if strings.Contains(text, "Contents of ") {
+		for _, m := range contentsOf.FindAllStringSubmatchIndex(text, -1) {
+			ss = append(ss, section{at: m[0], body: m[1], path: text[m[2]:m[3]], desc: text[m[4]:m[5]]})
+		}
 	}
-	for _, m := range instructionsFrom.FindAllStringSubmatchIndex(text, -1) {
-		ss = append(ss, section{at: m[0], body: m[1], path: text[m[2]:m[3]], openCodeish: true})
+	if strings.Contains(text, "Instructions from: ") {
+		for _, m := range instructionsFrom.FindAllStringSubmatchIndex(text, -1) {
+			ss = append(ss, section{at: m[0], body: m[1], path: text[m[2]:m[3]], openCodeish: true})
+		}
 	}
 	if strings.Contains(text, piContext) {
 		for _, m := range piFile.FindAllStringSubmatchIndex(text, -1) {
@@ -531,6 +728,9 @@ func (b *promptBuilder) splitSkills(text, role string) string {
 // splitSkillsBlock takes an <available_skills> block, and the paragraph
 // leading it, out of a text.
 func (b *promptBuilder) splitSkillsBlock(text, role string) string {
+	if !strings.Contains(text, "<available_skills>") {
+		return text
+	}
 	m := skillsBlock.FindStringIndex(text)
 	if m == nil {
 		return text
@@ -685,7 +885,9 @@ func filesOfCommand(cmd string) []string {
 		if _, err := strconv.Atoi(a); err == nil {
 			continue
 		}
-		files = append(files, a)
+		// a copy: a call is kept past its request (promptSoFar), and a
+		// piece of the command would keep all of its text
+		files = append(files, strings.Clone(a))
 	}
 	return files
 }
@@ -694,52 +896,78 @@ func filesOfCommand(cmd string) []string {
 // it reads, and the name its results go by.
 func callOf(name string, input []byte) toolCall {
 	c := toolCall{name: name}
-	var args map[string]json.RawMessage
-	_ = decodeJSONView(input, &args)
-	str := func(k string) string {
-		var s string
-		if decodeJSONView(args[k], &s) == nil {
-			return s
-		}
-		return ""
-	}
-	if readTools[name] {
-		for _, k := range pathKeys {
-			if s := str(k); s != "" {
-				c.files = []string{s}
-				return c
+	trimmed := trimJSON(input)
+	if len(trimmed) > 0 && trimmed[0] == '{' && (inHeldBody(trimmed) || jsonValid(trimmed)) {
+		read := readTools[name]
+		var pathVals [8][]byte
+		var cmdRaw, cmdShortRaw []byte
+		eachMember(trimmed, func(k, v []byte) bool {
+			if read {
+				for i, pk := range pathKeys {
+					if keyIs(k, pk) {
+						pathVals[i] = v
+						return true
+					}
+				}
+			}
+			switch {
+			case keyIs(k, "command"):
+				cmdRaw = v
+			case keyIs(k, "cmd"):
+				cmdShortRaw = v
+			}
+			return true
+		})
+		if read {
+			for _, v := range pathVals {
+				if len(v) > 2 && v[0] == '"' {
+					if s, ok := unquoteJSON(v); ok && s != "" {
+						c.files = []string{s}
+						return c
+					}
+				}
 			}
 		}
-	}
-	cmd := str("command")
-	if cmd == "" {
-		cmd = str("cmd")
-	}
-	if cmd == "" {
-		var argv []string
-		if decodeJSONView(args["command"], &argv) == nil {
-			cmd = strings.Join(argv, " ")
+		var cmd string
+		if len(cmdRaw) > 2 && cmdRaw[0] == '"' {
+			cmd, _ = unquoteJSON(cmdRaw)
 		}
+		if cmd == "" && len(cmdShortRaw) > 2 && cmdShortRaw[0] == '"' {
+			cmd, _ = unquoteJSON(cmdShortRaw)
+		}
+		if cmd == "" && len(cmdRaw) > 0 && cmdRaw[0] == '[' {
+			var argv []string
+			if decodeJSONView(cmdRaw, &argv) == nil {
+				cmd = strings.Join(argv, " ")
+			}
+		}
+		if cmd != "" {
+			c.files = filesOfCommand(cmd)
+		}
+		return c
 	}
-	if cmd == "" && args == nil {
+	var args map[string]json.RawMessage
+	_ = decodeJSONView(input, &args)
+	if args == nil {
 		// Codex's exec takes JavaScript: text(await tools.exec_command({cmd:"cat x"}))
 		s := string(input)
 		if m := toolOfJS.FindStringSubmatch(s); m != nil {
 			c.name = m[1]
 		}
+		var cmd string
 		if m := cmdOfExec.FindStringSubmatch(s); m != nil {
 			cmd, _ = strconv.Unquote(`"` + m[1] + `"`)
 		}
-	}
-	if cmd != "" {
-		c.files = filesOfCommand(cmd)
+		if cmd != "" {
+			c.files = filesOfCommand(cmd)
+		}
 	}
 	return c
 }
 
 // result adds what a tool answered: the files it read, or its output.
 func (b *promptBuilder) result(callID string, tokens int, pc PromptPiece) {
-	c, ok := b.calls[callID]
+	c, ok := b.called(callID)
 	if !ok {
 		c.name = "tool"
 	}
@@ -798,61 +1026,512 @@ type rawBlock struct {
 
 // blocksOf reads content that is a string or a list of blocks.
 func blocksOf(c json.RawMessage) []rawBlock {
-	var s string
-	if decodeJSONView(c, &s) == nil {
-		return []rawBlock{{Type: "text", Text: s}}
+	return blocksOfIn(c, false)
+}
+
+// blocksOfIn reads content without reflection. When view is true, plain ASCII
+// string fields alias c's bytes and must not outlive the caller's body slice.
+func blocksOfIn(c json.RawMessage, view bool) []rawBlock {
+	trimmed := trimJSON(c)
+	if len(trimmed) == 0 {
+		return nil
 	}
-	var bs []rawBlock
-	_ = decodeJSONView(c, &bs)
+	readStr := unquoteJSON
+	if view {
+		readStr = factStringView
+	}
+	if trimmed[0] == '"' {
+		if s, ok := readStr(trimmed); ok {
+			return []rawBlock{{Type: "text", Text: s}}
+		}
+		return nil
+	}
+	if trimmed[0] != '[' || (!validWithin(trimmed) && !jsonValid(trimmed)) {
+		return nil
+	}
+	bs := make([]rawBlock, 0, 2)
+	fallback := false
+	eachElement(trimmed, func(el []byte) bool {
+		if len(el) == 0 || bytes.Equal(el, []byte("null")) {
+			bs = append(bs, rawBlock{})
+			return true
+		}
+		if el[0] != '{' {
+			fallback = true
+			return false
+		}
+		var rb rawBlock
+		eachMember(el, func(k, v []byte) bool {
+			if len(v) == 0 {
+				fallback = true
+				return false
+			}
+			switch {
+			case keyIs(k, "type"):
+				if v[0] == '"' {
+					rb.Type, _ = readStr(v)
+				} else if v[0] != 'n' {
+					fallback = true
+					return false
+				}
+			case keyIs(k, "text"):
+				if v[0] == '"' {
+					rb.Text, _ = readStr(v)
+				} else if v[0] != 'n' {
+					fallback = true
+					return false
+				}
+			case keyIs(k, "thinking"):
+				if v[0] == '"' {
+					rb.Thinking, _ = readStr(v)
+				} else if v[0] != 'n' {
+					fallback = true
+					return false
+				}
+			case keyIs(k, "data"):
+				if v[0] == '"' {
+					rb.Data, _ = readStr(v)
+				} else if v[0] != 'n' {
+					fallback = true
+					return false
+				}
+			case keyIs(k, "id"):
+				if v[0] == '"' {
+					rb.ID, _ = readStr(v)
+				} else if v[0] != 'n' {
+					fallback = true
+					return false
+				}
+			case keyIs(k, "name"):
+				if v[0] == '"' {
+					rb.Name, _ = readStr(v)
+				} else if v[0] != 'n' {
+					fallback = true
+					return false
+				}
+			case keyIs(k, "input"):
+				rb.Input = v
+			case keyIs(k, "tool_use_id"):
+				if v[0] == '"' {
+					rb.ToolUseID, _ = readStr(v)
+				} else if v[0] != 'n' {
+					fallback = true
+					return false
+				}
+			case keyIs(k, "content"):
+				rb.Content = v
+			case keyIs(k, "source"):
+				rb.Source = v
+			case isFoldOnlyKey(k, "type"), isFoldOnlyKey(k, "text"),
+				isFoldOnlyKey(k, "thinking"), isFoldOnlyKey(k, "data"),
+				isFoldOnlyKey(k, "id"), isFoldOnlyKey(k, "name"),
+				isFoldOnlyKey(k, "input"), isFoldOnlyKey(k, "tool_use_id"),
+				isFoldOnlyKey(k, "content"), isFoldOnlyKey(k, "source"):
+				fallback = true
+				return false
+			}
+			return true
+		})
+		if fallback {
+			return false
+		}
+		bs = append(bs, rb)
+		return true
+	})
+	if fallback {
+		var slow []rawBlock
+		_ = decodeJSONView(c, &slow)
+		return slow
+	}
 	return bs
 }
 
 func (b *promptBuilder) anthropic(body []byte) bool {
 	var req struct {
-		System   json.RawMessage `json:"system"`
-		Messages []struct {
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
-		} `json:"messages"`
-		Tools []json.RawMessage `json:"tools"`
-		Model string            `json:"model"`
+		System   json.RawMessage   `json:"system"`
+		Messages json.RawMessage   `json:"messages"`
+		Tools    []json.RawMessage `json:"tools"`
+		Model    string            `json:"model"`
 	}
 	if decodeJSONView(body, &req) != nil {
 		return false
 	}
+	list, ok := promptList(req.Messages)
+	if !ok {
+		return false
+	}
 	b.from, b.model = provider.Anthropic, req.Model
-	for _, s := range blocksOf(req.System) {
+	return b.inOrder(func() { b.anthropicHead(req.System, req.Tools) },
+		list, b.anthropicMessages)
+}
+
+// anthropicHead reads what goes before the messages.
+func (b *promptBuilder) anthropicHead(system json.RawMessage, tools []json.RawMessage) {
+	view := !b.keep
+	for _, s := range blocksOfIn(system, view) {
 		if strings.HasPrefix(s.Text, "x-anthropic-billing-header") {
 			b.add(PartSystem, "billing", "", tokensOf(s.Text), txt("system", s.Text))
 			continue
 		}
 		b.systemText(s.Text, "prompt")
 	}
-	for _, t := range req.Tools {
-		var d struct {
-			Name string `json:"name"`
+	for _, t := range tools {
+		var name string
+		if len(t) > 0 && t[0] == '{' {
+			if nv, ok := memberOf(t, "name"); ok && len(nv) > 2 && nv[0] == '"' {
+				if view {
+					name, _ = factStringView(nv)
+				} else {
+					name, _ = unquoteJSON(nv)
+				}
+			}
 		}
-		_ = decodeJSONView(t, &d)
-		b.tool(d.Name, rawTokens(t), t)
+		b.tool(name, rawTokens(t), t)
 	}
-	for _, m := range req.Messages {
-		bs := blocksOf(m.Content)
-		switch m.Role {
-		case "system", "developer":
-			for _, x := range bs {
-				b.systemText(x.Text, "harness")
+}
+
+// anthropicMessages reads messages, one after another.
+func (b *promptBuilder) anthropicMessages(els [][]byte) bool {
+	type message struct {
+		Role    string          `json:"role"`
+		Content json.RawMessage `json:"content"`
+	}
+	return eachDecoded(els, shareRaw, func(m *message) { *m = message{} }, func(m *message) bool {
+		b.anthropicMessage(m.Role, m.Content)
+		return true
+	}) == nil
+}
+
+func (b *promptBuilder) anthropicMessage(role string, content json.RawMessage) {
+	view := !b.keep
+	if view && role == "assistant" && b.anthropicAssistantFast(role, content) {
+		return
+	}
+	if view && role == "user" && b.anthropicUserResultsFast(content) {
+		return
+	}
+	bs := blocksOfIn(content, view)
+	switch role {
+	case "system", "developer":
+		for _, x := range bs {
+			b.systemText(x.Text, "harness")
+		}
+		return
+	case "user":
+		// a message that answers tool calls goes on with the turn;
+		// one where the user says something begins one
+		results := slices.ContainsFunc(bs, func(x rawBlock) bool { return x.Type == "tool_result" })
+		if !results && slices.ContainsFunc(bs, func(x rawBlock) bool { return x.Type == "text" && userSays(x.Text) }) {
+			b.newTurn()
+		}
+	}
+	for _, x := range bs {
+		b.anthropicBlock(role, x)
+	}
+}
+
+func (b *promptBuilder) anthropicToolResultCounts(content json.RawMessage) (tokens, textBytes, textCount int, ok bool) {
+	trimmed := trimJSON(content)
+	if len(trimmed) == 0 {
+		return 0, 0, 0, true
+	}
+	if trimmed[0] == '"' {
+		tk, bl, tok := tokensAndLenJSONString(trimmed)
+		if !tok {
+			return 0, 0, 0, false
+		}
+		return tk, bl, 1, true
+	}
+	if trimmed[0] != '[' || (!validWithin(trimmed) && !jsonValid(trimmed)) {
+		return 0, 0, 0, false
+	}
+	// Check for any image/document/fold-only block before emitting side effects.
+	ok = true
+	eachElement(trimmed, func(el []byte) bool {
+		if len(el) == 0 || bytes.Equal(el, []byte("null")) {
+			textCount++
+			return true
+		}
+		if el[0] != '{' {
+			ok = false
+			return false
+		}
+		var typ, textRaw []byte
+		eachMember(el, func(k, v []byte) bool {
+			switch {
+			case keyIs(k, "type"):
+				if len(v) > 0 && v[0] == '"' {
+					if s, sok := stringBytes(v); sok {
+						typ = s
+					} else {
+						ok = false
+						return false
+					}
+				}
+			case keyIs(k, "text"):
+				if len(v) > 0 && v[0] == '"' {
+					textRaw = v
+				} else if !bytes.Equal(v, []byte("null")) {
+					ok = false
+					return false
+				}
+			case isFoldOnlyKey(k, "type"), isFoldOnlyKey(k, "text"), isFoldOnlyKey(k, "source"):
+				ok = false
+				return false
 			}
-			continue
-		case "user":
-			// a message that answers tool calls goes on with the turn;
-			// one where the user says something begins one
-			results := slices.ContainsFunc(bs, func(x rawBlock) bool { return x.Type == "tool_result" })
-			if !results && slices.ContainsFunc(bs, func(x rawBlock) bool { return x.Type == "text" && userSays(x.Text) }) {
-				b.newTurn()
+			return true
+		})
+		if !ok || string(typ) == "image" || string(typ) == "document" {
+			ok = false
+			return false
+		}
+		if len(textRaw) > 0 {
+			tk, bl, tok := tokensAndLenJSONString(textRaw)
+			if !tok {
+				ok = false
+				return false
+			}
+			tokens += tk
+			textBytes += bl
+		}
+		textCount++
+		return true
+	})
+	return tokens, textBytes, textCount, ok
+}
+
+func (b *promptBuilder) anthropicAssistantFast(role string, content json.RawMessage) bool {
+	trimmed := trimJSON(content)
+	if len(trimmed) == 0 {
+		return true
+	}
+	if trimmed[0] == '"' {
+		tk, bl, ok := tokensAndLenJSONString(trimmed)
+		if !ok {
+			return false
+		}
+		b.chat(tk, PromptPiece{Role: role, Size: bl})
+		return true
+	}
+	if trimmed[0] != '[' || (!validWithin(trimmed) && !jsonValid(trimmed)) {
+		return false
+	}
+	// Fast validation + emit: abort only before mutating by checking shape only when needed.
+	type fastItem struct {
+		typ      string
+		raw      []byte
+		id, name string
+		input    json.RawMessage
+		source   json.RawMessage
+		tk, size int
+	}
+	var stack [8]fastItem
+	items := stack[:0]
+	ok := true
+	eachElement(trimmed, func(el []byte) bool {
+		if len(el) == 0 || bytes.Equal(el, []byte("null")) {
+			items = append(items, fastItem{})
+			return true
+		}
+		if el[0] != '{' {
+			ok = false
+			return false
+		}
+		var typ, textRaw, thinkRaw, dataRaw, idRaw, nameRaw, inputRaw, sourceRaw []byte
+		eachMember(el, func(k, v []byte) bool {
+			switch {
+			case keyIs(k, "type"):
+				if len(v) > 0 && v[0] == '"' {
+					if s, sok := stringBytes(v); sok {
+						typ = s
+					} else {
+						ok = false
+						return false
+					}
+				}
+			case keyIs(k, "text"):
+				textRaw = v
+			case keyIs(k, "thinking"):
+				thinkRaw = v
+			case keyIs(k, "data"):
+				dataRaw = v
+			case keyIs(k, "id"):
+				idRaw = v
+			case keyIs(k, "name"):
+				nameRaw = v
+			case keyIs(k, "input"):
+				inputRaw = v
+			case keyIs(k, "source"):
+				sourceRaw = v
+			case isFoldOnlyKey(k, "type"), isFoldOnlyKey(k, "text"),
+				isFoldOnlyKey(k, "thinking"), isFoldOnlyKey(k, "data"),
+				isFoldOnlyKey(k, "id"), isFoldOnlyKey(k, "name"),
+				isFoldOnlyKey(k, "input"), isFoldOnlyKey(k, "tool_use_id"),
+				isFoldOnlyKey(k, "content"), isFoldOnlyKey(k, "source"):
+				ok = false
+				return false
+			}
+			return true
+		})
+		if !ok {
+			return false
+		}
+		switch string(typ) {
+		case "text", "":
+			var tk, bl int
+			if len(textRaw) > 0 && !bytes.Equal(textRaw, []byte("null")) {
+				if tk, bl, ok = tokensAndLenJSONString(textRaw); !ok {
+					return false
+				}
+			}
+			items = append(items, fastItem{typ: "text", tk: tk, size: bl})
+		case "thinking":
+			var tk, bl int
+			if len(thinkRaw) > 0 && !bytes.Equal(thinkRaw, []byte("null")) {
+				if tk, bl, ok = tokensAndLenJSONString(thinkRaw); !ok {
+					return false
+				}
+			}
+			items = append(items, fastItem{typ: "thinking", tk: tk, size: bl})
+		case "redacted_thinking":
+			var tk, bl int
+			if len(dataRaw) > 0 && !bytes.Equal(dataRaw, []byte("null")) {
+				if tk, bl, ok = tokensAndLenJSONString(dataRaw); !ok {
+					return false
+				}
+			}
+			items = append(items, fastItem{typ: "redacted_thinking", tk: tk, size: bl})
+		case "tool_use", "server_tool_use":
+			var id, name string
+			if len(idRaw) > 0 && !bytes.Equal(idRaw, []byte("null")) {
+				if id, ok = factStringView(idRaw); !ok {
+					return false
+				}
+			}
+			if len(nameRaw) > 0 && !bytes.Equal(nameRaw, []byte("null")) {
+				if name, ok = factStringView(nameRaw); !ok {
+					return false
+				}
+			}
+			items = append(items, fastItem{typ: "tool_use", id: id, name: name, input: inputRaw})
+		case "image", "document":
+			items = append(items, fastItem{typ: string(typ), source: sourceRaw})
+		default:
+			if string(typ) == "tool_result" || string(typ) == "web_search_tool_result" || string(typ) == "web_fetch_tool_result" {
+				ok = false
+				return false
+			}
+			var tk, bl int
+			if len(textRaw) > 0 && !bytes.Equal(textRaw, []byte("null")) {
+				if tk, bl, ok = tokensAndLenJSONString(textRaw); !ok {
+					return false
+				}
+			}
+			items = append(items, fastItem{typ: "text", tk: tk, size: bl})
+		}
+		return true
+	})
+	if !ok {
+		return false
+	}
+	for _, it := range items {
+		switch it.typ {
+		case "text", "":
+			b.chat(it.tk, PromptPiece{Role: role, Size: it.size})
+		case "thinking":
+			b.chat(it.tk, PromptPiece{Role: "thinking", Size: it.size})
+		case "redacted_thinking":
+			b.chat(it.tk/4, sealedPiece(it.size))
+		case "tool_use":
+			b.calls[it.id] = callOf(it.name, it.input)
+			b.chat(tokensOf(it.name)+rawTokens(it.input), rawPiece("call", it.name, it.input))
+		case "image", "document":
+			if it.typ == "document" && len(it.source) > 0 && !bytes.Contains(it.source, []byte(`"base64"`)) {
+				b.add(PartFiles, "document", "image", rawTokens(it.source), rawPiece("", "", it.source))
+				continue
+			}
+			b.add(PartFiles, it.typ, "image", b.sourceTokens(it.typ, it.source), imgPiece(it.source))
+		}
+	}
+	return true
+}
+
+func (b *promptBuilder) anthropicUserResultsFast(content json.RawMessage) bool {
+	trimmed := trimJSON(content)
+	if len(trimmed) == 0 || trimmed[0] != '[' || (!validWithin(trimmed) && !jsonValid(trimmed)) {
+		return false
+	}
+	type resItem struct {
+		toolUseID string
+		content   json.RawMessage
+		tk        int
+		size      int
+	}
+	var stack [8]resItem
+	items := stack[:0]
+	ok := true
+	hasResult := false
+	eachElement(trimmed, func(el []byte) bool {
+		if len(el) == 0 || el[0] != '{' {
+			ok = false
+			return false
+		}
+		var typ, idRaw, contentRaw []byte
+		eachMember(el, func(k, v []byte) bool {
+			switch {
+			case keyIs(k, "type"):
+				if len(v) > 0 && v[0] == '"' {
+					if s, sok := stringBytes(v); sok {
+						typ = s
+					} else {
+						ok = false
+						return false
+					}
+				}
+			case keyIs(k, "tool_use_id"):
+				idRaw = v
+			case keyIs(k, "content"):
+				contentRaw = v
+			case isFoldOnlyKey(k, "type"), isFoldOnlyKey(k, "tool_use_id"), isFoldOnlyKey(k, "content"):
+				ok = false
+				return false
+			}
+			return true
+		})
+		if !ok || string(typ) != "tool_result" {
+			ok = false
+			return false
+		}
+		hasResult = true
+		var id string
+		if len(idRaw) > 0 && !bytes.Equal(idRaw, []byte("null")) {
+			if id, ok = factStringView(idRaw); !ok {
+				return false
 			}
 		}
-		for _, x := range bs {
-			b.anthropicBlock(m.Role, x)
+		if len(contentRaw) > 0 && contentRaw[0] != '"' && contentRaw[0] != '[' {
+			items = append(items, resItem{toolUseID: id, content: contentRaw, tk: -1})
+			return true
+		}
+		tk, tb, tc, cok := b.anthropicToolResultCounts(contentRaw)
+		if !cok {
+			ok = false
+			return false
+		}
+		if tc > 1 {
+			tb += tc - 1
+		}
+		items = append(items, resItem{toolUseID: id, tk: tk, size: tb})
+		return true
+	})
+	if !ok || !hasResult {
+		return false
+	}
+	for _, it := range items {
+		if it.tk < 0 {
+			b.result(it.toolUseID, rawTokens(it.content), rawPiece("result", "", it.content))
+		} else {
+			b.result(it.toolUseID, it.tk, PromptPiece{Role: "result", Size: it.size})
 		}
 	}
 	return true
@@ -865,6 +1544,15 @@ var (
 	// reminders are what agents add to a user's message for the model
 	// alone: Claude Code's <system-reminder>, ZCode's with a source=.
 	reminders = lazyre.New(`(?s)<system-reminder(?:\s[^>]*)?>.*?</system-reminder>`)
+	// notifications are Droid's: it adds one after the user's words for
+	// each skill they called up with /<name>, the skill's whole text in it
+	notifications = lazyre.New(`(?s)<system-notification>.*?</system-notification>`)
+	// skillLead is a skill's whole text an agent puts before the user's
+	// words when they call it up: OpenCode's <skill_content name="…">
+	// (a text of its own, before theirs), Pi's /skill:name block (the
+	// words typed after the name follow it) and Codex's $skill one (a
+	// message of its own)
+	skillLead = lazyre.New(`(?s)^(?:<skill_content name="[^"\n]*">\n.*?\n</skill_content>|<skill name="[^"\n]*" location="[^"\n]*">\n.*?\n</skill>|<skill>\n<name>[^\n]*</name>\n.*?\n</skill>)`)
 	// myRequest heads what the user typed in the Codex app, after the
 	// context it puts first (# Context from my IDE setup:, <in-app-browser-context>…).
 	myRequest = lazyre.New(`(?m)^## My request(?: for Codex)?:[ \t]*\n?`)
@@ -884,13 +1572,17 @@ var (
 		// the tool list changed: Claude Code's deferred tools and MCP
 		// servers' instructions, told after a result
 		"The following deferred tools are", "# MCP Server Instructions", "The following MCP servers",
+		// a skill's text Claude Code puts in after a Skill call or a
+		// /<skill> typed, and Codex's other notice
+		"Base directory for this skill: ", "<agent_message_board_notification",
 	}
 )
 
 // userWords is what the user said in a text of theirs: "" for a text the
-// agent put in (an instruction file, a reminder, a notice, Dim's runtime
-// state), else the text without the reminders in it, and after the Codex
-// app's context. Routing
+// agent put in (an instruction file, a reminder, a notice, a skill's
+// text, Dim's runtime state), else the text without the reminders,
+// notifications and leading skill texts in it, and after the Codex app's
+// context. Routing
 // (turnIn, userText, firstWords) and the prompt's turns go by it alike.
 func userWords(text string) string {
 	// each pattern is looked for only where its words are: run over every
@@ -900,7 +1592,17 @@ func userWords(text string) string {
 	if strings.Contains(t, "<system-reminder") {
 		t = reminders.ReplaceAllString(t, "")
 	}
+	if strings.Contains(t, "<system-notification>") {
+		t = notifications.ReplaceAllString(t, "")
+	}
 	t = strings.TrimSpace(t)
+	for strings.HasPrefix(t, "<skill") {
+		m := skillLead.FindStringIndex(t)
+		if m == nil {
+			break
+		}
+		t = strings.TrimSpace(t[m[1]:])
+	}
 	if strings.Contains(t, "## My request") {
 		if at := myRequest.FindAllStringIndex(t, -1); len(at) > 0 {
 			t = strings.TrimSpace(t[at[len(at)-1][1]:])
@@ -952,18 +1654,45 @@ func (b *promptBuilder) anthropicBlock(role string, x rawBlock) {
 		b.calls[x.ID] = callOf(x.Name, x.Input)
 		b.chat(tokensOf(x.Name)+rawTokens(x.Input), rawPiece("call", x.Name, x.Input))
 	case "tool_result", "web_search_tool_result", "web_fetch_tool_result":
+		if !b.keep {
+			if len(x.Content) > 0 && x.Content[0] != '"' && x.Content[0] != '[' {
+				b.result(x.ToolUseID, rawTokens(x.Content), rawPiece("result", "", x.Content))
+				return
+			}
+			if tk, tb, tc, ok := b.anthropicToolResultCounts(x.Content); ok {
+				if tc > 1 {
+					tb += tc - 1
+				}
+				b.result(x.ToolUseID, tk, PromptPiece{Role: "result", Size: tb})
+				return
+			}
+		}
 		n := 0
 		var texts []string
-		for _, c := range blocksOf(x.Content) {
+		textBytes, textCount := 0, 0
+		for _, c := range blocksOfIn(x.Content, !b.keep) {
 			switch c.Type {
 			case "image", "document":
 				b.add(PartFiles, c.Type, "image", b.sourceTokens(c.Type, c.Source), imgPiece(c.Source))
 			default:
 				n += tokensOf(c.Text)
-				texts = append(texts, c.Text)
+				if b.keep {
+					texts = append(texts, c.Text)
+				} else {
+					textBytes += len(c.Text)
+					textCount++
+				}
 			}
 		}
-		pc := txt("result", strings.Join(texts, "\n"))
+		var pc PromptPiece
+		if b.keep {
+			pc = txt("result", strings.Join(texts, "\n"))
+		} else {
+			if textCount > 1 {
+				textBytes += textCount - 1
+			}
+			pc = PromptPiece{Role: "result", Size: textBytes}
+		}
 		if len(x.Content) > 0 && x.Content[0] != '"' && x.Content[0] != '[' {
 			n = rawTokens(x.Content)
 			pc = rawPiece("result", "", x.Content)
@@ -995,24 +1724,29 @@ func (b *promptBuilder) responses(body []byte) bool {
 	}
 	b.from, b.model = provider.Responses, req.Model
 	b.held = req.Previous != ""
-	var ins string
-	if decodeJSONView(req.Instructions, &ins) == nil && ins != "" {
-		b.systemText(ins, "prompt")
-	}
-	for _, t := range req.Tools {
-		b.responsesTool(t)
+	head := func() {
+		var ins string
+		if decodePart(req.Instructions, &ins, shareRaw) == nil && ins != "" {
+			b.systemText(ins, "prompt")
+		}
+		for _, t := range req.Tools {
+			b.responsesTool(t)
+		}
 	}
 	var s string
-	if decodeJSONView(req.Input, &s) == nil {
+	if decodePart(req.Input, &s, shareRaw) == nil {
+		head()
 		b.newTurn()
 		b.userText(s)
 		return true
 	}
-	items, _ := inputList(req.Input)
-	for _, it := range items {
-		b.responsesItem(it)
-	}
-	return true
+	list, _ := promptList(req.Input)
+	return b.inOrder(head, list, func(els [][]byte) bool {
+		for _, it := range els {
+			b.responsesItem(it)
+		}
+		return true
+	})
 }
 
 func (b *promptBuilder) responsesTool(t json.RawMessage) {
@@ -1024,7 +1758,7 @@ func (b *promptBuilder) responsesTool(t json.RawMessage) {
 			Name string `json:"name"`
 		} `json:"function"`
 	}
-	_ = decodeJSONView(t, &d)
+	_ = decodePart(t, &d, shareRaw)
 	name := d.Name
 	if name == "" && d.Function != nil {
 		name = d.Function.Name
@@ -1048,7 +1782,7 @@ func (b *promptBuilder) responsesTool(t json.RawMessage) {
 			tag, name = "mcp", strings.TrimRight(strings.SplitN(rest, "__", 2)[0], "_")
 		}
 		b.add(PartTools, name, tag, rawTokens(t), rawPiece("tool", name, t))
-		if p := b.parts[PartTools][tag+"\x00"+name]; p != nil {
+		if p := b.parts[PartTools][itemKeyPair{tag: tag, name: name}]; p != nil {
 			p.N += len(d.Tools) - 1
 		}
 		return
@@ -1070,11 +1804,16 @@ func (b *promptBuilder) responsesItem(raw json.RawMessage) {
 		Summary   []struct {
 			Text string `json:"text"`
 		} `json:"summary"`
-		Encrypted string          `json:"encrypted_content"`
+		// Encrypted: a string, read for its length alone (sealedLen)
+		Encrypted json.RawMessage `json:"encrypted_content"`
 		Action    json.RawMessage `json:"action"`
 	}
-	if decodeJSONView(raw, &it) != nil {
+	if decodePart(raw, &it, shareRaw) != nil {
 		return
+	}
+	sealed, ok := sealedLen(it.Encrypted)
+	if !ok {
+		return // no string: the item was not read, as decoding it failed
 	}
 	if it.Type == "" && it.Role != "" {
 		it.Type = "message"
@@ -1085,6 +1824,16 @@ func (b *promptBuilder) responsesItem(raw json.RawMessage) {
 			b.responsesTool(t)
 		}
 	case "message":
+		if !b.keep && it.Role != "system" && it.Role != "developer" && it.Role != "user" {
+			// what the assistant said, a piece a part, counted off the JSON
+			var stack [16]partCount
+			if parts, ok := partsCounted(it.Content, false, stack[:0]); ok {
+				for _, p := range parts {
+					b.chat(p.tokens, PromptPiece{Role: "assistant", Size: p.size})
+				}
+				return
+			}
+		}
 		parts := responsesContent(it.Content)
 		switch it.Role {
 		case "system", "developer":
@@ -1114,10 +1863,10 @@ func (b *promptBuilder) responsesItem(raw json.RawMessage) {
 			n += tokensOf(s.Text)
 			said = append(said, s.Text)
 		}
-		n += sealedTokens(len(it.Encrypted))
+		n += sealedTokens(sealed)
 		pc := txt("thinking", strings.Join(said, "\n\n"))
-		if len(it.Encrypted) > 0 {
-			pc.Size = len(it.Encrypted)
+		if sealed > 0 {
+			pc.Size = sealed
 		}
 		b.chat(n, pc)
 	case "function_call", "custom_tool_call", "local_shell_call", "tool_search_call":
@@ -1131,9 +1880,20 @@ func (b *promptBuilder) responsesItem(raw json.RawMessage) {
 		b.calls[it.CallID] = callOf(it.Name, input)
 		b.chat(tokensOf(it.Name)+(len(input)+3)/4, rawPiece("call", it.Name, input))
 	case "function_call_output", "custom_tool_call_output", "local_shell_call_output", "tool_search_output":
+		if it.Type == "tool_search_output" {
+			for _, t := range it.Tools {
+				b.responsesTool(t)
+			}
+		}
+		if !b.keep {
+			if n, size, ok := chatTextsCounted(it.Output, true); ok {
+				b.result(it.CallID, n, PromptPiece{Role: "result", Size: size})
+				return
+			}
+		}
 		n := 0
 		var s string
-		if decodeJSONView(it.Output, &s) == nil {
+		if decodePart(it.Output, &s, shareRaw) == nil {
 			n = tokensOf(s)
 		} else {
 			var texts []string
@@ -1147,17 +1907,32 @@ func (b *promptBuilder) responsesItem(raw json.RawMessage) {
 			}
 			s = strings.Join(texts, "\n")
 		}
-		if it.Type == "tool_search_output" {
-			for _, t := range it.Tools {
-				b.responsesTool(t)
-			}
-		}
 		b.result(it.CallID, n, txt("result", s))
 	case "compaction", "compaction_summary":
 		b.add(PartChat, "compacted", "compacted", rawTokens(raw), sealedPiece(len(raw)))
 	default:
 		b.chat(rawTokens(raw), rawPiece("", it.Type, raw))
 	}
+}
+
+// sealedLen is the length of a reasoning item's encrypted_content, the
+// string raw, read off the JSON: decoding it was a copy of every sealed
+// item of the conversation (KBs of base64 each, one a step on Codex) on
+// every request, only for its length. ok is false when raw is no string,
+// as decoding it into one failed.
+func sealedLen(raw json.RawMessage) (int, bool) {
+	raw = trimJSON(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0, true
+	}
+	if _, n, ok := tokensAndLenJSONString(raw); ok {
+		return n, true
+	}
+	var s string
+	if decodeJSONView(raw, &s) != nil {
+		return 0, false
+	}
+	return len(s), true
 }
 
 type rPart struct {
@@ -1186,9 +1961,11 @@ func (b *promptBuilder) sourceTokens(typ string, src []byte) int {
 	return b.image("", src)
 }
 
+// responsesContent reads a part list or a string a decode gave as raw
+// (valid: decodePart), as every caller has it.
 func responsesContent(c json.RawMessage) []rPart {
 	var s string
-	if decodeJSONView(c, &s) == nil {
+	if decodePart(c, &s, shareRaw) == nil {
 		return []rPart{{text: s}}
 	}
 	var ps []struct {
@@ -1197,7 +1974,7 @@ func responsesContent(c json.RawMessage) []rPart {
 		ImageURL json.RawMessage `json:"image_url"`
 		Detail   string          `json:"detail"`
 	}
-	_ = decodeJSONView(c, &ps)
+	_ = decodePart(c, &ps, shareRaw)
 	out := make([]rPart, 0, len(ps))
 	for _, p := range ps {
 		out = append(out, rPart{text: p.Text, image: p.Type == "input_image" || p.Type == "input_file" || p.Type == "image_url", src: p.ImageURL,
@@ -1225,129 +2002,348 @@ func sealedTokens(n int) int {
 
 // --- OpenAI Chat Completions ---
 
+// chatPromptMessage is a message of a Chat request, as the prompt reads it.
+type chatPromptMessage struct {
+	Role       string          `json:"role"`
+	Content    json.RawMessage `json:"content"`
+	ToolCallID string          `json:"tool_call_id"`
+	// Reasoning: a string (or OpenRouter-style reasoning_details array),
+	// read only for its size unless the pieces are kept (#10301)
+	Reasoning        json.RawMessage `json:"reasoning_content"`
+	ReasoningAlt     json.RawMessage `json:"reasoning"`
+	ReasoningText    json.RawMessage `json:"reasoning_text"`
+	ReasoningDetails json.RawMessage `json:"reasoning_details"`
+	ToolCalls        []struct {
+		ID       string `json:"id"`
+		Function struct {
+			Name      string `json:"name"`
+			Arguments string `json:"arguments"`
+		} `json:"function"`
+	} `json:"tool_calls"`
+}
+
 func (b *promptBuilder) chatCompletions(body []byte) bool {
 	var req struct {
-		Messages []struct {
-			Role       string          `json:"role"`
-			Content    json.RawMessage `json:"content"`
-			ToolCallID string          `json:"tool_call_id"`
-			Reasoning  string          `json:"reasoning_content"`
-			ToolCalls  []struct {
-				ID       string `json:"id"`
-				Function struct {
-					Name      string `json:"name"`
-					Arguments string `json:"arguments"`
-				} `json:"function"`
-			} `json:"tool_calls"`
-		} `json:"messages"`
-		Tools []json.RawMessage `json:"tools"`
-		Model string            `json:"model"`
+		Messages json.RawMessage   `json:"messages"`
+		Tools    []json.RawMessage `json:"tools"`
+		Model    string            `json:"model"`
 	}
 	if decodeJSONView(body, &req) != nil {
 		return false
 	}
 	b.from, b.model = provider.Chat, req.Model
-	for _, t := range req.Tools {
-		b.responsesTool(t)
+	list, ok := promptList(req.Messages)
+	if !ok {
+		return false
 	}
-	for _, m := range req.Messages {
+	return b.inOrder(func() {
+		for _, t := range req.Tools {
+			b.responsesTool(t)
+		}
+	}, list, b.chatMessages)
+}
+
+// chatMessages reads messages, one after another where the last was
+// (eachDecoded): the list of them was made and dropped for this one look at
+// each.
+func (b *promptBuilder) chatMessages(els [][]byte) bool {
+	ok := true
+	err := eachDecoded(els, shareRaw, func(m *chatPromptMessage) {
+		*m = chatPromptMessage{ToolCalls: emptied(m.ToolCalls)}
+	}, func(m *chatPromptMessage) bool {
+		ok = b.chatMessage(m)
+		return ok
+	})
+	return ok && err == nil
+}
+
+// chatMessage adds one message of a Chat request, false when it can't be
+// read.
+func (b *promptBuilder) chatMessage(m *chatPromptMessage) bool {
+	switch m.Role {
+	case "system", "developer":
+		for _, p := range responsesContent(m.Content) {
+			b.systemText(p.text, "prompt")
+		}
+	case "user":
 		parts := responsesContent(m.Content)
-		switch m.Role {
-		case "system", "developer":
-			for _, p := range parts {
-				b.systemText(p.text, "prompt")
+		if slices.ContainsFunc(parts, func(p rPart) bool { return p.image || userSays(p.text) }) {
+			b.newTurn()
+		}
+		for _, p := range parts {
+			if p.image {
+				b.add(PartFiles, "image", "image", b.partImage(p), imgPiece(p.src))
+				continue
 			}
-		case "user":
-			if slices.ContainsFunc(parts, func(p rPart) bool { return p.image || userSays(p.text) }) {
-				b.newTurn()
+			b.userText(p.text)
+		}
+	case "tool", "function":
+		if !b.keep {
+			if n, size, ok := chatTextsCounted(m.Content, true); ok {
+				b.result(m.ToolCallID, n, PromptPiece{Role: "result", Size: size})
+				return true
 			}
-			for _, p := range parts {
-				if p.image {
-					b.add(PartFiles, "image", "image", b.partImage(p), imgPiece(p.src))
-					continue
-				}
-				b.userText(p.text)
+		}
+		n := 0
+		var texts []string
+		for _, p := range responsesContent(m.Content) {
+			if p.image {
+				b.add(PartFiles, "image", "image", b.partImage(p), imgPiece(p.src))
+				continue
 			}
-		case "tool", "function":
-			n := 0
-			var texts []string
-			for _, p := range parts {
-				if p.image {
-					b.add(PartFiles, "image", "image", b.partImage(p), imgPiece(p.src))
-					continue
-				}
-				n += tokensOf(p.text)
-				texts = append(texts, p.text)
-			}
-			b.result(m.ToolCallID, n, txt("result", strings.Join(texts, "\n")))
-		default:
-			// its reasoning, what it said and its calls, a piece each
-			b.chat(tokensOf(m.Reasoning), txt("thinking", m.Reasoning))
-			n := 0
-			var texts []string
-			for _, p := range parts {
-				n += tokensOf(p.text)
-				texts = append(texts, p.text)
-			}
-			b.chat(n, txt("assistant", strings.Join(texts, "\n")))
-			for _, c := range m.ToolCalls {
-				b.calls[c.ID] = callOf(c.Function.Name, []byte(c.Function.Arguments))
-				b.chat(tokensOf(c.Function.Name)+tokensOf(c.Function.Arguments), rawPiece("call", c.Function.Name, []byte(c.Function.Arguments)))
-			}
+			n += tokensOf(p.text)
+			texts = append(texts, p.text)
+		}
+		b.result(m.ToolCallID, n, txt("result", strings.Join(texts, "\n")))
+	default:
+		// its reasoning, what it said and its calls, a piece each
+		if !b.chatReasoning(m.Reasoning, m.ReasoningAlt, m.ReasoningText, m.ReasoningDetails) {
+			return false
+		}
+		b.chatSaid(m.Content)
+		for _, c := range m.ToolCalls {
+			args := []byte(c.Function.Arguments) // one copy for both
+			b.calls[c.ID] = callOf(c.Function.Name, args)
+			b.chat(tokensOf(c.Function.Name)+tokensOf(c.Function.Arguments), rawPiece("call", c.Function.Name, args))
 		}
 	}
 	return true
 }
 
+// chatReasoning adds a Chat assistant message's thinking from the first
+// non-empty field in messageReasoning order (reasoning_content, reasoning,
+// reasoning_text, reasoning_details), matching chat.go's chatReasoning so
+// replayed reasoning isn't missed and misattributed to PartUpstream (#10301).
+// Counted off the JSON when only sizes are read, its text when the pieces
+// are kept. false when reasoning_content is not a JSON string.
+func (b *promptBuilder) chatReasoning(content, reasoning, text, details json.RawMessage) bool {
+	for i, raw := range [...]json.RawMessage{content, reasoning, text} {
+		raw = trimJSON(raw)
+		if len(raw) == 0 || string(raw) == "null" || string(raw) == `""` {
+			continue
+		}
+		if !b.keep {
+			if n, size, ok := tokensAndLenJSONString(raw); ok {
+				if size == 0 {
+					continue
+				}
+				b.chat(n, PromptPiece{Role: "thinking", Size: size})
+				return true
+			}
+		}
+		var think string
+		if decodeJSONView(raw, &think) != nil {
+			if i == 0 {
+				return false
+			}
+			continue
+		}
+		if think == "" {
+			continue
+		}
+		b.chat(tokensOf(think), txt("thinking", think))
+		return true
+	}
+	details = trimJSON(details)
+	if len(details) == 0 || string(details) == "null" {
+		return true
+	}
+	var parts []struct {
+		Text    string `json:"text"`
+		Summary string `json:"summary"`
+	}
+	if decodeJSONView(details, &parts) != nil {
+		return true
+	}
+	var sb strings.Builder
+	for _, d := range parts {
+		if d.Text != "" {
+			sb.WriteString(d.Text)
+		} else if d.Summary != "" {
+			sb.WriteString(d.Summary)
+		}
+	}
+	if think := sb.String(); think != "" {
+		if !b.keep {
+			b.chat(tokensOf(think), PromptPiece{Role: "thinking", Size: len(think)})
+		} else {
+			b.chat(tokensOf(think), txt("thinking", think))
+		}
+	}
+	return true
+}
+
+// chatSaid adds what a Chat assistant message said: every part's text,
+// a newline between them.
+func (b *promptBuilder) chatSaid(content json.RawMessage) {
+	if !b.keep {
+		if n, size, ok := chatTextsCounted(content, false); ok {
+			b.chat(n, PromptPiece{Role: "assistant", Size: size})
+			return
+		}
+	}
+	n := 0
+	var texts []string
+	for _, p := range responsesContent(content) {
+		n += tokensOf(p.text)
+		texts = append(texts, p.text)
+	}
+	b.chat(n, txt("assistant", strings.Join(texts, "\n")))
+}
+
+// chatTextsCounted is the tokens and bytes of a Chat message's content as
+// responsesContent reads it, every part's text joined by a newline,
+// counted off the JSON as sent: decoding each text into a string of its
+// own, only to count it, was a copy of every tool result and answer of
+// the conversation on every request (a quarter of what a long Chat
+// request allocated). ok is false where only decoding can say (partsCounted).
+func chatTextsCounted(c json.RawMessage, images bool) (tokens, size int, ok bool) {
+	var stack [16]partCount
+	parts, ok := partsCounted(c, images, stack[:0])
+	if !ok {
+		return 0, 0, false
+	}
+	for _, p := range parts {
+		tokens += p.tokens
+		size += p.size
+	}
+	if len(parts) > 1 {
+		size += len(parts) - 1
+	}
+	return tokens, size, true
+}
+
+// partCount is one content part's text, counted: its tokens and its length.
+type partCount struct{ tokens, size int }
+
+// partsCounted is each part of a content responsesContent reads, its text
+// counted off the JSON, appended to parts: one for a string or null, one a
+// part for a list of objects. ok is false where only decoding can say: no
+// content at all, a shape other than those, a field of another type or
+// spelled in another case, and, with images, an image part, which is
+// counted apart.
+func partsCounted(c json.RawMessage, images bool, parts []partCount) (_ []partCount, ok bool) {
+	c = trimJSON(c)
+	switch {
+	case len(c) == 0:
+		return parts, false
+	case string(c) == "null":
+		return append(parts, partCount{}), true
+	case c[0] == '"':
+		n, l, ok := tokensAndLenJSONString(c)
+		return append(parts, partCount{n, l}), ok
+	case c[0] != '[' || (!validWithin(c) && !jsonValid(c)):
+		return parts, false
+	}
+	ok = true
+	eachElement(c, func(el []byte) bool {
+		if len(el) == 0 || el[0] != '{' {
+			ok = false
+			return false
+		}
+		var typ, text []byte
+		eachMember(el, func(k, v []byte) bool {
+			switch {
+			case keyIs(k, "type"):
+				typ, ok = stringBytes(v)
+			case keyIs(k, "text"):
+				text = nil
+				if string(v) != "null" {
+					text, ok = v, len(v) > 0 && v[0] == '"'
+				}
+			case keyIs(k, "detail"):
+				ok = string(v) == "null" || len(v) > 0 && v[0] == '"'
+			case isFoldOnlyKey(k, "type"), isFoldOnlyKey(k, "text"), isFoldOnlyKey(k, "detail"), isFoldOnlyKey(k, "image_url"):
+				ok = false
+			}
+			return ok
+		})
+		if !ok {
+			return false
+		}
+		if images {
+			if t := string(typ); t == "input_image" || t == "input_file" || t == "image_url" {
+				ok = false
+				return false
+			}
+		}
+		var pc partCount
+		if text != nil {
+			pc.tokens, pc.size, ok = tokensAndLenJSONString(text)
+			if !ok {
+				return false
+			}
+		}
+		parts = append(parts, pc)
+		return true
+	})
+	return parts, ok
+}
+
 // --- Gemini ---
 
 func (b *promptBuilder) gemini(body []byte) bool {
-	type gPart struct {
-		Text         string          `json:"text"`
-		Thought      bool            `json:"thought"`
-		InlineData   json.RawMessage `json:"inlineData"`
-		FileData     json.RawMessage `json:"fileData"`
-		FunctionCall *struct {
-			ID   string          `json:"id"`
-			Name string          `json:"name"`
-			Args json.RawMessage `json:"args"`
-		} `json:"functionCall"`
-		FunctionResponse *struct {
-			ID       string          `json:"id"`
-			Name     string          `json:"name"`
-			Response json.RawMessage `json:"response"`
-		} `json:"functionResponse"`
-	}
+	type gPart = geminiPromptPart
 	var req struct {
 		System *struct {
 			Parts []gPart `json:"parts"`
 		} `json:"systemInstruction"`
-		Contents []struct {
-			Role  string  `json:"role"`
-			Parts []gPart `json:"parts"`
-		} `json:"contents"`
-		Tools []struct {
+		Contents json.RawMessage `json:"contents"`
+		Tools    []struct {
 			Decls []json.RawMessage `json:"functionDeclarations"`
 		} `json:"tools"`
 	}
 	if decodeJSONView(body, &req) != nil {
 		return false
 	}
-	if req.System != nil {
-		for _, p := range req.System.Parts {
-			b.systemText(p.Text, "prompt")
-		}
+	list, ok := promptList(req.Contents)
+	if !ok {
+		return false
 	}
-	for _, t := range req.Tools {
-		for _, d := range t.Decls {
-			var n struct {
-				Name string `json:"name"`
+	return b.inOrder(func() {
+		if req.System != nil {
+			for _, p := range req.System.Parts {
+				b.systemText(p.Text, "prompt")
 			}
-			_ = decodeJSONView(d, &n)
-			b.tool(n.Name, rawTokens(d), d)
 		}
+		for _, t := range req.Tools {
+			for _, d := range t.Decls {
+				var n struct {
+					Name string `json:"name"`
+				}
+				_ = decodeJSONView(d, &n)
+				b.tool(n.Name, rawTokens(d), d)
+			}
+		}
+	}, list, b.geminiSaid)
+}
+
+// geminiPromptPart is a part of a turn.
+type geminiPromptPart struct {
+	Text         string          `json:"text"`
+	Thought      bool            `json:"thought"`
+	InlineData   json.RawMessage `json:"inlineData"`
+	FileData     json.RawMessage `json:"fileData"`
+	FunctionCall *struct {
+		ID   string          `json:"id"`
+		Name string          `json:"name"`
+		Args json.RawMessage `json:"args"`
+	} `json:"functionCall"`
+	FunctionResponse *struct {
+		ID       string          `json:"id"`
+		Name     string          `json:"name"`
+		Response json.RawMessage `json:"response"`
+	} `json:"functionResponse"`
+}
+
+// geminiSaid reads turns of the conversation, one after another.
+func (b *promptBuilder) geminiSaid(els [][]byte) bool {
+	type gPart = geminiPromptPart
+	type content struct {
+		Role  string  `json:"role"`
+		Parts []gPart `json:"parts"`
 	}
-	for _, c := range req.Contents {
+	return eachDecoded(els, shareRaw, func(c *content) { *c = content{} }, func(c *content) bool {
 		if c.Role != "model" && slices.ContainsFunc(c.Parts, func(p gPart) bool { return userSays(p.Text) && p.FunctionResponse == nil }) {
 			b.newTurn()
 		}
@@ -1366,7 +2362,7 @@ func (b *promptBuilder) gemini(body []byte) bool {
 				if id == "" {
 					id = "name:" + p.FunctionResponse.Name
 				}
-				if _, ok := b.calls[id]; !ok {
+				if _, ok := b.called(id); !ok {
 					b.calls[id] = toolCall{name: p.FunctionResponse.Name}
 				}
 				b.result(id, rawTokens(p.FunctionResponse.Response), rawPiece("result", "", p.FunctionResponse.Response))
@@ -1382,8 +2378,8 @@ func (b *promptBuilder) gemini(body []byte) bool {
 				b.userText(p.Text)
 			}
 		}
-	}
-	return true
+		return true
+	}) == nil
 }
 
 // calibrated is the prompt scaled to what the vendor counted, as a copy:
@@ -1449,8 +2445,18 @@ func anchored(routes []*Route, r *Route, p *Prompt) *Prompt {
 	if at == nil {
 		return p
 	}
+	// what was added on the earlier request's way is added on this one's
+	// too: the agent's parts go on from that request's, and the part
+	// added comes along as it was counted (a session through the
+	// agy-cli plugin keeps its agy prompt apart as the conversation
+	// grows past twice it)
 	c := p.copied()
-	c.scale(at.Tokens + p.est - at.est)
+	up := at.Upstream()
+	c.scale(at.Tokens - up + p.est - at.est)
+	if up > 0 {
+		c.Parts = append(c.Parts, PromptPart{Kind: PartUpstream, Tokens: up})
+		c.Tokens += up
+	}
 	return c
 }
 
@@ -1494,9 +2500,10 @@ func livePrompt(p *Prompt, window int) *Prompt {
 // inspectPrompt reads the request's prompt beside it, putting the estimate
 // (anchored to its conversation's last count) in the trace as soon as it
 // is read; wait returns it, for the route's
-// end to scale to what was counted. masked is the body as the vendor would
-// get it with masking on, kept a while for the card's text (PromptText);
-// plain when it went unmasked, so is masked only when the card asks.
+// end to scale to what was counted. masked is the body as the agent sent
+// it, masked with masking on, before a try's own changes for its
+// provider; kept a while for the card's text (PromptText). plain when it
+// went unmasked, so is masked only when the card asks.
 func (s *Server) inspectPrompt(tr *Route, from provider.Protocol, body, masked []byte, plain bool) (wait func() *Prompt) {
 	ch := make(chan *Prompt, 1)
 	go func() {
@@ -1529,11 +2536,16 @@ func (s *Server) inspectPrompt(tr *Route, from provider.Protocol, body, masked [
 // body as the agent wrote it: a value masked in body has a placeholder
 // of its own on each request, where the session's file has the words.
 func convOf(h http.Header, agent string, plain, body []byte) string {
+	return convOfBy(h, agent, plain, func() string { return conversationID(h, body) })
+}
+
+// convOfBy is convOf with conv the request's conversationID.
+func convOfBy(h http.Header, agent string, plain []byte, conv func() string) string {
 	if sessionOf(h) != "" {
 		return ""
 	}
 	if c := dimConv(agent, plain); c != "" {
 		return c
 	}
-	return conversationID(h, body)
+	return conv()
 }

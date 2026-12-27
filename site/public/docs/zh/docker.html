@@ -202,12 +202,13 @@ docker logs magpie</pre>
       <pre id="ex-signin">docker exec -it magpie magpie accounts add codex</pre>
     </div>
     <p>打开它打印的链接并登录，再把浏览器最后停在的地址粘贴回去。Web 界面也能从文件导入登录。</p>
-    <p>Claude 订阅的登录和请求都经过 Claude Code，而镜像里没有它。先让 magpie 下载 Anthropic 官方的构建：它会说明版本、下载来源和保存位置，问过你再下载，并用 Anthropic 清单里的 SHA-256 校验。它保存在数据卷里的 <code>/config/cache</code>，换新镜像也还在；magpie 会自己让它保持在 Claude Code 的最新版本：启动一分钟后检查一次，之后每六小时一次，有新版本就同样校验后下载。更新 magpie 后不用重新安装。想固定某个版本，设置 <code>-e DISABLE_AUTOUPDATER=1</code>。缺少 Claude Code 时，<code>magpie accounts add claude</code> 也会提出下载。</p>
+    <p>Claude 订阅的登录和请求都经过 Claude Code，而镜像里没有它。这不用你敲命令：在<span class="ui">供应商</span>里登录 Claude 时，magpie 会先下载它再登录，回调地址照上面的方法粘贴。用 setup-token 或导入添加的 Claude 账号也会让 magpie 下载它；如果还没有，Claude 账号的第一个请求也会开始下载，这个请求会收到 magpie 正在下载的提示，一两分钟后账号就能用了。magpie 下载的是 Anthropic 官方的构建，并用 Anthropic 清单里的 SHA-256 校验。它保存在数据卷里的 <code>/config/cache</code>，换新镜像也还在；magpie 会自己让它保持在 Claude Code 的最新版本：启动一分钟后检查一次，之后每六小时一次，有新版本就同样校验后下载。更新 magpie 后不用重新安装。想固定某个版本，设置 <code>-e DISABLE_AUTOUPDATER=1</code>。在终端里用下面的命令可以立即下载，它会说明版本、下载来源和保存位置；缺少 Claude Code 时，<code>magpie accounts add claude</code> 也会提出下载：</p>
     <div class="code">
       <span class="lang">Shell</span>
       <button class="copy" data-copy="ex-claude-code">复制</button>
       <pre id="ex-claude-code">docker exec -it magpie magpie claude-code install</pre>
     </div>
+    <p>不想让 magpie 下载 Claude Code，就在 Claude 订阅的<span class="ui">高级</span>里关闭<span class="ui">自动下载 Claude Code</span>，或者运行 <code>magpie claude-code auto off</code>。不关就一直是开着的。关闭后，magpie 只用你自己安装的 Claude Code；没有时，登录或请求会提示你安装它。magpie 之前下载的那份不再运行，开关旁的按钮或 <code>magpie claude-code remove</code> 可以删除它。</p>
     <p>Grok（SuperGrok）订阅通过 xAI 的 Grok Build CLI 登录，镜像里同样没有它。在浏览器界面里登录，或者用 <code>magpie plugin login grok</code> 登录时，magpie 会先按 xAI 安装脚本的方式安装它：从 <code>x.ai/cli</code> 下载 stable 版本，放在 <code>/config/home/.grok</code>。要用你自己放进数据卷的 Grok Build，把 <code>GROK_BIN_DIR</code> 设为它所在的文件夹。</p>
 
     <h2 id="mcp"><a class="anchor" href="#mcp">MCP 服务器</a></h2>
@@ -216,7 +217,7 @@ docker logs magpie</pre>
     <p>主机或其他机器上的应用是从容器外面连到 <a href="/docs/zh/mcp-router">MCP 路由</a>的。它用的网关密钥如果限定了模型、账号或花费，就只拿到资源库里的 URL 服务器，拿不到容器里以程序运行的服务器（<code>npx</code>、<code>uvx</code> 之类）。magpie 自己的图片、图片识别和联网搜索服务器照样给任何密钥，由 magpie 在密钥的限制内提供。换一个不限这些的密钥就都能拿到；路由会告诉应用少了哪些服务器、为什么（<a href="/docs/zh/mcp-router#away">从另一台电脑连接</a>）。</p>
 
     <h2 id="skills"><a class="anchor" href="#skills">其他电脑上的技能</a></h2>
-    <p>没装 magpie 的电脑上的 Agent，有两种办法从容器拿到资源库里的技能。两种都要用一个不限模型、账号、花费和 MCP 服务器的网关密钥（只开 MCP 服务器的密钥也可以）；有这些限制的密钥会被告知拿不到技能（下面的拉取会停在 <code>curl: (22) … 403</code>；停在 <code>401</code> 则是这个密钥不属于那个 magpie）。</p>
+    <p>没装 magpie 的电脑上的 Agent，有两种办法从容器拿到资源库里的技能。两种都要用一个不限 MCP 服务器的网关密钥，并且要么不限模型、账号和花费（只开 MCP 服务器的密钥也可以），要么允许在任何电脑上使用 <a href="/docs/zh/remote#memory">Magpie Memory</a>，这表示密钥是你自己的；其他密钥会被告知拿不到技能，以及怎样才能拿到（下面的拉取会停在 <code>curl: (22) … 403</code>；停在 <code>401</code> 则是这个密钥不属于那个 magpie）。</p>
     <p><b>通过 MCP 路由。</b>连到 <a href="/docs/zh/mcp-router">MCP 路由</a>的 Agent 会在说明里看到这些技能，并拿到一个 <code>get_skill</code> 工具，用它读技能的 <code>SKILL.md</code> 和其中每个文件。那台电脑上不用装任何东西。在 <code>/mcp/magpie/hub/claude</code> 上，它拿到勾给 Claude Code 的技能和没勾给任何 Agent 的技能；在容器里就是全部技能。</p>
     <p><b>作为那台电脑上的文件夹。</b>Agent 只从自己的文件夹读技能，或者技能的脚本要在那台电脑上运行时，就在那台电脑上把它们拉下来：</p>
     <div class="code">
@@ -237,10 +238,11 @@ curl -fsSL -H "Authorization: Bearer $MAGPIE_KEY" http://192.168.1.20:3425/v1/ma
       <tr><th>路径</th><th>内容</th></tr>
       <tr><td><code>/config/magpie</code></td><td>magpie 自己的文件：<code>settings.json</code>、供应商、网关密钥、路由组，以及插件运行用的 Bun（<code>runtimes/bun</code>，第一次用插件时下载）</td></tr>
       <tr><td><code>/config/home</code></td><td>容器的 <code>HOME</code>：登录保存在对应 Agent 保存的位置（<code>~/.codex</code>、<code>~/.claude</code>……）</td></tr>
-      <tr><td><code>/config/cache</code></td><td>模型目录，以及 <code>magpie claude-code install</code> 下载的 Claude Code</td></tr>
+      <tr><td><code>/config/cache</code></td><td>模型目录，以及 magpie 下载的 Claude Code</td></tr>
       <tr><td><code>/config/data</code>、<code>/config/state</code></td><td>magpie 保存的其他内容</td></tr>
     </table></div>
     <p>旧镜像创建的数据卷照样能用：magpie 启动时会补上缺的目录。只有用旧镜像做的登录（当时存在数据卷之外）需要重新登录。</p>
+    <p id="block-storage"><b>用块存储，不要用 NFS。</b><code>/config</code> 要放在本地磁盘或块存储上（云硬盘；Kubernetes 里用 ReadWriteOnce 数据卷），不要放在 NFS、SMB 或其他网络文件系统上：magpie 在里面存着 SQLite 数据库（Artifacts 的 <code>data.db</code>，在 <code>/config/magpie/artifacts</code> 下；会话搜索的索引 <code>/config/cache/magpie/said-v3.db</code>），网络文件系统的锁保护不了它们，数据库可能损坏。放在这种文件系统上时，magpie 启动时会在日志和页面上提示。</p>
 
     <h2 id="env"><a class="anchor" href="#env">环境变量</a></h2>
     <div class="table-wrap"><table>
@@ -263,7 +265,7 @@ curl -fsSL -H "Authorization: Bearer $MAGPIE_KEY" http://192.168.1.20:3425/v1/ma
     <p>在其他电脑上，把 Agent 指向这个网关，用其中一个密钥作为 API key：OpenAI 客户端用 <code>http://192.168.1.20:3425/v1</code>，Anthropic 或 Gemini 客户端用 <code>http://192.168.1.20:3425</code>。模型 id 是 <code>provider/model</code> 或路由组的名字，<code>GET /v1/models</code> 会列出它们。如果那台电脑自己也运行 magpie，就把容器添加为<a href="/docs/zh/remote">远程 magpie</a>，由 magpie 替你配置 Agent。</p>
     <p id="containers"><b>同一宿主机上的其他容器。</b>NAS 上的其他容器通过 Docker bridge 的网关和发布的端口访问宿主机上的 magpie：Docker 默认 bridge 网络上是 <code>http://172.17.0.1:3425</code>。容器自己的 <code>172.17.x</code> 地址对它们没用，宿主机的局域网地址也可能不行，因为 NAS 的防火墙可能挡住来自容器的访问。<code>host.docker.internal</code> 在 Docker Desktop 上是同一个地址，在 Linux 上只有加了 <code>extra_hosts: ["host.docker.internal:host-gateway"]</code> 的容器里才有。和 magpie 在同一个 compose 网络或你自己建的网络里的容器，可以按名字访问：<code>http://magpie:3425</code>。无论哪种都要带网关密钥。日志和 Web 界面把这个地址列为 <span class="ui">同一主机上的其他容器</span>，排在打开页面所用的宿主机地址之后。</p>
     <p>容器里不需要打开 <span class="ui">设置</span> → <span class="ui">网络与共享</span> → <span class="ui">局域网共享</span>：打开它会另外生成一个名为 <span class="ui">Magpie</span> 的网关密钥，而不论开关如何，网关都会向容器外的请求要密钥。</p>
-    <p><b>从旧镜像升级。</b>容器外发送 <code>magpie</code> 或其他非启用网关密钥的 Agent，现在会收到 401（“the API key sent is not an enabled magpie gateway key”）。按上面的步骤给它生成一个密钥，填进 Agent 的设置。已经发送网关密钥的 Agent，以及用网关密钥添加的远程 magpie，照常工作。</p>
+    <p><b>从旧镜像升级。</b>容器外发送 <code>magpie</code> 或其他非启用网关密钥的 Agent，现在会收到 401（「the API key sent is not an enabled magpie gateway key」）。按上面的步骤给它生成一个密钥，填进 Agent 的设置。已经发送网关密钥的 Agent，以及用网关密钥添加的远程 magpie，照常工作。</p>
     <p id="allow"><b>允许的地址。</b>在公网主机上，用 <code>-e MAGPIE_ALLOW_IPS=203.0.113.7,10.0.0.0/8</code> 写上你的客户端所在的地址。来自其他地址的请求在看密钥之前就被拒绝（403），所以泄露的密钥从别处也用不了；拒绝信息和容器日志都会写出请求来自的地址。magpie 判断的是连接本身的地址，从不采信 <code>X-Forwarded-For</code> 头；写错的条目不会放行任何地址，而不是放行所有地址。Docker 默认的 bridge 网络会把客户端自己的地址传进容器，但宿主机自己发出的请求来自 bridge 的网关（<code>172.17.0.1</code>），Docker Desktop 和 rootless Docker 则把所有客户端显示成它们自己的一个地址：把它加上，或看 403 里写的是哪个。在反向代理或隧道后面时，所有请求都来自代理的地址，请在代理那里限制谁能访问。桌面版里同一个列表在 <span class="ui">设置</span> → <span class="ui">网络与共享</span> → <span class="ui">允许的地址</span>。</p>
     <div class="callout"><b>跨互联网访问时，优先用 VPN</b>（如 Tailscale 或 WireGuard），不要直接开放 3425。容器前面的反向代理或隧道也算网络：它的客户端和其他机器一样需要网关密钥。</div>
 
@@ -363,8 +365,8 @@ spec:
             claimName: magpie-config   <span class="c"># ReadWriteOnce</span></pre>
     </div>
     <p><b>就绪探针。</b>如上用 <code>exec</code> 执行 <code>magpie healthcheck</code>：它在容器内部发起请求，不需要密钥。<code>httpGet</code> 探针来自容器外部，需要网关密钥。</p>
-    <p><b>更长的回合。</b>智能体的一个回合可能流式输出好几分钟。同时调大 <code>MAGPIE_DRAIN</code> 和 <code>terminationGracePeriodSeconds</code>，后者比前者多 10 秒：<code>MAGPIE_DRAIN: "300"</code> 配 <code>terminationGracePeriodSeconds: 310</code>。</p>
-    <p><b>滚动更新。</b>新 Pod 和旧 Pod 共用同一个 <code>/config</code> 同时提供服务，新 Pod 就绪后 Service 开始向它转发请求；旧 Pod 随后按上文排空，不会丢请求。每次登录续期和每个保存的文件都在两个 Pod 之间加锁。只能由一个 magpie 做的事（后台续期已保存的登录、签到、更新插件）由旧 Pod 继续做到它退出，新 Pod 在一秒内接手。ReadWriteOnce 数据卷（volume）只能挂载在一个节点上，所以上面的 <code>podAffinity</code> 让新 Pod 在旧 Pod 所在的节点启动；用 ReadWriteMany 数据卷时可以去掉它。</p>
+    <p><b>更长的回合。</b>Agent 的一个回合可能流式输出好几分钟。同时调大 <code>MAGPIE_DRAIN</code> 和 <code>terminationGracePeriodSeconds</code>，后者比前者多 10 秒：<code>MAGPIE_DRAIN: "300"</code> 配 <code>terminationGracePeriodSeconds: 310</code>。</p>
+    <p><b>滚动更新。</b>新 Pod 和旧 Pod 共用同一个 <code>/config</code> 同时提供服务，新 Pod 就绪后 Service 开始向它转发请求；旧 Pod 随后按上文排空，不会丢请求。每次登录续期和每个保存的文件都在两个 Pod 之间加锁。只能由一个 magpie 做的事（后台续期已保存的登录、签到、更新插件）由旧 Pod 继续做到它退出，新 Pod 在一秒内接手。ReadWriteOnce 数据卷（volume）只能挂载在一个节点上，所以上面的 <code>podAffinity</code> 让新 Pod 在旧 Pod 所在的节点启动。数据卷请保持 ReadWriteOnce：大多数集群里 ReadWriteMany 数据卷底下是 NFS 或 SMB（EFS、Filestore、Azure Files、NFS provisioner），magpie 的数据库在上面可能损坏（见<a href="#block-storage">用块存储，不要用 NFS</a>）。</p>
     <p><b>从 v0.1.4526 之前的版本更新。</b>旧 Pod 不参与这次交接，更新期间两个 Pod 会同时续期登录。这一次请用 <code>strategy: Recreate</code> 更新，之后再换成上面的滚动更新。</p>
 
     <p style="margin-top:48px">遇到问题，或者有值得分享的配置？来 <a href="https://discord.gg/vGSnD3ZKQF">Discord</a> 聊。细节见<a href="https://github.com/yetone/magpie/blob/main/docs/reference.md#docker">参考文档</a>（英文）。</p>

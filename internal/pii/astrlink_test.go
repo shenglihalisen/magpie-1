@@ -38,8 +38,7 @@ func guardSandbox(t *testing.T) string {
 		guardBackend.disk.mu.Unlock()
 		guardBackend.disk.saves.Wait()
 		guardBackend.cache.mu.Lock()
-		guardBackend.cache.ll.Init()
-		clear(guardBackend.cache.m)
+		guardBackend.cache.reset()
 		guardBackend.cache.mu.Unlock()
 		gsrv.mu.Lock()
 		gsrv.failed, gsrv.loadMS = "", 0
@@ -415,7 +414,7 @@ func TestGuardPanicFailsOnlyItsRequest(t *testing.T) {
 	}
 }
 
-// Now says when AstrLink Guard runs under Rosetta, for Settings → Privacy
+// Now says when AstrLink Guard runs under Rosetta, for Settings → Privacy & Security
 // to say why it is slow (cdredfox on Discord: 150% of a core in the Intel
 // build on Apple silicon); Privacy Filter's pf-serve is Apple silicon's
 // there (target), so it says nothing.
@@ -452,5 +451,84 @@ func TestGuardNowSaysEmulated(t *testing.T) {
 	emulated = func() bool { return true }
 	if st := Of(PrivacyFilter).Now(); st.Emulated {
 		t.Error("Privacy Filter says emulated, though the update leaves its pf-serve x64")
+	}
+}
+
+// closingFinder counts its Close calls, as the model's native program
+// (the NPU's graph, CoreML's) is let go.
+type closingFinder struct {
+	fakeFinder
+	closes *atomic.Int32
+}
+
+func (f closingFinder) Close() { f.closes.Add(1) }
+
+// A model let go is closed then, by whoever let it go, and never left to
+// the garbage collector (#9335: Level Zero's driver crashed in a GC
+// cleanup hours after the model was unloaded for being idle). One loaded
+// while a stop came in is closed after its read, since nothing keeps it.
+func TestGuardClosedWhenLetGo(t *testing.T) {
+	guardSandbox(t)
+	fakeGuardFiles(t)
+	idleAfter = 20 * time.Millisecond
+	var reads, closes atomic.Int32
+	loading := make(chan chan struct{}, 1)
+	guardLoad = func(string) (spanFinder, error) {
+		select {
+		case wait := <-loading:
+			<-wait
+		default:
+		}
+		return closingFinder{fakeFinder{nil, &reads}, &closes}, nil
+	}
+	if _, err := Of(AstrLinkGuard).Find(context.Background(), []string{"one"}); err != nil {
+		t.Fatal(err)
+	}
+	if closes.Load() != 0 {
+		t.Fatal("closed while kept")
+	}
+	for deadline := time.Now().Add(10 * time.Second); closes.Load() == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("not closed when let go for being idle")
+		}
+	}
+	if Of(AstrLinkGuard).Now().Running {
+		t.Fatal("closed, yet still loaded")
+	}
+
+	// Stop while the next request loads it: the request reads with it,
+	// then closes it, and it isn't kept
+	idleAfter = time.Hour
+	release := make(chan struct{})
+	loading <- release
+	done := make(chan error, 1)
+	go func() {
+		_, err := Of(AstrLinkGuard).Find(context.Background(), []string{"two"})
+		done <- err
+	}()
+	for deadline := time.Now().Add(10 * time.Second); len(loading) != 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the load never started")
+		}
+	}
+	guardModel{}.Stop()
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if n := closes.Load(); n != 2 {
+		t.Errorf("%d closes, want 2: the model loaded across a stop isn't closed", n)
+	}
+	if Of(AstrLinkGuard).Now().Running {
+		t.Error("a model loaded across a stop was kept")
+	}
+
+	// Stop closes the model it lets go, at once
+	if _, err := Of(AstrLinkGuard).Find(context.Background(), []string{"three"}); err != nil {
+		t.Fatal(err)
+	}
+	guardModel{}.Stop()
+	if n := closes.Load(); n != 3 {
+		t.Errorf("%d closes after Stop, want 3", n)
 	}
 }

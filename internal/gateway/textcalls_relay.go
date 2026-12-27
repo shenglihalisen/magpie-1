@@ -50,38 +50,52 @@ func geminiToolNames(body []byte) map[string]bool {
 type responsesTextCalls struct {
 	names map[string]bool
 	sse   bool
-	buf   []byte
+	buf   stageBuf
 	seq   int // the last sequence_number sent on, -1 before the first
+	num   int // the event's own, -1 for none or one not plainly written
 	// numbers: the stream numbers its events, so the reply's own are too
 	numbers bool
 
 	pending string
 	held    string
 	holding bool
-	native  bool // the reply made a call itself
+	native  bool            // the reply made a call itself
+	called  map[string]bool // the tools it called
 
 	itemID   string // the held text's item, as its deltas name it
 	itemIdx  int    // its output_index
 	partIdx  int    // its content_index
 	top      int    // one past the highest output_index seen
+	sawDelta bool   // current text part received output_text.delta events
 	textDone []byte // its output_text.done, held
 	partDone []byte // its content_part.done, held
 	itemDone []byte // its output_item.done, held
 }
 
 func (t *responsesTextCalls) write(b []byte) []byte {
-	t.buf = append(t.buf, b...)
+	t.buf.add(b)
 	if !t.sse {
 		return nil
 	}
-	out, rest := tidyEvents(t.buf, t.event)
-	t.buf = rest
+	return tidyEvents(&t.buf, t.inOrder)
+}
+
+// inOrder is what event makes of ev, numbered. An event that goes on as
+// it came with a number past the last one sent is ev itself.
+func (t *responsesTextCalls) inOrder(ev []byte) []byte {
+	out := t.event(ev)
+	if !t.numbers {
+		return out // no event so far had a number, nor do those made here
+	}
+	if t.num > t.seq && sameBytes(out, ev) {
+		t.seq = t.num
+		return out
+	}
 	return t.numbered(out)
 }
 
 func (t *responsesTextCalls) flush() []byte {
-	b := t.buf
-	t.buf = nil
+	b := t.buf.take()
 	if !t.sse {
 		return t.whole(b)
 	}
@@ -228,30 +242,56 @@ func (t *responsesTextCalls) itemText(s string) []byte {
 // others.
 func (t *responsesTextCalls) event(ev []byte) []byte {
 	data := eventData(ev)
-	typ := topGet(data, "type").String()
-	if !t.numbers && topGet(data, "sequence_number").Exists() {
+	var typ, seq, out gjson.Result
+	var h eventHead
+	read := h.read(data)
+	if read {
+		typ, seq, out = h.get(h.typ), h.get(h.seq), h.get(h.out)
+	} else {
+		typ, seq, out = topGet(data, "type"), topGet(data, "sequence_number"), topGet(data, "output_index")
+	}
+	t.num = -1
+	if seq.Exists() {
 		t.numbers = true
+		if n, ok := wholeNumber(seq.Raw); ok {
+			t.num = n
+		}
 	}
-	if oi := topGet(data, "output_index"); oi.Exists() {
-		t.top = max(t.top, int(oi.Int())+1)
+	if out.Exists() {
+		t.top = max(t.top, int(out.Int())+1)
 	}
-	switch typ {
+	switch typ.String() {
 	case "response.output_item.added":
 		// a call the reply made itself (a function_call, Codex's
 		// custom_tool_call and tool_search_call, a shell's or search's):
 		// no call is read out of the text beside it
 		if s := topGet(data, "item").Get("type").String(); strings.HasSuffix(s, "_call") {
 			t.native = true
+			calledName(&t.called, topGet(data, "item").Get("name").String())
+		} else if s == "message" {
+			t.sawDelta = false
 		}
 		return ev
+	case "response.content_part.added":
+		t.sawDelta = false
+		return ev
 	case "response.output_text.delta":
-		t.itemID = topGet(data, "item_id").String()
-		t.itemIdx = int(topGet(data, "output_index").Int())
-		t.partIdx = int(topGet(data, "content_index").Int())
-		s := t.pending + topGet(data, "delta").String()
+		t.sawDelta = true
+		id, part, delta := h.get(h.id), h.get(h.part), h.get(h.delta)
+		if !read {
+			id, part, delta = topGet(data, "item_id"), topGet(data, "content_index"), topGet(data, "delta")
+		}
+		if id := id.String(); id != t.itemID {
+			t.itemID = strings.Clone(id)
+		}
+		t.itemIdx, t.partIdx = int(out.Int()), int(part.Int())
+		// what is kept of the delta past the event is cloned: read from
+		// ev, it shares ev's bytes
+		whole, said := t.pending == "", delta.String()
+		s := t.pending + said
 		t.pending = ""
 		if t.holding {
-			t.held += s
+			t.held += s // held is never empty here, so a string of its own
 			return nil
 		}
 		if at, tail := textCallAt(s); at >= 0 {
@@ -260,8 +300,14 @@ func (t *responsesTextCalls) event(ev []byte) []byte {
 			t.pending, s = s[len(s)-tail:], s[:len(s)-tail]
 		}
 		t.pending, t.held, s = spaceBack(t.native, t.holding, t.pending, t.held, s)
+		t.pending, t.held = strings.Clone(t.pending), strings.Clone(t.held)
 		if s == "" {
 			return nil
+		}
+		if read && whole && s == said && delta.Type == gjson.String {
+			// the delta goes on as it came, not decoded and encoded again:
+			// most of a reply's, each one a word of it
+			return ev
 		}
 		var e map[string]any
 		if decodeNumbers(data, &e) != nil {
@@ -274,6 +320,21 @@ func (t *responsesTextCalls) event(ev []byte) []byte {
 		return ev
 	case "response.output_text.done":
 		if !t.holding {
+			// an upstream that sends a message's text only in output_text.done
+			// without output_text.delta events (#9967)
+			if !t.sawDelta && t.pending == "" {
+				if txt := topGet(data, "text").String(); txt != "" {
+					if at, _ := textCallAt(txt); at >= 0 {
+						t.itemID = topGet(data, "item_id").String()
+						t.itemIdx = int(topGet(data, "output_index").Int())
+						t.partIdx = int(topGet(data, "content_index").Int())
+						t.holding = true
+						t.held = txt[at:]
+						t.textDone = append([]byte(nil), ev...)
+						return t.textDelta(txt[:at])
+					}
+				}
+			}
 			// a mark's beginning cut short at the part's end is just text
 			out := t.textDelta(t.pending)
 			t.pending = ""
@@ -322,16 +383,22 @@ func (t *responsesTextCalls) completed(ev, data []byte) []byte {
 	}
 	if t.native {
 		// tags left in the text of a reply that made calls itself go, as
-		// a Chat reply's do; anything else goes as it came
-		if !tagsOnly(t.held) {
+		// a Chat reply's do, and so do the calls it wrote of the tools it
+		// called (#9967: Muse's <atem:invoke> beside its function_call);
+		// anything else goes as it came
+		rest, ok := echoed(t.held, t.names, t.called)
+		if !ok {
 			return append(t.release(), ev...)
 		}
-		s := strings.TrimRight(prefix(t.textDone), " \t\r\n")
+		s := strings.TrimRight(prefix(t.textDone)+rest, " \t\r\n")
 		out := t.doneText(s)
 		out = append(out, t.itemText(s)...)
+		// the completed reply's output says the same text (rewritten
+		// reads the item's done, so before it is let go)
+		out = append(out, t.rewritten(ev, data, s, nil)...)
 		t.pending, t.held, t.holding = "", "", false
 		t.textDone, t.partDone, t.itemDone = nil, nil, nil
-		return append(out, t.rewritten(ev, data, s, nil)...)
+		return out
 	}
 	calls, rest, ok := parseTextCalls(t.held, t.names)
 	if !ok {
@@ -349,8 +416,6 @@ func (t *responsesTextCalls) completed(ev, data []byte) []byte {
 		// the item's done, with its part's text said again
 		out = append(out, t.itemText(s)...)
 	}
-	t.pending, t.held, t.holding = "", "", false
-	t.textDone, t.partDone, t.itemDone = nil, nil, nil
 	for _, c := range calls {
 		id, callID := "fc_"+newID(), "call_"+newID()
 		item := map[string]any{"type": "function_call", "id": id, "call_id": callID,
@@ -367,7 +432,13 @@ func (t *responsesTextCalls) completed(ev, data []byte) []byte {
 		next++
 	}
 	t.top = next
-	return append(out, t.rewritten(ev, data, s, items)...)
+	// the completed reply's output says the text without the calls,
+	// which their tags alone (an invoke cut short) leave too (#9967);
+	// rewritten reads the item's done, so before it is let go
+	out = append(out, t.rewritten(ev, data, s, items)...)
+	t.pending, t.held, t.holding = "", "", false
+	t.textDone, t.partDone, t.itemDone = nil, nil, nil
+	return out
 }
 
 // rewritten is the reply's last event with its output saying what the
@@ -416,8 +487,9 @@ func (t *responsesTextCalls) rewritten(ev, data []byte, s string, items []map[st
 
 // whole reads the calls written into the last text part of a Responses
 // reply that came whole: they become function_call items of the reply's
-// output. A reply that made a call itself, or whose written blocks aren't
-// all calls of names, goes as it came.
+// output. A reply that made a call itself has only tags and the calls it
+// wrote of the tools it called taken out (echoed); one whose written
+// blocks aren't all calls of names goes as it came.
 func (t *responsesTextCalls) whole(b []byte) []byte {
 	if !mayWriteCalls(b, t.names) {
 		return b
@@ -431,10 +503,13 @@ func (t *responsesTextCalls) whole(b []byte) []byte {
 		return b
 	}
 	native := false
+	var called map[string]bool
 	for _, it := range out {
 		if m, _ := it.(map[string]any); m != nil {
 			if s, _ := m["type"].(string); strings.HasSuffix(s, "_call") {
 				native = true
+				n, _ := m["name"].(string)
+				calledName(&called, n)
 			}
 		}
 	}
@@ -463,11 +538,12 @@ func (t *responsesTextCalls) whole(b []byte) []byte {
 	s, _ := part["text"].(string)
 	if native {
 		// tags left in the text of a reply that made calls itself go, as
-		// a Chat reply's do
-		if !tagsOnly(s[at:]) {
+		// a Chat reply's do, and the calls it wrote of the tools it called
+		rest, ok := echoed(s[at:], t.names, called)
+		if !ok {
 			return b
 		}
-		part["text"] = strings.TrimRight(s[:at], " \t\r\n")
+		part["text"] = strings.TrimRight(s[:at]+rest, " \t\r\n")
 	} else {
 		calls, rest, ok := parseTextCalls(s[at:], t.names)
 		if !ok {
@@ -499,7 +575,8 @@ type gemHold struct {
 	pending string
 	held    string
 	holding bool
-	native  bool // the candidate made a call itself
+	native  bool            // the candidate made a call itself
+	called  map[string]bool // the tools it called
 }
 
 type geminiTextCalls struct {
@@ -524,7 +601,7 @@ func (t *geminiTextCalls) write(b []byte) []byte {
 	if !t.sse {
 		return nil
 	}
-	i := bytes.LastIndexByte(t.buf, '\n')
+	i := lineEnded(t.buf, len(b))
 	if i < 0 {
 		return nil
 	}
@@ -595,6 +672,9 @@ func (t *geminiTextCalls) candidates(ch map[string]any) bool {
 				keep = append(keep, p)
 			case p["functionCall"] != nil:
 				h.native = true
+				fc, _ := p["functionCall"].(map[string]any)
+				n, _ := fc["name"].(string)
+				calledName(&h.called, n)
 				keep = append(keep, p)
 			default:
 				was, isText := p["text"].(string)
@@ -647,9 +727,12 @@ func (t *geminiTextCalls) candidates(ch map[string]any) bool {
 						s += h.held
 					}
 					h.held = ""
-				case tagsOnly(h.held):
-					h.held = ""
 				default:
+					// tags beside calls of its own go, and calls it wrote
+					// of the tools it called (#9967)
+					if rest, ok := echoed(h.held, t.names, h.called); ok {
+						h.held = rest
+					}
 					s += h.held
 					h.held = ""
 				}
@@ -669,7 +752,8 @@ func (t *geminiTextCalls) candidates(ch map[string]any) bool {
 
 // whole reads the calls written into the last text part of each of a
 // Gemini reply's candidates: they become functionCall parts after it. A
-// candidate that made a call itself goes as it came.
+// candidate that made a call itself has only tags and the calls it wrote
+// of the tools it called taken out (echoed).
 func (t *geminiTextCalls) whole(b []byte) []byte {
 	if !mayWriteCalls(b, t.names) {
 		return b
@@ -688,6 +772,7 @@ func (t *geminiTextCalls) whole(b []byte) []byte {
 		content, _ := c["content"].(map[string]any)
 		parts, _ := content["parts"].([]any)
 		native, part := false, map[string]any(nil)
+		var called map[string]bool
 		for _, pi := range parts {
 			p, _ := pi.(map[string]any)
 			if p == nil {
@@ -695,6 +780,9 @@ func (t *geminiTextCalls) whole(b []byte) []byte {
 			}
 			if p["functionCall"] != nil {
 				native = true
+				fc, _ := p["functionCall"].(map[string]any)
+				n, _ := fc["name"].(string)
+				calledName(&called, n)
 				continue
 			}
 			if _, ok := p["text"].(string); ok {
@@ -703,12 +791,20 @@ func (t *geminiTextCalls) whole(b []byte) []byte {
 				}
 			}
 		}
-		if part == nil || native {
+		if part == nil {
 			continue
 		}
 		s, _ := part["text"].(string)
 		at, _ := textCallAt(s)
 		if at < 0 {
+			continue
+		}
+		if native {
+			// tags and the calls it wrote of the tools it called go (#9967)
+			if rest, ok := echoed(s[at:], t.names, called); ok {
+				part["text"] = strings.TrimRight(s[:at]+rest, " \t\r\n")
+				changed = true
+			}
 			continue
 		}
 		calls, rest, ok := parseTextCalls(s[at:], t.names)

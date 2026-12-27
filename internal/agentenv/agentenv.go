@@ -37,12 +37,16 @@ var Vars = []string{
 	"CLAUDE_CODE_GIT_BASH_PATH",
 	// Zed, or a fork of it that keeps its settings (ZedG)
 	"MAGPIE_ZED_BIN", "MAGPIE_ZED_CONFIG_DIR", "MAGPIE_ZED_PROCESS_NAMES",
+	// ZCode's command, when it isn't zcode on PATH
+	"MAGPIE_ZCODE_BIN",
 	// Codex's state database, when it is kept apart from CODEX_HOME
 	"CODEX_SQLITE_HOME",
 	// Gemini CLI's session/config home
 	"GEMINI_CLI_HOME",
 	// Antigravity's gateway, which wins over its settings.json
 	"AGY_LLM_GATEWAY_URL",
+	// the WSL distro the Antigravity app runs its language server in
+	"ANTIGRAVITY_WSL_DISTRO",
 	// Cline: its folder, its data, its sessions and its MCP settings file
 	"CLINE_DIR", "CLINE_DATA_DIR", "CLINE_SESSION_DATA_DIR", "CLINE_MCP_SETTINGS_PATH", "CLINE_GLOBAL_SETTINGS_PATH",
 	// Pi and its forks (OmO, Senpi), whose profile and config are apart
@@ -63,6 +67,9 @@ var Vars = []string{
 	"MOTHX_DIR",
 	// Kiro Crew's CLI search path adds $BUN_INSTALL/bin
 	"BUN_INSTALL",
+	// pnpm's global bin, where `pnpm add -g` puts an agent's CLI and which
+	// its update needs (cliupdate.go)
+	"PNPM_HOME",
 	// the package caches the MCP check reads a runner's server from
 	// (library/mcp_scan.go): npm's (npx), bun's and uv's
 	"NPM_CONFIG_CACHE", "BUN_INSTALL_CACHE_DIR", "UV_CACHE_DIR",
@@ -71,6 +78,8 @@ var Vars = []string{
 	// PenguinHarness's data root and the Project its CLI works in
 	// ($PENGUIN_HOME/$PENGUIN_PROJECT_ID/.project_config.toml)
 	"PENGUIN_HOME", "PENGUIN_PROJECT_ID",
+	// and where its installer puts the penguin CLI ($PENGUIN_INSTALL_DIR/bin)
+	"PENGUIN_INSTALL_DIR",
 	// Devin CLI's sessions folder ($DEVIN_SESSIONS_DIR/cli)
 	"DEVIN_SESSIONS_DIR",
 	// omp
@@ -98,6 +107,9 @@ var Vars = []string{
 	"OMB_DATA_DIR",
 	// Avibe's home (its config/config.json and its control socket), ~/.avibe without it
 	"AVIBE_HOME",
+	// context-mode's data folder (its projects/*/context.db), ~/.context-mode
+	// without it
+	"CONTEXT_MODE_DATA_DIR",
 	// Kun's data folder (its runtime.json and model-connections.v2.json),
 	// ~/.kun/data without it
 	"KUN_DATA_DIR",
@@ -119,7 +131,8 @@ var Vars = []string{
 	// named profile's folder (~/.openclaw-<profile>) and its own ~
 	"OPENCLAW_CONFIG_PATH", "OPENCLAW_STATE_DIR", "OPENCLAW_PROFILE", "OPENCLAW_HOME",
 	// MiMo Code, MiniMax Code, OpenHanako, Hermes, dsh, WorkBuddy, CodeBuddy Code
-	"MIMOCODE_HOME", "MINIMAX_DATA_DIR", "MAVIS_DATA_DIR", "HANA_HOME", "PASEO_HOME", "HERMES_HOME", "DSH_HOME",
+	"MIMOCODE_HOME", "MINIMAX_DATA_DIR", "MAVIS_DATA_DIR", "HANA_HOME", "PASEO_HOME", "HERMES_HOME", "DSH_HOME", "DSH_DESKTOP_NEXT_HOME",
+
 	// dsh-web's search provider, which magpie leaves to the user when set
 	"DSH_WEB_SEARCH_PROVIDER",
 	"WORKBUDDY_CONFIG_DIR", "CODEBUDDY_CONFIG_DIR",
@@ -155,6 +168,9 @@ var Vars = []string{
 	"ATOMCODE_HOME",
 	// Snow CLI's config folder, ~/.snow without it
 	"SNOW_CONFIG_DIR",
+	// Juggler's config folder, ~/.juggler (macOS, Windows) or
+	// $XDG_CONFIG_HOME/juggler without it
+	"JUGGLER_CONFIG_DIR",
 	// QwenPaw's working folder (~/.qwenpaw, or a legacy ~/.copaw, without
 	// it) and its secret folder, <working folder>.secret without it
 	"QWENPAW_WORKING_DIR", "QWENPAW_SECRET_DIR",
@@ -177,6 +193,8 @@ var Vars = []string{
 	// mise's and asdf's folders, whose shims stand for an agent's CLI and
 	// whose installs hold the Node versions it is under
 	"MISE_DATA_DIR", "ASDF_DIR",
+	// Tern's folder, which holds the omp it installs (proc.ternOmp)
+	"TERN_CONFIG_DIR",
 	// cargo's folder, whose bin holds an rtk cargo installed: the Library
 	// finds rtk there and upgrades it with cargo (cargoBins)
 	"CARGO_HOME",
@@ -196,10 +214,11 @@ var Vars = []string{
 var NotPaths = map[string]bool{
 	"PI_PROFILE": true, "OMP_PROFILE": true,
 	"WINDSURF_API_SERVER_URL": true, "ZCODE_CREDENTIAL_SECRET": true,
-	"AGY_LLM_GATEWAY_URL": true, "NMEM_API_URL": true,
+	"AGY_LLM_GATEWAY_URL": true, "NMEM_API_URL": true, "ANTIGRAVITY_WSL_DISTRO": true,
 	"PI_CONFIG_DIR": true, "OPENCODE_DB": true,
 	"STEPCODE_CONFIG_DIR": true,
 	"MAGPIE_ZED_BIN":      true, "MAGPIE_ZED_PROCESS_NAMES": true,
+	"MAGPIE_ZCODE_BIN":   true,
 	"PENGUIN_PROJECT_ID": true,
 	"OPENCLAW_PROFILE":   true,
 }

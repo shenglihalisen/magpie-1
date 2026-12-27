@@ -39,6 +39,7 @@ import (
 
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filelock"
+	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/lastgood"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/proc"
@@ -163,7 +164,7 @@ func (e *RenewalUnavailableError) Is(target error) bool { return target == ErrRe
 func (e *RenewalUnavailableError) Unwrap() error        { return e.Cause }
 
 func retryWait(at time.Time) time.Duration {
-	return max(at.Sub(clock()).Round(time.Second), time.Second)
+	return max((at.Sub(clock()) + time.Second - 1).Truncate(time.Second), time.Second)
 }
 
 // ErrNoSignIn is a server that answered an agent's first request without
@@ -287,6 +288,33 @@ func read() (map[string]*Record, error) {
 	return m, nil
 }
 
+// view is the sign-ins as the file has them now, kept from the last read
+// while the file is the same, and shared: never changed. A file is only
+// ever replaced whole (writePrivate), so it is read without fileMu: the
+// MCP hub asks for a server's sign-in on each request it passes, and each
+// ask took the lock across magpies and parsed the file again.
+func view() map[string]*Record {
+	m, err := filememo.ReadNow("mcpauth", path(), parseRecords)
+	if err == nil {
+		return m
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	// one that doesn't parse is read as before, from its last good copy
+	fileMu.Lock()
+	defer fileMu.Unlock()
+	return load()
+}
+
+func parseRecords(b []byte) (map[string]*Record, error) {
+	var m map[string]*Record
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
 func validRecords(b []byte) bool {
 	var m map[string]*Record
 	return json.Unmarshal(b, &m) == nil
@@ -333,9 +361,7 @@ func update(f func(m map[string]*Record) bool) error {
 
 // Get is the sign-in to the server by that name.
 func Get(name string) (Record, bool) {
-	fileMu.Lock()
-	defer fileMu.Unlock()
-	r := load()[name]
+	r := view()[name]
 	if r == nil {
 		return Record{}, false
 	}
@@ -353,9 +379,7 @@ type Server struct {
 
 // Servers are the servers magpie is signed in to, by name.
 func Servers() []Server {
-	fileMu.Lock()
-	m := load()
-	fileMu.Unlock()
+	m := view()
 	out := make([]Server, 0, len(m))
 	for name, r := range m {
 		if r != nil {
@@ -471,9 +495,7 @@ func all(r *Record) []*Record {
 // Accounts are the sign-ins to the server by that name, in the order they
 // were made; none when magpie isn't signed in to it.
 func Accounts(name string) []Account {
-	fileMu.Lock()
-	defer fileMu.Unlock()
-	r := load()[name]
+	r := view()[name]
 	if r == nil {
 		return nil
 	}
@@ -895,6 +917,7 @@ type meta struct {
 	RegisterURL  string
 	Scope        string
 	AuthMethods  []string // token_endpoint_auth_methods_supported
+	Offline      bool     // the authorization server lists offline_access
 }
 
 func origin(u *url.URL) string { return u.Scheme + "://" + u.Host }
@@ -1109,6 +1132,7 @@ func discover(ctx context.Context, serverURL string) (meta, error) {
 		}
 		m.Issuer, m.AuthorizeURL, m.TokenURL, m.RegisterURL, m.AuthMethods = as.Issuer, as.Authorize, as.Token, as.Register, as.AuthMethods
 		m.Scope = withOffline(m.Scope, as.ScopesSupport)
+		m.Offline = contains(as.ScopesSupport, "offline_access")
 	case !found:
 		// the older spec: the server's origin is its authorization server,
 		// at these paths when it has no metadata
@@ -1141,7 +1165,8 @@ func turnedAway(resp *http.Response) bool {
 // asks for it (Vercel's: the server names only "openid", and without
 // offline_access its access token runs out in an hour with nothing to renew
 // it by, #615); the MCP spec lets a client add it. A sign-in that names no
-// scope is left as the server's default.
+// scope is left as the server's default here; start asks for it then only
+// for the user's own app.
 func withOffline(scope string, supported []string) string {
 	if scope == "" || !contains(supported, "offline_access") || contains(strings.Fields(scope), "offline_access") {
 		return scope
@@ -1385,6 +1410,15 @@ func start(ctx context.Context, name, serverURL string, app *App, add *string) (
 	var id, secret, method string
 	if app != nil {
 		id, secret, method = app.ClientID, app.ClientSecret, appMethod(m, app.ClientSecret)
+		// The user's own app has no registration to have asked for
+		// refresh_token, so a server naming no scope gives it an access
+		// token with nothing to renew it by (Ampcode's WorkOS: five
+		// minutes, #9133). It asks for offline_access when the
+		// authorization server lists it. magpie's own registration keeps
+		// the server's default, which its grant_types already get renewed.
+		if m.Scope == "" && m.Offline {
+			m.Scope = "offline_access"
+		}
 	} else if id, secret, method, err = register(ctx, m, redirect); err != nil {
 		ln.Close()
 		return State{}, err

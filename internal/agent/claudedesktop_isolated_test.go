@@ -1,11 +1,16 @@
 package agent
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/yetone/magpie/internal/desktopdir"
 	"github.com/yetone/magpie/internal/desktopiso"
@@ -123,6 +128,21 @@ func TestClaudeDesktopIsolatedMovesThere(t *testing.T) {
 	}
 	if tw := DesktopTwinApp(home); tw == nil || tw.Path != iso.config3p || tw.Dir != iso.dir3p || !tw.Detected() {
 		t.Errorf("the twin's app %+v, want %s, here", tw, iso.config3p)
+	}
+	// a server the Library gives Claude Desktop later is in the user's own
+	// file: Sync leaves the twin as it is
+	twin, _ := os.ReadFile(iso.config3p)
+	if err := edit.SetJSON(usual.config, edit.KV{Path: "mcpServers.lib", Value: map[string]any{"command": "lib"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(iso.config3p); string(b) != string(twin) {
+		t.Fatalf("Sync gave the twin the user's Desktop's server:\n%s", b)
+	}
+	if err := edit.DelJSON(usual.config, "mcpServers.lib"); err != nil {
+		t.Fatal(err)
 	}
 	// off magpie and on again, while isolated: only Claude-Magpie-3p
 	if err := a.Field("provider").Set(""); err != nil {
@@ -493,5 +513,196 @@ func TestClaudeMagpieCodeTabRowIsOnThroughIt(t *testing.T) {
 	}
 	if got := rows(); got["claude#magpie-desktop"] {
 		t.Fatalf("Claude Magpie off: %v", got)
+	}
+}
+
+// Claude Magpie runs Desktop from a copy of Claude.app of its own
+// (desktopiso.Copy), so that the user's Claude.app opens beside it
+// (baranwang on X). Its Restart finds it running there, and Claude.app,
+// what the app is made from, is never that copy, which Spotlight may list.
+// An app an older magpie made, which ran Desktop from Claude.app, is made
+// again as magpie starts serving; a current one is left alone.
+func TestClaudeMagpieRunsFromItsCopy(t *testing.T) {
+	realApp := desktopClaudeApp
+	home, _, iso, on := isolatedSandbox(t)
+	*on = true
+	wasMac, wasFolders, wasRunning, wasSpot := restartOnMac, appFolders, running, spotlightApps
+	t.Cleanup(func() { restartOnMac, appFolders, running, spotlightApps = wasMac, wasFolders, wasRunning, wasSpot })
+	apps := filepath.Join(home, "Applications")
+	own := macApp(t, apps, "Claude.app", claudeDesktopApp.id, "Claude")
+	p := desktopiso.Path(home)
+	if _, err := desktopIsoAdd(home, own, iso.dir3p, ""); err != nil {
+		t.Fatal(err)
+	}
+	twin := macApp(t, filepath.Dir(desktopiso.Copy(home)), "Claude.app", claudeDesktopApp.id, "Claude")
+	restartOnMac = true
+	appFolders = func() []string { return []string{apps} }
+	spotlightApps = func(string) []string { return []string{twin, own} }
+	if got := realApp(); got != own {
+		t.Fatalf("Claude.app is %q, want %q", got, own)
+	}
+	// Spotlight doesn't list a bundle inside another one
+	spotlightApps = func(string) []string { return []string{own} }
+	var pats []string
+	running = func(pat string) []runningProc {
+		pats = append(pats, pat)
+		cmd := twin + "/Contents/MacOS/Claude --user-data-dir=" + iso.dir3p
+		if regexp.MustCompile(pat).MatchString(cmd) {
+			return []runningProc{{time.Hour, cmd}}
+		}
+		return nil
+	}
+	c, ok := findRestartable(restartApps["claude-desktop"])
+	if !ok || c.bundle != twin || c.exe != twin+"/Contents/MacOS/Claude" {
+		t.Fatalf("found %+v %v, want the copy (asked %q)", c, ok, pats)
+	}
+
+	script := filepath.Join(p, "Contents", "MacOS", "claude-magpie")
+	os.MkdirAll(filepath.Dir(script), 0o755)
+	os.WriteFile(script, []byte("#!/bin/sh\n# made by magpie (#5671).\nexec \"$app/Contents/MacOS/$exe\"\n"), 0o755)
+	_, _, _, made := isolatedFakes(t, home)
+	KeepClaudeMagpieCurrent(context.Background())
+	if len(*made) != 1 {
+		t.Fatalf("an app an older magpie made was made again %d times, want 1", len(*made))
+	}
+	os.WriteFile(script, []byte(desktopiso.Script(own, "Claude", iso.dir3p, "")), 0o755)
+	KeepClaudeMagpieCurrent(context.Background())
+	if len(*made) != 1 {
+		t.Fatal("a current app was made again")
+	}
+}
+
+// Claude Magpie goes with the user's Disconnect (Armitage on Discord:
+// "Claude Magpie是什么，如何从Spotlight中删除"): off magpie it is a Desktop
+// on no gateway, and it stayed in Applications, Spotlight and Launchpad.
+// A pause's or a quit's Disconnect, which connects again after, keeps it.
+// Its chats in Claude-Magpie-3p stay, and nothing of the user's own
+// Desktop is put on magpie.
+func TestClaudeMagpieGoesWithDisconnect(t *testing.T) {
+	home, usual, iso, on := isolatedSandbox(t)
+	desktopWrite(t, usual.config, `{"mcpServers":{"fs":{"command":"npx"}}}`)
+	before := desktopTree(t, usual)
+	if _, err := SetDesktopIsolated(home, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := claudeDesktop(home).Field("provider").Set("magpie"); err != nil {
+		t.Fatal(err)
+	}
+	if !desktopWired(iso) || desktopiso.Here(home) == "" {
+		t.Fatal("not on with its app")
+	}
+
+	// a pause or a quit
+	if err := claudeDesktop(home).Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	if desktopiso.Here(home) == "" || !*on {
+		t.Fatalf("a plain Disconnect took the app: here %q, on %v", desktopiso.Here(home), *on)
+	}
+	if err := claudeDesktop(home).Field("provider").Set("magpie"); err != nil {
+		t.Fatal(err)
+	}
+
+	a := claudeDesktop(home)
+	if err := a.Leave(); err != nil {
+		t.Fatal(err)
+	}
+	if p := desktopiso.Path(home); !errorsIsNotExist(p) {
+		t.Fatalf("%s still there", p)
+	}
+	if *on {
+		t.Fatal("the Separate app still on")
+	}
+	if desktopWired(iso) || desktopWired(usual) {
+		t.Fatalf("wired after: isolated %v, the user's own %v", desktopWired(iso), desktopWired(usual))
+	}
+	if after := desktopTree(t, usual); !reflect.DeepEqual(after, before) {
+		t.Fatalf("the user's own Desktop:\n%v\nwas:\n%v", after, before)
+	}
+	if !isDir(iso.dir3p) {
+		t.Fatal("its chats' folder went too")
+	}
+	if a.Notice() != noticeClaudedesktopIsolatedGone.String() {
+		t.Fatalf("notice %q", a.Notice())
+	}
+	// and again, with nothing left: no error
+	if err := claudeDesktop(home).Leave(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// One Desktop running from its copy that won't quit keeps the app and the
+// Separate app on, its switch there to try again, rather than an app
+// magpie no longer knows of.
+func TestClaudeMagpieLeaveKeepsItOnWhenStuck(t *testing.T) {
+	home, _, _, on := isolatedSandbox(t)
+	if _, err := SetDesktopIsolated(home, true); err != nil {
+		t.Fatal(err)
+	}
+	old := desktopIsoRemove
+	desktopIsoRemove = func(string) (string, error) { return "", errors.New("Claude Magpie is still running") }
+	t.Cleanup(func() { desktopIsoRemove = old })
+	if err := desktopTwinLeave(home); err == nil {
+		t.Fatal("no error")
+	}
+	if !*on || desktopiso.Here(home) == "" {
+		t.Fatalf("on %v, here %q", *on, desktopiso.Here(home))
+	}
+}
+
+func errorsIsNotExist(p string) bool {
+	_, err := os.Stat(p)
+	return errors.Is(err, os.ErrNotExist)
+}
+
+// Armitage on Discord: after a while Claude Magpie quit, started again and
+// showed Desktop's "Get Started". The copy of Claude.app it runs from
+// installed an update of its own through Squirrel, whose relaunch drops
+// --user-data-dir, so Desktop came back on the user's own folder. Claude
+// Magpie's profile turns Desktop's updater off (disableAutoUpdates), once,
+// on the switch and for a twin made before from Sync; the user's own
+// Desktop's profile gets nothing, and the user's own value stays theirs.
+func TestClaudeMagpieBlocksDesktopUpdates(t *testing.T) {
+	home, usual, iso, _ := isolatedSandbox(t)
+	a := claudeDesktop(home)
+	if err := a.Field("provider").Set("magpie"); err != nil {
+		t.Fatal(err)
+	}
+	if _, has := desktopJSON(t, usual.prof)["disableAutoUpdates"]; has {
+		t.Fatal("the user's own Desktop on magpie: updates blocked")
+	}
+	if _, err := SetDesktopIsolated(home, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := desktopJSON(t, iso.prof)["disableAutoUpdates"]; got != true {
+		t.Fatalf("Claude Magpie: disableAutoUpdates %v", got)
+	}
+
+	// a Claude Magpie made before this change: none, no mark
+	prof := desktopJSON(t, iso.prof)
+	delete(prof, "disableAutoUpdates")
+	b, _ := json.Marshal(prof)
+	desktopWrite(t, iso.prof, string(b))
+	forget(desktopNoUpd + iso.key)
+	if err := claudeDesktop(home).Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if got := desktopJSON(t, iso.prof)["disableAutoUpdates"]; got != true {
+		t.Fatalf("Sync: disableAutoUpdates %v", got)
+	}
+
+	// the user's own false, seen first: kept
+	if err := edit.SetJSON(iso.prof, edit.KV{Path: "disableAutoUpdates", Value: false}); err != nil {
+		t.Fatal(err)
+	}
+	forget(desktopNoUpd + iso.key)
+	if err := claudeDesktop(home).Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if got := desktopJSON(t, iso.prof)["disableAutoUpdates"]; got != false {
+		t.Fatalf("the user's disableAutoUpdates: %v", got)
+	}
+	if b, _ := os.ReadFile(usual.prof); strings.Contains(string(b), "disableAutoUpdates") {
+		t.Fatalf("the user's own Desktop's profile written: %s", b)
 	}
 }

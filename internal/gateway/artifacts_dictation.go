@@ -9,7 +9,6 @@ import (
 	"net/textproto"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/yetone/magpie/internal/artifact"
 	"github.com/yetone/magpie/internal/catalog"
@@ -32,7 +31,7 @@ var artifactDictationPieces = newMinuteLimit(artifactDictationMost)
 // with the file name the vendor reads the format from.
 var artifactAudioTypes = map[string]string{"audio/webm": "speech.webm", "audio/ogg": "speech.ogg", "audio/mp4": "speech.mp4", "audio/wav": "speech.wav"}
 
-var dictationLang = lazyre.New(`^[a-z]{2}(-[A-Za-z]{2})?$`)
+var dictationLang = lazyre.New(`^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8}){0,4}$`)
 
 // artifactDictation is POST <page>/_api/dictation: a piece of recording
 // as the body (its Content-Type a browser recording's), the shell's token
@@ -42,8 +41,8 @@ func (s *Server) artifactDictation(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
-	if !local(r) || !loopbackHost(r.Host) {
-		artifactAPIError(w, http.StatusForbidden, "unavailable", "an artifact takes dictation in a browser on this computer, at "+URL())
+	if !artifactViewerOK(r) {
+		artifactAPIError(w, http.StatusForbidden, "unavailable", "an artifact takes dictation in "+artifactViewerWhere())
 		return
 	}
 	id, n, ok := ArtifactRef(r.PathValue("ref"))
@@ -87,19 +86,17 @@ func (s *Server) artifactDictation(w http.ResponseWriter, r *http.Request) {
 		artifactAPIError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("a piece of dictation is 1 byte to %d MiB", artifactDictationAudio>>20))
 		return
 	}
-	model := FirstServing(catalog.ServesTranscription)
-	if model == "" {
-		artifactAPIError(w, http.StatusServiceUnavailable, "unavailable", "dictation needs a speech-to-text model (whisper, gpt-4o-transcribe…): add a provider that serves one in magpie")
+	if AudioModel(catalog.ServesTranscription) == "" {
+		artifactAPIError(w, http.StatusServiceUnavailable, "unavailable", audioUnset(catalog.ServesTranscription, "dictation needs a speech-to-text model (whisper-large-v3, gpt-transcribe…): add a provider that serves one in magpie"))
 		return
 	}
-	if !artifactDictationPieces.allow(a.ID, time.Now()) {
+	if !artifactDictationPieces.allow(a.ID) {
 		h.Set("Retry-After", "10")
 		artifactAPIError(w, http.StatusTooManyRequests, "rate_limited", fmt.Sprintf("a page takes at most %d pieces of dictation a minute", artifactDictationMost))
 		return
 	}
 	var form bytes.Buffer
 	mw := multipart.NewWriter(&form)
-	mw.WriteField("model", model)
 	mw.WriteField("response_format", "json")
 	if lang != "" {
 		base, _, _ := strings.Cut(lang, "-") // ISO-639-1, as OpenAI's language takes it

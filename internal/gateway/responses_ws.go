@@ -63,11 +63,12 @@ func wantsSocket(r *http.Request) bool {
 }
 
 // socketEntry is where a request reaches the gateway (Front, Handler): a
-// socket's turns are sent through it again, as they arrived.
+// socket's turns are sent through it again, as they arrived, and so are
+// the steps of a Skydive session (skydive_models.go).
 func socketEntry(next http.Handler) http.Handler {
 	var self http.Handler
 	self = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if wantsSocket(r) && r.Context().Value(socketOriginKey{}) == nil {
+		if (wantsSocket(r) || offersSkydive(r)) && r.Context().Value(socketOriginKey{}) == nil {
 			o := &socketOrigin{ctx: r.Context(), req: r.Clone(r.Context()), via: self}
 			r = r.WithContext(context.WithValue(r.Context(), socketOriginKey{}, o))
 		}
@@ -166,7 +167,8 @@ type responsesSocket struct {
 	path string
 	c    *websocket.Conn
 	ctx  context.Context
-	live context.Context // the socket's, for writes (send)
+	live context.Context    // the socket's, for writes (send)
+	gone context.CancelFunc // ends live and every turn's context
 
 	writeMu sync.Mutex
 	turns   []heldTurn // the newest last
@@ -181,6 +183,9 @@ type responsesSocket struct {
 	mu      sync.Mutex
 	away    bool // the gateway is ending: close after this turn
 	turning bool
+
+	// reasoned: the upgrade said x-reasoning-included (reasoning_included.go)
+	reasoned bool
 
 	// for the log
 	frames, continued int
@@ -201,6 +206,17 @@ func (s *Server) serveResponsesSocket(w http.ResponseWriter, r *http.Request) bo
 		http.Error(w, "magpie is restarting", http.StatusServiceUnavailable)
 		return true
 	}
+	// Codex reads whether a reply's usage counts every turn's reasoning
+	// on the upgrade's reply alone, for every request on the socket: said
+	// for the conversation's last turn, as magpie said it over HTTP
+	// (reasoning_included.go); a turn that ends saying otherwise closes
+	// the socket after it
+	reasonedSaid := false
+	if fromCodex(r.Header) || agentOf(r) == "codex" {
+		if reasonedSaid = reasonedThreadSays(codexThreadOf(r.Header)); reasonedSaid {
+			w.Header().Set(reasoningIncludedHeader, "true")
+		}
+	}
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionNoContextTakeover})
 	if err != nil {
 		log.Printf("responses socket from %s: %v", PeerText(r), err)
@@ -212,7 +228,7 @@ func (s *Server) serveResponsesSocket(w http.ResponseWriter, r *http.Request) bo
 		most = s.codexLimitOf()
 	}
 	c.SetReadLimit(most)
-	sock := &responsesSocket{s: s, o: o, path: r.URL.Path, c: c, ctx: o.ctx}
+	sock := &responsesSocket{s: s, o: o, path: r.URL.Path, c: c, ctx: o.ctx, reasoned: reasonedSaid}
 	if !s.sockets.add(sock) {
 		c.Close(websocket.StatusGoingAway, "magpie is restarting")
 		return true
@@ -246,7 +262,7 @@ func (rs *responsesSocket) serve() {
 	ctx, cancel := context.WithCancel(rs.ctx)
 	defer cancel()
 	defer rs.c.CloseNow()
-	rs.live = ctx
+	rs.live, rs.gone = ctx, cancel
 	in := make(chan socketMsg)
 	go func() {
 		for {
@@ -340,6 +356,9 @@ func (rs *responsesSocket) serve() {
 		rs.turning = false
 		away := rs.away
 		rs.mu.Unlock()
+		if ctx.Err() != nil {
+			return // the client is gone: a turn it queued is nobody's
+		}
 		if t.cut {
 			// the reply ended before its end: as over HTTP, Codex asks
 			// again, on a new socket, with the conversation whole
@@ -348,6 +367,13 @@ func (rs *responsesSocket) serve() {
 		}
 		if away {
 			rs.c.Close(websocket.StatusGoingAway, "magpie is restarting")
+			return
+		}
+		if all, told := t.reasoned.said(); told && all != rs.reasoned {
+			// what the upgrade said of the usage is Codex's for the whole
+			// socket: it opens another for its next request, whose
+			// upgrade says it as it is now
+			rs.c.Close(websocket.StatusNormalClosure, "the reply's usage is counted otherwise from here")
 			return
 		}
 	}
@@ -361,13 +387,20 @@ func interruptReply(kind, id string) []byte {
 // write sends frame unless ctx, a turn's, has ended (interrupted, or the
 // client gone). The write itself is under the socket's context: one whose
 // context ends mid-write closes the socket, which an interrupt mustn't.
+// One that fails is the client gone, which the turn's context says from
+// then on, as an HTTP request's does: the socket's reader may tell it only
+// after the turn is judged, as the vendor's cut (#11238).
 func (rs *responsesSocket) write(ctx context.Context, frame []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	rs.writeMu.Lock()
 	defer rs.writeMu.Unlock()
-	return rs.c.Write(rs.live, websocket.MessageText, frame)
+	err := rs.c.Write(rs.live, websocket.MessageText, frame)
+	if err != nil {
+		rs.gone()
+	}
+	return err
 }
 
 // writeError is an error frame as Codex reads one: the HTTP status and
@@ -387,6 +420,7 @@ type socketTurnRun struct {
 	ids           []string // the response ids it gave
 	cut           bool     // its reply ended before its end
 	interruptedID string   // an explicitly accepted interrupt, not a client disconnect
+	reasoned      reasonedTurn
 }
 
 func (t *socketTurnRun) interrupt(id string) bool {
@@ -536,7 +570,9 @@ func (rs *responsesSocket) turn(ctx context.Context, t *socketTurnRun, frame []b
 		socketTurnBody(body)
 	}
 	turnID := topGet(body, "client_metadata").Get("turn_id").String()
-	req := rs.request(ctx, body)
+	// what magpie says of the turn's usage once it is answered
+	// (reasoning_included.go), held to what the upgrade said
+	req := rs.request(withReasonedTurn(ctx, &t.reasoned), body)
 	if req.Header.Get("X-Codex-Turn-State") == "" && turnID != "" && turnID == rs.stateTurn {
 		req.Header.Set("X-Codex-Turn-State", rs.turnState)
 	}
@@ -786,9 +822,10 @@ func (w *socketTurnWriter) startStream() {
 }
 
 // headerFrames say what the HTTP route says in the reply's headers, as
-// Codex reads it on a socket: the turn state and the model in
-// response.metadata, the model list's tag in codex.response.metadata,
-// and the account's windows in codex.rate_limits.
+// Codex reads it on a socket: the turn state, the model and the safety
+// buffering pair (read off any event's headers, safety_buffering_for_event
+// in codex-rs) in response.metadata, the model list's tag in
+// codex.response.metadata, and the account's windows in codex.rate_limits.
 func (w *socketTurnWriter) headerFrames() [][]byte {
 	// Codex's own events, which a typed client on the socket reads as
 	// unknown variants and gives up on (as on the HTTP route, the same
@@ -799,7 +836,8 @@ func (w *socketTurnWriter) headerFrames() [][]byte {
 	var out [][]byte
 	meta := map[string]string{}
 	if w.codex {
-		for _, k := range []string{"x-codex-turn-state", "openai-model", "x-reasoning-included"} {
+		for _, k := range []string{"x-codex-turn-state", "openai-model", "x-reasoning-included",
+			"x-codex-safety-buffering-enabled", "x-codex-safety-buffering-faster-model"} {
 			if v := w.h.Get(k); v != "" {
 				meta[k] = v
 			}

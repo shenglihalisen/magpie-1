@@ -1,9 +1,11 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
 
 	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // A model that won't go on from a conversation ending with the
@@ -86,12 +88,28 @@ func (r *Request) userLast() *Request {
 	return &q
 }
 
+// prefillBody is a relayed request body rewritten so it does not end with
+// an assistant/model turn, for Chat, Responses, and Gemini; Anthropic's
+// prefill is the client's own ask and is left as sent.
+func prefillBody(proto provider.Protocol, body []byte) ([]byte, bool) {
+	switch proto {
+	case provider.Chat:
+		return userLastBody(true, body)
+	case provider.Responses:
+		return userLastBody(false, body)
+	case provider.Gemini:
+		return geminiUserLastBody(body)
+	default:
+		return body, false
+	}
+}
+
 // userLastBody is a Chat or Responses request relayed as it is, with a
 // user turn after its last message when that is the assistant's; false
 // when it isn't.
 func userLastBody(chat bool, body []byte) ([]byte, bool) {
 	var m map[string]json.RawMessage
-	if json.Unmarshal(body, &m) != nil {
+	if decodeJSONView(body, &m) != nil {
 		return body, false
 	}
 	field := "input"
@@ -99,7 +117,7 @@ func userLastBody(chat bool, body []byte) ([]byte, bool) {
 		field = "messages"
 	}
 	var items []json.RawMessage
-	if json.Unmarshal(m[field], &items) != nil || len(items) == 0 {
+	if decodePart(m[field], &items, shareRaw) != nil || len(items) == 0 {
 		return body, false
 	}
 	var last struct {
@@ -107,7 +125,7 @@ func userLastBody(chat bool, body []byte) ([]byte, bool) {
 		Role      string            `json:"role"`
 		ToolCalls []json.RawMessage `json:"tool_calls"`
 	}
-	json.Unmarshal(items[len(items)-1], &last)
+	decodePart(items[len(items)-1], &last, shareRaw)
 	if last.Role != "assistant" || last.Type != "" && last.Type != "message" || len(last.ToolCalls) > 0 {
 		return body, false
 	}
@@ -136,18 +154,18 @@ func userLastBody(chat bool, body []byte) ([]byte, bool) {
 // no result is followed by continueText. False when the body is unchanged.
 func geminiUserLastBody(body []byte) ([]byte, bool) {
 	var m map[string]json.RawMessage
-	if json.Unmarshal(body, &m) != nil {
+	if decodeJSONView(body, &m) != nil {
 		return body, false
 	}
 	var contents []json.RawMessage
-	if json.Unmarshal(m["contents"], &contents) != nil || len(contents) == 0 {
+	if decodePart(m["contents"], &contents, shareRaw) != nil || len(contents) == 0 {
 		return body, false
 	}
 	var last struct {
 		Role  string            `json:"role"`
 		Parts []json.RawMessage `json:"parts"`
 	}
-	if json.Unmarshal(contents[len(contents)-1], &last) != nil || last.Role != "model" {
+	if decodePart(contents[len(contents)-1], &last, shareRaw) != nil || last.Role != "model" {
 		return body, false
 	}
 	type content struct {
@@ -155,16 +173,19 @@ func geminiUserLastBody(body []byte) ([]byte, bool) {
 		Parts []json.RawMessage `json:"parts"`
 	}
 	var before, results, after []json.RawMessage
+	hasRaw := func(raw json.RawMessage) bool { return len(raw) > 0 && !bytes.Equal(raw, []byte("null")) }
 	for _, raw := range last.Parts {
 		var p struct {
 			FunctionCall     json.RawMessage `json:"functionCall"`
+			FunctionCallS    json.RawMessage `json:"function_call"`
 			FunctionResponse json.RawMessage `json:"functionResponse"`
+			FunctionRespS    json.RawMessage `json:"function_response"`
 		}
-		json.Unmarshal(raw, &p)
+		decodePart(raw, &p, shareRaw)
 		switch {
-		case p.FunctionCall != nil:
+		case hasRaw(p.FunctionCall) || hasRaw(p.FunctionCallS):
 			return body, false // the model's call, answered next
-		case p.FunctionResponse != nil:
+		case hasRaw(p.FunctionResponse) || hasRaw(p.FunctionRespS):
 			results = append(results, raw)
 		case len(results) == 0:
 			before = append(before, raw)

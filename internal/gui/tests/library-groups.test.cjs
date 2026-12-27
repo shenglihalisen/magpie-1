@@ -20,14 +20,15 @@ const lib = {
   servers: Array.from({ length: 30 }, (_, i) => ({ name: `server-${i + 1}`, transport: "stdio", command: "npx", args: ["fs-mcp"], agents: ["codex"] })),
 };
 
-function server(lang) {
+// read: what the library's answer waits for
+function server(lang, read) {
   return async (route) => {
     const url = new URL(route.request().url());
     const json = (data) => route.fulfill({ json: data });
     if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:${JSON.stringify(lang)},theme:"light",web:false};` });
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: { lang, theme: "light" } });
-    if (url.pathname === "/api/library") return json(lib);
+    if (url.pathname === "/api/library") { await read; return json(lib); }
     if (url.pathname === "/api/plugins") return json({ plugins: [] });
     if (url.pathname === "/api/usage/quotas") return json([]);
     if (url.pathname === "/api/groups") return json({ groups: [] });
@@ -42,8 +43,8 @@ function server(lang) {
 
 const names = {
   en: ["Every agent", "One agent", "magpie"],
-  zh: ["所有智能体", "特定智能体", "magpie"],
-  "zh-TW": ["所有智慧體", "特定智慧體", "magpie"],
+  zh: ["所有 Agent", "特定 Agent", "magpie"],
+  "zh-TW": ["所有 Agent", "特定 Agent", "magpie"],
   ja: ["すべてのエージェント", "特定のエージェント", "magpie"],
   de: ["Jeder Agent", "Ein Agent", "magpie"],
 };
@@ -65,11 +66,21 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       page.setDefaultNavigationTimeout(60000);
       const errors = [];
       page.on("pageerror", (e) => errors.push(e.message));
-      await page.route("**/*", server(lang));
+      const read = Promise.withResolvers();
+      await page.route("**/*", server(lang, read.promise));
       await page.goto("http://magpie.test/");
       await page.waitForSelector("#nav button.on");
       await page.locator('#nav button[data-view="library"]').click();
-      await page.locator("#side .nav-sub:not(.leaving) .nav-s").first().waitFor();
+      // the list is drawn before the library is read, and Pi's tab comes
+      // with it (client.js hasPi): the answer comes after the first list
+      // here, as on a loaded machine, and the rows are counted once the
+      // sidebar has every tab of the strip
+      await page.waitForFunction(() => document.querySelector("#side .nav-sub:not(.leaving) .nav-sl"));
+      read.resolve();
+      await page.waitForFunction(() => {
+        const tabs = [...document.querySelectorAll("#view-library .lib-tabs > button")];
+        return tabs.some((b) => b.dataset.seg === "pi") && document.querySelectorAll("#side .nav-sub:not(.leaving) .nav-s").length === tabs.length;
+      });
       return { page, context, errors };
     };
 
@@ -77,16 +88,17 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       AGENTS = [agent("codex", "Codex"), agent("pi", "Pi")];
       const { page, context, errors } = await open(lang, 1100);
       t.after(() => context.close());
-      await page.waitForFunction(() => document.querySelector("#side .nav-sub .nav-sl"));
       const rows = await order(page);
-      assert.equal(rows.length, 16, rows.join(","));
+      assert.equal(rows.length, 17, rows.join(","));
       assert.deepEqual(rows.filter((x) => x[0] === "#"), ["#" + a, "#" + b, "#" + c]);
       // the order inside each: the shared nine, then Claude's and Pi's, then magpie's
       assert.equal(rows[0], "#" + a);
       assert.equal(rows[10], "#" + b);
-      assert.equal(rows[13], "#" + c);
+      // magpie's three, context-mode after billion-context: it once had no
+      // section and stood first, over Every agent (迎风渡 on Discord)
+      assert.deepEqual(rows.slice(13), ["#" + c, "RTK", "billion-context", "context-mode"]);
       // a name is no tab: picking by keyboard skips it, the rows are still the tabs
-      assert.equal(await page.locator("#side .nav-sub .nav-s").count(), 13);
+      assert.equal(await page.locator("#side .nav-sub .nav-s").count(), 14);
       // the page's own strip is as it was: no names in it
       assert.equal(await page.locator("#view-library .lib-tabs .nav-sl").count(), 0);
       // the name is quiet: the muted ink, no left border, no ground
@@ -102,15 +114,32 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       AGENTS = [agent("codex", "Codex"), agent("pi", "Pi")];
       const { page, context } = await open("en", 1100);
       t.after(() => context.close());
-      await page.waitForFunction(() => document.querySelector("#side .nav-sub .nav-sl"));
       // Claude plugins and Pi packages hidden: "One agent" has nothing to list
       await page.evaluate(() => { for (const b of document.querySelectorAll("#view-library .lib-tabs button")) if (["plugins", "pi"].includes(b.dataset.seg)) b.hidden = true; navSubs(); });
-      await page.waitForFunction(() => !document.querySelector("#side .nav-sub .nav-s[data-of]") || document.querySelectorAll("#side .nav-sub .nav-s").length === 11);
+      await page.waitForFunction(() => document.querySelectorAll("#side .nav-sub .nav-s").length === 12);
       assert.deepEqual(await heads(page), ["Every agent", "magpie"]);
       // one section left: no names at all
-      await page.evaluate(() => { for (const b of document.querySelectorAll("#view-library .lib-tabs button")) if (["rtk", "bili"].includes(b.dataset.seg)) b.hidden = true; navSubs(); });
+      await page.evaluate(() => { for (const b of document.querySelectorAll("#view-library .lib-tabs button")) if (["rtk", "bili", "ctxmode"].includes(b.dataset.seg)) b.hidden = true; navSubs(); });
       await page.waitForFunction(() => document.querySelectorAll("#side .nav-sub .nav-s").length === 9);
       assert.deepEqual(await heads(page), []);
+    });
+
+    // a tab added to the strip with no section stands first, over every
+    // name, and one with no mark has a blank where its glyph goes: each of
+    // the strip's tabs, Pi's and omp's too, has both
+    await t.test("every tab has a section and a mark", async (st) => {
+      lib.agents = [agent("codex", "Codex"), agent("pi", "Pi"), agent("omp", "omp")];
+      st.after(() => { lib.agents = AGENTS; });
+      const { page, context } = await open("en", 1100);
+      st.after(() => context.close());
+      await page.waitForFunction(() => window.NAV_SUB_GROUPS && document.querySelector('#view-library .lib-tabs > button[data-seg="omp"]'));
+      const segs = await page.evaluate(() => [...document.querySelectorAll("#view-library .lib-tabs > button")].map((b) => b.dataset.seg));
+      assert.ok(segs.includes("ctxmode") && segs.includes("pi"), segs.join(","));
+      const bare = await page.evaluate(() => [...document.querySelectorAll("#view-library .lib-tabs > button")].map((b) => b.dataset.seg)
+        .filter((id) => !window.NAV_SUB_GROUPS.library[id] || !window.NAV_SUB_IC.library[id]));
+      assert.deepEqual(bare, []);
+      // and the list's first row is a section's name, never a tab
+      assert.equal((await order(page))[0], "#Every agent");
     });
 
     await t.test("narrow and dark", async () => {

@@ -2,7 +2,6 @@ package library
 
 import (
 	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 )
@@ -28,7 +27,12 @@ type SameNameSkill struct {
 	Path   string `json:"path"`           // its entry in the first agent's folder
 	Link   string `json:"link,omitempty"` // where it really is, when it's a link
 	Manual bool   `json:"manual,omitempty"`
-	real   string
+	// for one that differs from the library's: when it and the library's
+	// last changed (RFC 3339), and where the library's is (#9872)
+	Changed    string `json:"changed,omitempty"`
+	LibChanged string `json:"libChanged,omitempty"`
+	LibPath    string `json:"libPath,omitempty"`
+	real       string
 }
 
 // sameNameSkills are the skills the agents have of their own by the
@@ -45,7 +49,7 @@ func sameNameSkills(l *Library) []SameNameSkill {
 			continue
 		}
 		for _, s := range l.Skills {
-			p := filepath.Join(t.Skills, s.Name)
+			p := skillPath(t, s.Name)
 			if _, err := os.Lstat(p); err != nil {
 				continue
 			}
@@ -87,5 +91,6 @@ func sameNameSkills(l *Library) []SameNameSkill {
 	for _, f := range out {
 		res = append(res, *f)
 	}
+	dated(res)
 	return res
 }

@@ -28,6 +28,8 @@ func TestSyncKeepsAnAddressOnAnotherMachine(t *testing.T) {
 	writeFile(t, filepath.Join(home, ".astrbot", "data", "cmd_config.json"), astrbotConfig)
 	// QwenPaw, once it has written its agents' settings
 	qwenpawFixture(t, home)
+	// Open DeepTutor, once it has made its model catalog
+	deeptutorFixture(t, home)
 	setPort(t, 3591)
 	for _, a := range All() {
 		// Alma and Shelley are told through their running apps, and Cursor's local
@@ -37,6 +39,9 @@ func TestSyncKeepsAnAddressOnAnotherMachine(t *testing.T) {
 		}
 		var key, want string
 		for _, g := range a.Fields {
+			if g.Options == nil { // a text setting (Codex's account name)
+				continue
+			}
 			for _, o := range g.Options(a.Values()) {
 				if want == "" && (o.Ref == "fake/m1" || o.Value == magpieID) {
 					key, want = g.Key, o.Value

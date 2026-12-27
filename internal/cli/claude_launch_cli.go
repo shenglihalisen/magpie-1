@@ -2,7 +2,6 @@ package cli
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"slices"
 
@@ -11,6 +10,7 @@ import (
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/proc"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 	"github.com/yetone/magpie/internal/update"
 )
 
@@ -75,6 +75,9 @@ var claudeLetGo = func() {
 func claudeRun(args []string) error {
 	bin := claudeFind()
 	if bin == "" {
+		if claudecode.DownloadOff() {
+			return errors.New("Claude Code isn't installed: " + claudecode.Hint())
+		}
 		return errors.New("Claude Code isn't installed: install it from https://claude.com/claude-code, " + claudecode.InstallHint)
 	}
 	if self, err := os.Executable(); err == nil && sameProgram(self, bin) {

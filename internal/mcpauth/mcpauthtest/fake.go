@@ -48,6 +48,9 @@ type Fake struct {
 	// and a refresh token is given only to a sign-in that asked for
 	// offline_access, which the authorization server's metadata offers
 	OpenID bool
+	// Scopes overrides the resource's scopes when non-nil; an empty slice
+	// leaves scopes out of both the resource metadata and the 401 (#9133)
+	Scopes []string
 	// AuthMethods are the token endpoint's client authentications, as its
 	// metadata lists them (none when unset): a registration asking for
 	// another is refused (RFC 7591's invalid_client_metadata), and a client
@@ -84,6 +87,10 @@ type Fake struct {
 	// Tools are what tools/list lists, when set; the reply is otherwise
 	// the bare method's name
 	Tools []string
+	// Schema is each of Tools' inputSchema, any object when unset
+	Schema json.RawMessage
+	// SeenBody is the body of the last POST it was sent
+	SeenBody []byte
 	// OpenInitialize is a server that answers initialize and tools/list
 	// without a token and asks for one only on tools/call, as Google
 	// Workspace's and Colab's do (#7751): that 401 names metadata of the
@@ -141,7 +148,14 @@ func New(t *testing.T) *Fake {
 		if f.OpenID {
 			scopes = []string{"openid"}
 		}
-		json.NewEncoder(w).Encode(map[string]any{"resource": f.URL, "authorization_servers": []string{issuer}, "scopes_supported": scopes})
+		if f.Scopes != nil {
+			scopes = f.Scopes
+		}
+		metadata := map[string]any{"resource": f.URL, "authorization_servers": []string{issuer}}
+		if len(scopes) > 0 {
+			metadata["scopes_supported"] = scopes
+		}
+		json.NewEncoder(w).Encode(metadata)
 	})
 	// a tool's own metadata, which an OpenInitialize server's tools/call
 	// 401 names: another resource and a narrower scope than the server's
@@ -383,7 +397,7 @@ func (f *Fake) mcp(w http.ResponseWriter, r *http.Request) {
 	}
 	if !ok && !open {
 		meta := f.Server.URL + "/.well-known/oauth-protected-resource/mcp"
-		if f.OpenID {
+		if f.OpenID || f.Scopes != nil {
 			w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token", resource_metadata="`+meta+`"`)
 		} else {
 			w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token", resource_metadata="`+meta+`", scope="read write"`)
@@ -395,6 +409,9 @@ func (f *Fake) mcp(w http.ResponseWriter, r *http.Request) {
 	f.Calls = append(f.Calls, r.Method+" "+msg.Method+" "+r.Header.Get("Mcp-Session-Id"))
 	f.Seen = r.Header.Clone()
 	f.SeenQuery = r.URL.RawQuery
+	if r.Method == http.MethodPost {
+		f.SeenBody = body
+	}
 	hold := f.HoldGet
 	f.mu.Unlock()
 	switch r.Method {
@@ -432,12 +449,15 @@ func (f *Fake) mcp(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		f.mu.Lock()
-		tools := f.Tools
+		tools, schema := f.Tools, f.Schema
 		f.mu.Unlock()
+		if schema == nil {
+			schema = json.RawMessage(`{"type":"object"}`)
+		}
 		if msg.Method == "tools/list" && tools != nil {
 			var l []map[string]any
 			for _, n := range tools {
-				l = append(l, map[string]any{"name": n, "inputSchema": map[string]any{"type": "object"}})
+				l = append(l, map[string]any{"name": n, "inputSchema": schema})
 			}
 			b, _ := json.Marshal(map[string]any{"tools": l})
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":%s}`, id, b)

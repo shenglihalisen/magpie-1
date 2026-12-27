@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/tidwall/jsonc"
-	"github.com/yetone/magpie/internal/filememo"
 	"gopkg.in/yaml.v3"
 )
 
@@ -73,7 +72,7 @@ func GetYAMLList(path, keyPath string) []string {
 // YAMLText. It reads yaml.v3's whole tree, styles and comments, which the
 // other looks don't keep (loadYAML).
 func GetYAMLText(path, keyPath string) (string, bool) {
-	root, err := filememo.Read("yaml text root", path, parseYAMLRoot)
+	root, err := readKept("yaml text root", path, parseYAMLRoot)
 	if err != nil || root == nil {
 		return "", false
 	}
@@ -86,6 +85,21 @@ func GetYAMLText(path, keyPath string) (string, bool) {
 		return "", false
 	}
 	return strings.TrimSuffix(string(b), "\n"), true
+}
+
+// HasYAML says whether a key path is in a YAML file, as GetYAMLText's ok
+// says it, without writing the value out: a look for whether magpie's
+// entry is there wrote omp's whole models.yml (164 KB, 437 models) as
+// YAML again on every poll. It reads the looks' tree, which GetYAML
+// keeps for the file already: the yaml.Node tree GetYAMLText needs was
+// parsed and kept beside it for this answer alone, 3.5 MB of a live
+// heap for omp's models.yml.
+func HasYAML(path, keyPath string) bool {
+	root, err := loadYAML(path)
+	if err != nil || root == nil {
+		return false
+	}
+	return root.lookup(strings.Split(keyPath, ".")) != nil
 }
 
 // YAMLText, as a KV's value, is set as the YAML it reads as rather than as
@@ -146,7 +160,7 @@ func SetYAML(path string, kvs ...KV) error {
 		} else if err := v.Encode(kv.Value); err != nil {
 			return fmt.Errorf("%s: %w", path, err)
 		}
-		setYAML(root, strings.Split(kv.Path, "."), &v)
+		setYAML(root, tomlPathParts(kv.Path), &v)
 	}
 	return writeYAML(path, root)
 }
@@ -291,7 +305,7 @@ func JSONToYAML(src, dst string) error {
 // Unrelated duplicate keys, complex keys or invalid tags must not hide a
 // readable model setting. Writers use loadYAMLForEdit to validate the whole file.
 func loadYAML(path string) (*yamlLook, error) {
-	root, err := filememo.Read("yaml root", path, parseYAMLLook)
+	root, err := readKept("yaml root", path, parseYAMLLook)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}

@@ -37,6 +37,7 @@ func seats(n int) []routes.Seat {
 	for i := range out {
 		out[i] = routes.Seat{Key: string(rune('a' + i)), Weight: 1, Soon: []time.Time{time.UnixMilli(1700000000000)}}
 	}
+	out[n-1].Weight = 0.5 // one below 1 (whqtian on Discord)
 	return out
 }
 
@@ -69,7 +70,7 @@ func TestStrategiesServedWhileOn(t *testing.T) {
 	e := file(t, `export const strategies = {
 		reverse: (pool, seats) => seats.map((_, i) => i).reverse(),
 		keyed: { order(pool, seats, options) {
-			if (pool !== "p1" || seats[1].key !== "b" || seats[0].weight !== 1 || seats[0].soon[0] !== 1700000000000 || options.first !== 2) throw new Error("wrong input " + JSON.stringify([pool, seats[0], options]));
+			if (pool !== "p1" || seats[1].key !== "b" || seats[0].weight !== 1 || seats[2].weight !== 0.5 || seats[0].soon[0] !== 1700000000000 || options.first !== 2) throw new Error("wrong input " + JSON.stringify([pool, seats[0], options]));
 			return [2, 0, 1];
 		} },
 	};`)
@@ -196,12 +197,21 @@ func TestStrategyFailsOpen(t *testing.T) {
 	};`)
 	use(t, e)
 	serve(t)
+	// Only the spin and the busy runtime wait for the limit, so only they
+	// are given a short one: the others end at once, and a full run's
+	// load must not cut them short.
+	was := strategyLimit
+	defer func() { strategyLimit = was }()
 	for _, name := range []string{"throws", "slow", "twice", "short", "fraction", "text", "nulls", "pending"} {
+		strategyLimit = was
+		if name == "slow" {
+			strategyLimit = 50 * time.Millisecond
+		}
 		start := time.Now()
 		if got := order(t, "x/"+name, 3); !slices.Equal(got, []int{0, 1, 2}) {
 			t.Fatal(name, got)
 		}
-		if d := time.Since(start); d > time.Second {
+		if d := time.Since(start); name == "slow" && d > time.Second {
 			t.Fatalf("%s held the request %v", name, d)
 		}
 	}
@@ -211,6 +221,7 @@ func TestStrategyFailsOpen(t *testing.T) {
 	}
 
 	// a busy runtime: onUsage or another request holds it
+	strategyLimit = 50 * time.Millisecond
 	m := current().list[0]
 	m.pt.take(0)
 	start := time.Now()

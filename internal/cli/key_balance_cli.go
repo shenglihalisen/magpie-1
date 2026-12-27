@@ -1,11 +1,11 @@
 package cli
 
 import (
-	"fmt"
 	"strings"
 	"time"
 
 	"github.com/yetone/magpie/internal/provider"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 const keyBalanceUsage = "magpie provider key-balance <id> [key [usd|¥cny|off] [--refill monthly[:day]|weekly[:mon…sun]|daily|off] [--expiring amount@yyyy-mm-dd|off]… [--expiring-remove [amount@]yyyy-mm-dd]…]"
@@ -180,7 +180,7 @@ func keyBalanceLine(e provider.BalanceEstimate) string {
 	}
 	left := "what is left can't be told yet: the dollar's rate in yuan isn't known"
 	if e.SpentUnknown {
-		left = "what is left can't be told yet: some synced usage couldn't be read"
+		left = "what is left can't be told yet: some usage couldn't be read"
 	} else if e.Left != nil {
 		left = "about " + money(*e.Left) + " left"
 	}

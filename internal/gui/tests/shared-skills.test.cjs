@@ -58,7 +58,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     });
     const open = async (lang, posts) => {
       const ctx = await browser.newContext({ viewport: { width: 980, height: 800 } });
-      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "found"); } catch {} });
       const page = await ctx.newPage();
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000);
@@ -93,6 +93,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(await notes.locator(".lib-src").count(), 0);
       assert.match(await notes.locator("button.action").getAttribute("title"), /Moves it into the library/);
       await orch.locator("button.action").click();
+      await page.locator(".proto-menu .pm-go").click();
       await page.waitForTimeout(300);
       assert.deepEqual(posts, [{ name: "orchestration" }]);
       assert.equal(await row(page, "orchestration").count(), 0);

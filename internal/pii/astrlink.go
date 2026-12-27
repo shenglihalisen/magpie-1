@@ -3,12 +3,15 @@ package pii
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/yetone/magpie/internal/applog"
+	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/pii/guard"
 	"github.com/yetone/magpie/internal/redact"
 )
@@ -147,12 +150,27 @@ type npuHardware interface {
 
 // guardLoad reads the model; a var for tests.
 var guardLoad = func(dir string) (spanFinder, error) {
+	npuCrashOnce.Do(func() {
+		// the last run died in the NPU's driver: it isn't used again
+		// until another version is installed
+		if applog.CrashedIn(levelzeroFrames) {
+			if err := guard.NPUCrashed(dir); err != nil {
+				log.Println("pii: noting that the NPU driver crashed:", err)
+			}
+		}
+	})
 	m, err := guard.Load(dir)
 	if err != nil {
 		return nil, err
 	}
 	return m, nil
 }
+
+// levelzeroFrames is in every frame of a trace that went through the
+// Level Zero package, its functions' names and its files' paths.
+const levelzeroFrames = "pii/guard/levelzero"
+
+var npuCrashOnce sync.Once
 
 // guardTurn is held by each request the model reads, guard.Cores() of
 // them at once. They share those cores (guard.Find takes them as it reads
@@ -171,7 +189,7 @@ var guardLoading sync.Mutex
 var guardBackend = &backend{
 	turn:     guardTurn,
 	waiting:  new(atomic.Int32),
-	cache:    newLRU(20000),
+	cache:    newLRU(foundMax),
 	disk:     new(diskState),
 	path:     func() string { return filepath.Join(guardRoot(), "found-"+guardRev[:12]+".bin") },
 	classify: guardClassify,
@@ -220,14 +238,31 @@ func guardClassifyTurn(texts []string) ([][]redact.Found, error) {
 		}
 	}
 	gsrv.mu.Lock()
-	if gsrv.gen == gen && gsrv.m != nil { // not stopped meanwhile
+	// not stopped meanwhile: gsrv.m is m (only guardUnload takes it away,
+	// and it moves gen on)
+	kept := gsrv.gen == gen && gsrv.m != nil
+	if kept {
 		if gsrv.idle != nil {
 			gsrv.idle.Stop()
 		}
 		gsrv.idle = time.AfterFunc(idleAfter, guardIdle)
 	}
 	gsrv.mu.Unlock()
+	if !kept {
+		// stopped while it read, or loaded after a stop and never kept:
+		// no one else has it (Close is once, so one guardUnload closed
+		// already is left as it is)
+		closeGuard(m)
+	}
 	return out, nil
+}
+
+// closeGuard lets go of the native program a model reads on (the NPU's
+// graph, CoreML's), which nothing else does (#9335).
+func closeGuard(m spanFinder) {
+	if c, ok := m.(interface{ Close() }); ok {
+		c.Close()
+	}
 }
 
 // guardLoaded is the model, loaded by this request unless another
@@ -285,15 +320,23 @@ func guardIdle() {
 	guardUnload()
 }
 
+// guardUnload lets the model go, and closes it after the lock: Close
+// waits for a window being read on the NPU or CoreML, which a request
+// reading it may be doing (Stop doesn't wait for turns); that request
+// reads the rest on the CPU.
 func guardUnload() {
 	gsrv.mu.Lock()
 	if gsrv.idle != nil {
 		gsrv.idle.Stop()
 		gsrv.idle = nil
 	}
+	m := gsrv.m
 	gsrv.m = nil
 	gsrv.gen++
 	gsrv.mu.Unlock()
+	if m != nil {
+		closeGuard(m)
+	}
 }
 
 // guardLabels names the model's labels as Privacy Filter does, which is
@@ -326,7 +369,7 @@ func guardHeldBack() error {
 	if gsrv.lastErr == nil || !time.Now().Before(gsrv.retryAt) {
 		return nil
 	}
-	return fmt.Errorf("%w; it is tried again in %s, and until then a request it hasn't read is held back at once. To send requests masked by the rules alone, turn the model off in Settings › Privacy",
+	return fmt.Errorf("%w; it is tried again in %s, and until then a request it hasn't read is held back at once. To send requests masked by the rules alone, turn the model off in Settings › Privacy & Security",
 		gsrv.lastErr, time.Until(gsrv.retryAt).Round(time.Second))
 }
 
@@ -410,5 +453,6 @@ func (g guardModel) Remove() error {
 	gdl.mu.Lock()
 	gdl.err = ""
 	gdl.mu.Unlock()
+	defer filememo.Again()
 	return os.RemoveAll(guardRoot())
 }

@@ -219,7 +219,17 @@ var copilotCLISecret = func(account string) string {
 	var out []byte
 	switch runtime.GOOS {
 	case "darwin":
-		out, _ = proc.Command("security", "find-generic-password", "-s", "copilot-cli", "-a", account, "-w").Output()
+		// apart from the caller, ended after keychainAsk (#9846): a read
+		// not answered is unknown, and what was read before stands
+		o, err := keychainHeld(keychainAsk, "find-generic-password", "-s", "copilot-cli", "-a", account, "-w")
+		switch {
+		case errors.Is(err, errKeychainWaiting):
+			return c.tok[account]
+		case err != nil && !keychainItemMissing(err):
+			c.at[account] = time.Now()
+			return c.tok[account]
+		}
+		out = o
 	case "linux":
 		if p, err := exec.LookPath("secret-tool"); err == nil {
 			out = []byte(copilotSecretTool(p, account))
@@ -243,7 +253,7 @@ func copilotSecretTool(path, account string) string {
 		ctx, cancel := context.WithTimeout(context.Background(), copilotSecretWait)
 		cmd := proc.CommandContext(ctx, path, "lookup", "service", "copilot-cli", attr, account)
 		cmd.WaitDelay = time.Second
-		out, _ := cmd.Output()
+		out, _ := proc.OutputOf(cmd)
 		cancel()
 		if tok := strings.TrimSpace(string(out)); tok != "" {
 			return tok

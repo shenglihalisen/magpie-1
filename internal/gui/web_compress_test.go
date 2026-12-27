@@ -52,7 +52,7 @@ func TestWebCompresses(t *testing.T) {
 		}
 		path := "/" + f
 		if f == "index.html" {
-			path, want = "/", versionedPage(want)
+			path, want = "/", servedPage(spokenPage(want, readsIn(httptest.NewRequest("GET", "/", nil))))
 		}
 		rec := get(path, browser, "")
 		if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "gzip" {
@@ -121,7 +121,8 @@ func TestVersionedFilesKept(t *testing.T) {
 		return rec
 	}
 	page := get("/").Body.String()
-	for _, f := range []string{"app.js", "plugins/routing/client.js", "i18n.js", "app.css"} {
+	// The words files are named in a language: TestPageNamesItsLanguagesWords.
+	for _, f := range []string{"app.js", "plugins/routing/client.js", "plugins.js", "app.css"} {
 		b, err := fs.ReadFile(staticFS(), f)
 		if err != nil {
 			t.Fatal(err)
@@ -163,15 +164,17 @@ func TestStaticFilesHashedOnce(t *testing.T) {
 	}
 	first, page := get("/app.js").Header().Get("ETag"), get("/").Body.String()
 	const loads = 20
+	// The least of five rounds: TotalAlloc is the whole process's, so
+	// another test's goroutine still at work lands in one round, not in
+	// all five (#8886).
 	spent := func(load func()) uint64 {
-		var before, after runtime.MemStats
-		runtime.GC()
-		runtime.ReadMemStats(&before)
-		for range loads {
-			load()
-		}
-		runtime.ReadMemStats(&after)
-		return after.TotalAlloc - before.TotalAlloc
+		return leastAlloc(func() {
+			runtime.GC()
+		}, func() {
+			for range loads {
+				load()
+			}
+		})
 	}
 	// a read of app.js at each load is loads times its size
 	if n := spent(func() {
@@ -223,20 +226,16 @@ func TestWebAPICompressesLight(t *testing.T) {
 	if got, err := io.ReadAll(zr); err != nil || !bytes.Equal(got, body) {
 		t.Fatalf("unzipped: %d bytes of %d, %v", len(got), len(body), err)
 	}
-	// each poll after a collection, as in a page left open
-	const polls = 10
+	// each poll after a collection, as in a page left open. The least of
+	// five polls: TotalAlloc is the whole process's, so another test's
+	// goroutine still at work lands in one poll, not in all five (#8886).
 	spent := func(path string) uint64 {
-		var before, after runtime.MemStats
-		var n uint64
-		for range polls {
+		return leastAlloc(func() {
 			runtime.GC()
 			runtime.GC() // a pool keeps what it held for one collection more
-			runtime.ReadMemStats(&before)
+		}, func() {
 			poll(path)
-			runtime.ReadMemStats(&after)
-			n += after.TotalAlloc - before.TotalAlloc
-		}
-		return n / polls
+		})
 	}
 	// the answer is held and copied a few times on the way (about 4x its
 	// size); a writer of the usual level adds over 1 MB to that

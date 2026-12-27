@@ -17,10 +17,13 @@ import (
 
 // A version downloaded and waiting for a restart gives way to a newer one
 // out since when a check is asked for (Settings' Check), and when a
-// restart asks (char1es_lu on X). With downloads on a click a restart
-// goes into the one waiting (TestRestartPutsInTheClickedDownload).
+// restart asks (char1es_lu on X) once the one waiting was the newest
+// stagedFor ago (KaCli on Discord: not one just in). With downloads on a
+// click a restart goes into the one waiting
+// (TestRestartPutsInTheClickedDownload).
 func TestUpdateStagedGivesWayToNewer(t *testing.T) {
 	sandboxHome(t)
+	later := holdUpdateClock(t)
 	body := []byte("new magpie")
 	sum := sha256.Sum256(body)
 	var latest atomic.Value
@@ -66,7 +69,9 @@ func TestUpdateStagedGivesWayToNewer(t *testing.T) {
 	}
 	t.Setenv("MAGPIE_UPDATE_FEED", srv.URL)
 	// 0.1.13 out: the restart's recheck leaves 0.1.11 with downloads on a
-	// click; with them automatic it takes 0.1.13, as a check asked for does
+	// click; with them automatic, 0.1.11 waiting for three days, it takes
+	// 0.1.13, as a check asked for does (under three days it is left:
+	// TestRestartGoesIntoTheReadyOne)
 	latest.Store("0.1.13")
 	downloadsOnClick(t)
 	u.recheck(true)
@@ -78,6 +83,7 @@ func TestUpdateStagedGivesWayToNewer(t *testing.T) {
 	if err := settings.Save(s); err != nil {
 		t.Fatal(err)
 	}
+	later(stagedFor)
 	u.recheck(true)
 	for u.json().State == "downloading" || u.json().State == "checking" {
 		time.Sleep(10 * time.Millisecond)
@@ -88,12 +94,14 @@ func TestUpdateStagedGivesWayToNewer(t *testing.T) {
 }
 
 // The clock's check, with a version downloaded and waiting, downloads a
-// newer one out since in its place: with downloads automatic, a version
-// magpie knows is out is downloaded at once, not when Update is clicked
-// (canlee886 on X). With downloads on a click the clock fetches nothing
-// more (iiiiiimone on X).
+// newer one out since in its place once the one waiting was the newest
+// stagedFor ago (KaCli on Discord: on a slow network, not one just in):
+// with downloads automatic, a version magpie knows is out is downloaded
+// without a click on Update (canlee886 on X). With downloads on a click
+// the clock fetches nothing more (iiiiiimone on X).
 func TestUpdateClockFetchesNewerThanWaiting(t *testing.T) {
 	sandboxHome(t)
+	later := holdUpdateClock(t)
 	body := []byte("new magpie")
 	sum := sha256.Sum256(body)
 	var latest atomic.Value
@@ -132,13 +140,28 @@ func TestUpdateClockFetchesNewerThanWaiting(t *testing.T) {
 	if j := u.json(); j.State != "ready" || j.Latest != "0.1.11" || downloads.Load() != 1 {
 		t.Fatalf("same version: %+v, %d downloads", j, downloads.Load())
 	}
-	// newer ones out, check after check: each is downloaded as it is found
+	// newer ones out, check after check: the one waiting stays a day on
+	// (fetchOpen) and under three days on (givesWay), and the newer one is
+	// downloaded in its place after
+	was := "0.1.11"
 	for i, v := range []string{"0.1.12", "0.1.13"} {
 		latest.Store(v)
+		later(update.FetchEvery)
+		u.checkByClock()
+		if j := u.json(); j.State != "ready" || j.Latest != was || downloads.Load() != int32(i+1) || u.staged == "" {
+			t.Fatalf("%s out a day on: %+v, %d downloads", v, j, downloads.Load())
+		}
+		later(stagedFor - update.FetchEvery - time.Minute)
+		u.checkByClock()
+		if j := u.json(); j.State != "ready" || j.Latest != was || downloads.Load() != int32(i+1) || u.staged == "" {
+			t.Fatalf("%s out under three days on: %+v, %d downloads", v, j, downloads.Load())
+		}
+		later(time.Minute)
 		u.checkByClock()
 		if j := u.json(); j.State != "ready" || j.Latest != v || downloads.Load() != int32(i+2) || u.staged == "" {
 			t.Fatalf("%s out: %+v, %d downloads", v, j, downloads.Load())
 		}
+		was = v
 	}
 	// downloads on a click: the clock leaves the one waiting
 	latest.Store("0.1.14")
@@ -172,22 +195,32 @@ func TestUpdateFetchDue(t *testing.T) {
 		{"downloads on a click", settings.Settings{NoAutoDownload: true}, "found", false, now, false},
 		{"never asks", settings.Settings{NoAutoUpdate: true}, "found", false, now, false},
 	} {
-		if got := fetchDue(c.s, c.state, c.retry, c.last, now); got != c.want {
+		if got := fetchDue(c.s, c.state, c.retry, true, c.last, now); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
+	}
+	// a day since the last download not out: found waits for it, and a
+	// failed download is tried again as before
+	if fetchDue(auto, "found", false, false, now, now) {
+		t.Error("found, within a day of the last download: fetched")
+	}
+	if !fetchDue(auto, "error", true, false, now.Add(-retryAfter), now) {
+		t.Error("failed half an hour ago, within a day of the last download: not tried again")
 	}
 }
 
 // A check that comes while a download is under way doesn't start a second
-// download beside it; once that one is in, the feed is asked again and a
-// newer version found then is downloaded in its place.
-func TestUpdateCheckDuringDownloadTakesNewer(t *testing.T) {
+// download beside it, nor throws it away; once that one is in, the feed is
+// asked again, and a newer version found then waits for the one just in to
+// give way (KaCli on Discord: "刚下载完一个版本就又有新版本了").
+func TestUpdateCheckDuringDownloadKeepsIt(t *testing.T) {
 	sandboxHome(t)
+	later := holdUpdateClock(t)
 	body := []byte("new magpie")
 	sum := sha256.Sum256(body)
 	var latest atomic.Value
 	latest.Store("0.1.11")
-	var downloads, inFlight, most atomic.Int32
+	var downloads, inFlight, most, feeds atomic.Int32
 	hold := make(chan struct{})
 	started := make(chan struct{}, 4)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -203,6 +236,7 @@ func TestUpdateCheckDuringDownloadTakesNewer(t *testing.T) {
 			w.Write(body)
 			return
 		}
+		feeds.Add(1)
 		json.NewEncoder(w).Encode(update.Release{Version: latest.Load().(string), Assets: map[string]update.Asset{
 			update.BinaryAsset(): {URL: "http://" + r.Host + "/asset", SHA256: hex.EncodeToString(sum[:])},
 		}})
@@ -231,20 +265,25 @@ func TestUpdateCheckDuringDownloadTakesNewer(t *testing.T) {
 	if j := u.json(); j.State != "downloading" || downloads.Load() != 1 {
 		t.Fatalf("check mid-download: %+v, %d downloads", j, downloads.Load())
 	}
+	asked := feeds.Load()
 	close(hold)
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		if j := u.json(); j.State == "ready" && j.Latest == "0.1.12" {
+		if feeds.Load() > asked && !u.asking() {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("never took 0.1.12: %+v, %d downloads", u.json(), downloads.Load())
+			t.Fatalf("never asked again: %+v, %d downloads", u.json(), downloads.Load())
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	settled(t, u)
-	if downloads.Load() != 2 || most.Load() != 1 {
-		t.Fatalf("%d downloads, %d at once", downloads.Load(), most.Load())
+	if j := settled(t, u); j.State != "ready" || j.Latest != "0.1.11" || downloads.Load() != 1 {
+		t.Fatalf("the one just in: %+v, %d downloads", j, downloads.Load())
+	}
+	later(stagedFor)
+	u.checkByClock()
+	if j := settled(t, u); j.State != "ready" || j.Latest != "0.1.12" || downloads.Load() != 2 || most.Load() != 1 {
+		t.Fatalf("three days on: %+v, %d downloads, %d at once", j, downloads.Load(), most.Load())
 	}
 }
 

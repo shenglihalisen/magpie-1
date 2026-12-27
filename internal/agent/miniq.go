@@ -83,6 +83,9 @@ const miniqProtocol = "chat_completions"
 // ok false with no error is no daemon to ask (none running, or a
 // daemon.json a daemon that didn't exit cleanly left behind).
 func miniqRPC(dir, method string, params any) (res gjson.Result, ok bool, err error) {
+	if disconnectDryRun.Load() {
+		return res, false, nil // the preview's copy has no daemon of its own
+	}
 	b, err := os.ReadFile(filepath.Join(dir, "daemon.json"))
 	if err != nil {
 		return res, false, nil
@@ -215,15 +218,17 @@ func miniqAt(at place) *Agent {
 		// none of theirs: miniQ goes back to its own default (settings.update
 		// can't take a provider out, so a running daemon keeps magpie's
 		// until it restarts, which Notice says)
-		if err := edit.DelJSON(path, "provider"); err != nil {
-			return err
-		}
-		if made {
-			if raw, err := edit.Read(path); err == nil && len(gjson.ParseBytes(raw).Map()) == 0 {
-				return edit.Remove(path)
+		return edit.Once(path, func(file string) error {
+			if err := edit.DelJSON(file, "provider"); err != nil {
+				return err
 			}
-		}
-		return nil
+			if made {
+				if raw, err := edit.Read(file); err == nil && len(gjson.ParseBytes(raw).Map()) == 0 {
+					return edit.Remove(file)
+				}
+			}
+			return nil
+		})
 	}
 	return atomic(&Agent{
 		ID: "miniq", Name: "miniQ", Icon: "miniq-color", Spelled: prefixed, NoNames: true,

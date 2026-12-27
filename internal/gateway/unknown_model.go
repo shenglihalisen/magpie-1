@@ -1,11 +1,13 @@
 package gateway
 
 import (
+	"cmp"
 	"fmt"
 	"net/http"
 	"slices"
 	"strings"
 
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -51,6 +53,90 @@ func unknownModel(r *http.Request, asked, what string) string {
 		msg += "; it has " + strings.Join(ids, ", ")
 	default:
 		msg += "; add a provider in magpie first"
+	}
+	return msg
+}
+
+// retrievalWords name each API's models in unknownRetrieval.
+var retrievalWords = map[string]string{
+	catalog.ServesEmbedding:     "embedding",
+	catalog.ServesRerank:        "rerank",
+	catalog.ServesSpeech:        "text-to-speech",
+	catalog.ServesTranscription: "transcription",
+}
+
+// noChatWords name what a routing group's member that holds no
+// conversation is (provider.NoChatGroup).
+func noChatWords(kind string) string {
+	if w := retrievalWords[kind]; w != "" {
+		return w
+	}
+	return kind // "image", "video"
+}
+
+// noChatGroupRefused is what a conversation or a token count asked of a
+// routing group with no model that chats is told: which models it has
+// instead, and what to do. No agent is offered such a group, but one may
+// be set to it since before a member left it, and it isn't unknown.
+func noChatGroupRefused(id string) (string, bool) {
+	g, kinds, rest, pick, ok := provider.NoChatGroup(id)
+	if !ok {
+		return "", false
+	}
+	words := make([]string, len(kinds))
+	for i, k := range kinds {
+		words[i] = noChatWords(k)
+	}
+	what := words[len(words)-1]
+	if n := len(words); n > 1 {
+		what = strings.Join(words[:n-1], ", ") + " and " + what
+	}
+	if pick {
+		return fmt.Sprintf("the routing group %s holds no conversation now: the model picked in it is for the %s API; pick a chat model in it on Magpie's Routing page, or another model in the agent", g.Name, what), true
+	}
+	also := ""
+	if rest {
+		also = ", and the others in it aren't served now"
+	}
+	return fmt.Sprintf("the routing group %s holds no conversation now: its %s models answer their own APIs, not a chat%s; add a chat model to it on Magpie's Routing page, or pick another model in the agent", g.Name, what, also), true
+}
+
+// unknownRetrieval is unknownModel for a model asked of kind's API on its
+// route (/v1/embeddings, /v1/rerank, the audio routes): the nearest and
+// every one of that API r may be told of (retrievalListed, as
+// /v1/models?kind= lists them), not the chat models, which that route
+// can't serve. An agent that kept a model picked before (Alma's Memory)
+// was told "did you mean custom/qwen4-max?" for an embedding model, and
+// nothing of the embedding models it could pick in its place (南京最清纯
+// on Discord).
+func unknownRetrieval(r *http.Request, asked, kind string) string {
+	word, ok := retrievalWords[kind]
+	if !ok || provider.GoneAutoGroup(asked) {
+		return unknownModel(r, asked, "")
+	}
+	ls := retrievalListed(r, kind)
+	_, held := keyListHolds(r)
+	held = held || withGatewayKey(r) && provider.GroupsBound()
+	es := make([]provider.Entry, len(ls))
+	ids := make([]string, len(ls))
+	for i := range ls {
+		l := &ls[i]
+		ids[i] = l.p.ID + "/" + l.m.ID
+		es[i] = provider.Entry{ID: ids[i], Model: l.m.ID, Name: cmp.Or(l.m.Name, l.m.ID), Provider: &l.p}
+	}
+	msg := fmt.Sprintf("magpie knows no %s model %q", word, asked)
+	if near := provider.ClosestIn(es, asked, 3); len(near) > 0 {
+		msg += "; did you mean " + strings.Join(near, ", ") + "?"
+	}
+	switch {
+	case held && len(ids) > 0:
+		msg += " Pick one in its place in the agent's settings; this gateway key may use " + strings.Join(ids, ", ")
+	case held:
+		msg += "; this gateway key may use none of magpie's " + word + " models now"
+	case len(ids) > 0:
+		msg += fmt.Sprintf(" Pick one in its place in the agent's settings, as /v1/models?kind=%s lists them: %s", kind, strings.Join(ids, ", "))
+	default:
+		msg += fmt.Sprintf("; magpie serves no %s model now: add a provider that has one, or tick one under its %s models in the provider's editor", word, word)
 	}
 	return msg
 }

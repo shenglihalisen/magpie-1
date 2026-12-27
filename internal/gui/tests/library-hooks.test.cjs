@@ -19,6 +19,9 @@
 // and grows to show all of what is written.
 // At 440px wide in en, zh, zh-TW, ja and de: no sideways scroll, and what
 // each click pressed stays where it was on the screen.
+// normalcoder_ on X: with hooks of two events or more, each row sits under
+// its event's heading and says only what the event is narrowed to; one
+// hook alone (reinject, below) says its event in full.
 // #5604 (NEKO-CwC): a session-start hook is narrowed to some starts from
 // an app menu too (At which starts); an agent that can't run it at just
 // those greys, saying why, and is left out when it is saved.
@@ -153,9 +156,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // the tab, with its count, between Skills and Subagents
         const tabs = (await v.locator(".lib-tabs button").allTextContents()).map((x) => x.trim());
         assert.deepEqual(tabs.slice(3, 11), [w("Skills"), w("Hooks") + " · 2", w("Environment variables"), w("Subagents"), w("Slash commands"), w("Rules"), w("Claude plugins"), "RTK"]);
-        // each hook says when it runs, in words, and what it runs
-        assert.equal((await row("fmt").locator(".lib-hookev").textContent()).trim(), w("After a tool runs") + " · " + w("File edits"));
-        assert.equal((await row("bark").locator(".lib-hookev").textContent()).trim(), w("When a turn ends"));
+        // each hook says when it runs, in words, and what it runs: under
+        // its event's heading (two events, library-hook-groups), only what
+        // the event is narrowed to
+        assert.deepEqual((await v.locator(".lib-hookgroup").allTextContents()).map((x) => x.trim()), [w("After a tool runs"), w("When a turn ends")]);
+        assert.equal((await row("fmt").locator(".lib-hookev").textContent()).trim(), w("File edits"));
+        assert.equal(await row("bark").locator(".lib-hookev").count(), 0);
         assert.equal((await row("bark").locator(".lib-hookcmd").textContent()).trim(), "curl -s https://api.day.app/KEY/done");
         // a description is said under the name; one without has none
         assert.equal((await row("fmt").locator(".lib-hookdesc").textContent()).trim(), LONG);
@@ -167,10 +173,20 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const wrapped = async (pg, width) => {
           const r = pg.locator("#view-library .lib-hook").filter({ has: pg.locator(".name", { hasText: /^fmt$/ }) });
           await r.waitFor();
-          const fit = await r.locator(".lib-hookdesc").evaluate((e) => ({ clipped: e.scrollWidth > e.clientWidth + 1 || e.scrollHeight > e.clientHeight + 1, lines: Math.round(e.getBoundingClientRect().height / parseFloat(getComputedStyle(e).lineHeight)) }));
-          assert.equal(fit.clipped, false, `the description is cut off at ${width}`);
-          assert(fit.lines >= 2, `the description isn't wrapped at ${width}: ${fit.lines} line`);
-          const gap = await r.evaluate((x) => Math.abs(x.firstElementChild.getBoundingClientRect().top - x.querySelector(".name").getBoundingClientRect().top));
+          // measured in one read of the page: the Library's full read draws
+          // the row again after its glance, and a row read as it is
+          // replaced has no style left, so its lines came out NaN (#8724)
+          const { clipped, lines, gap } = await pg.evaluate(() => {
+            const x = [...document.querySelectorAll("#view-library .lib-hook")].find((y) => y.querySelector(".name")?.textContent.trim() === "fmt");
+            const e = x.querySelector(".lib-hookdesc");
+            return {
+              clipped: e.scrollWidth > e.clientWidth + 1 || e.scrollHeight > e.clientHeight + 1,
+              lines: Math.round(e.getBoundingClientRect().height / parseFloat(getComputedStyle(e).lineHeight)),
+              gap: Math.abs(x.firstElementChild.getBoundingClientRect().top - x.querySelector(".name").getBoundingClientRect().top),
+            };
+          });
+          assert.equal(clipped, false, `the description is cut off at ${width}`);
+          assert(lines >= 2, `the description isn't wrapped at ${width}: ${lines} line`);
           assert(gap < 12, `the name is ${Math.round(gap)}px off its glyph at ${width}`);
         };
         await wrapped(page, 440);
@@ -268,7 +284,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.deepEqual(posts.shift(), { what: "hooks/save", body: { old: "", hook: { name: "notify", description: "跑完命令就说一声", event: "after-tool", matcher: "shell", command: "say done", timeout: 30, agents: ["claude", "codex"] } } });
         await row("notify").waitFor();
         assert.equal((await row("notify").locator(".lib-hookdesc").textContent()).trim(), "跑完命令就说一声");
-        assert.equal((await row("notify").locator(".lib-hookev").textContent()).trim(), w("After a tool runs") + " · " + w("Shell commands"));
+        assert.equal((await row("notify").locator(".lib-hookev").textContent()).trim(), w("Shell commands"));
 
         // Select: the bar's chips turn the ones picked on for an agent
         const head = v.locator(".row-head.lib-hookhead");

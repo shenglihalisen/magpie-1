@@ -28,6 +28,7 @@ type site struct {
 	mu     sync.Mutex
 	items  map[string]map[string]any // by id: kind, title, public, version, token, item
 	asked  []string                  // "METHOD path"
+	sorts  []string                  // each list's sort
 	bodies map[string][]byte         // last body by "METHOD path"
 	next   int
 }
@@ -48,6 +49,9 @@ func (s *site) serve(w http.ResponseWriter, r *http.Request) {
 	key := r.Method + " " + r.URL.Path
 	s.asked = append(s.asked, key)
 	s.bodies[key] = b
+	if r.URL.Query().Has("sort") {
+		s.sorts = append(s.sorts, r.URL.Query().Get("sort"))
+	}
 	send := func(code int, v any) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
@@ -210,6 +214,59 @@ func TestPublishInstructions(t *testing.T) {
 	in := it["instructions"].(map[string]any)
 	if it["magpie"] != "instructions" || in["name"] != "Work" || in["text"] != "# Work\nUse Go." {
 		t.Fatalf("sent %v", it)
+	}
+	if _, has := in["subs"]; has {
+		t.Fatalf("set without sub-rules sent subs: %v", in["subs"])
+	}
+}
+
+// #10981: a set's sub-rules leave in their order with their text, and a
+// secret in any sub-rule refuses the share before anything goes.
+func TestPublishInstructionsWithSubs(t *testing.T) {
+	fresh(t)
+	s := newSite(t)
+	id, _, err := library.AddSet("Pack", "# Pack\nSee [testing](guides/testing.md) and [style](style.md).")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = library.SaveInstructions(library.InstructionsChange{Remove: id}) })
+	for _, sub := range []struct{ name, text string }{
+		{"guides/testing.md", "Run go test -race."},
+		{"style.md", "Keep functions short."},
+		{"notes.md", ""},
+	} {
+		if _, err := library.SaveInstructions(library.InstructionsChange{SubAdd: &library.SubChange{Set: id, Name: sub.name, Text: sub.text}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Publish(context.Background(), Instructions, id, Meta{Title: "Pack", Public: true}); err != nil {
+		t.Fatal(err)
+	}
+	it := s.body(t, "POST /api/library/instructions")["item"].(map[string]any)
+	in := it["instructions"].(map[string]any)
+	rawSubs, ok := in["subs"].([]any)
+	if !ok || len(rawSubs) != 3 {
+		t.Fatalf("sent subs = %#v, want 3 ordered sub-rules", in["subs"])
+	}
+	want := []struct{ name, text string }{
+		{"guides/testing.md", "Run go test -race."},
+		{"style.md", "Keep functions short."},
+		{"notes.md", ""},
+	}
+	for i, w := range want {
+		got, _ := rawSubs[i].(map[string]any)
+		if got["name"] != w.name || got["text"] != w.text {
+			t.Errorf("sub[%d] = %#v, want %+v", i, got, w)
+		}
+	}
+
+	// A secret hidden inside a sub-rule must block Public and Publish too.
+	secText := "Use GITHUB_TOKEN ghp_" + "0123456789abcdefghijABCDEFGHIJ0123"
+	if _, err := library.SaveInstructions(library.InstructionsChange{SubTexts: map[string]map[string]*string{id: {"style.md": &secText}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Public(Instructions, id); !errors.Is(err, ErrSecret) {
+		t.Fatalf("Public with secret in sub-rule = %v, want ErrSecret", err)
 	}
 }
 
@@ -384,5 +441,22 @@ func TestLinkID(t *testing.T) {
 		if got := k + " " + id; got != want {
 			t.Errorf("LinkID(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// The market asks for each sort the site knows (top, hot, liked, new),
+// and for top in place of any other.
+func TestListAsksTheSortsTheSiteKnows(t *testing.T) {
+	fresh(t)
+	s := newSite(t)
+	for _, sort := range []string{"top", "hot", "liked", "new", "", "nope"} {
+		if _, err := List(context.Background(), Instructions, sort, "", 0); err != nil {
+			t.Fatalf("%q: %v", sort, err)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if want := []string{"top", "hot", "liked", "new", "top", "top"}; !slices.Equal(s.sorts, want) {
+		t.Fatalf("asked %v, want %v", s.sorts, want)
 	}
 }

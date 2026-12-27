@@ -1,7 +1,7 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
 // The tray panel's Usage tab (the window's Requests, made small): what the
 // requests of a period add up to — four totals, a small chart of them by the
-// hour or day, and who they were of, seven at most — for today, seven or thirty
+// hour or day, and who they were of, each in its row — for today, seven or thirty
 // days, over one provider when one is picked (the chart then tells its models
 // apart); a click on a provider in the ranking, or the picker beside the
 // period, switches to it; the metric can be tokens, cost or requests. Open
@@ -15,7 +15,7 @@ const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
 
-const assets = path.resolve(__dirname, "../assets");
+const assets = path.resolve(process.env.MAGPIE_ASSETS || path.join(__dirname, "../assets"));
 const midnight = new Date();
 midnight.setHours(0, 0, 0, 0);
 
@@ -152,9 +152,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await p.locator("#panelUsage .pu-tot").waitFor();
       assert(await p.locator("#panelUsage").isVisible());
       assert.equal(await p.locator("#panelUsage > .usage-note").textContent(), lang === "zh" ? "统计经过与不经过 magpie 的调用；本地拒绝的请求不计入汇总。" : "Calls through magpie or not; local rejections excluded from totals.");
-      // read again on asking (#546), and as the panel is opened again
-      const refresh = p.locator("#panelUsage .pu-again");
-      assert.equal(await refresh.getAttribute("aria-label"), lang === "zh" ? "立即刷新" : "Refresh now");
+      // read again on asking (#546), and as the panel is opened again: the
+      // header's refresh asks, the tab has none of its own beside it
+      // (Guanran928 on X: two refreshes, one job)
+      assert.equal(await p.locator("#panelUsage button.icon").count(), 0, "one refresh, the header's");
+      const refresh = p.locator("#sync");
+      assert.equal(await refresh.getAttribute("aria-label"), lang === "zh" ? "立即重新读取请求" : "Read the requests again now");
       let n = asked.length;
       await refresh.click();
       for (let i = 0; i < 60 && asked.length === n; i++) await new Promise((r) => setTimeout(r, 40));
@@ -388,7 +391,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const narrow = await p.locator("#panelUsage .led-chart svg").boundingBox(), card = await p.locator("#panelUsage .pu-card").boundingBox();
       assert(narrow.x + narrow.width <= card.x + card.width + 1, "the chart fits at 320");
       // nothing is cut off at the panel's edge: every control of the bar is whole, and the totals two to a row
-      const edge = await p.evaluate(() => [...document.querySelectorAll("#panelUsage .pu-bar > *")].filter((e) => e.getBoundingClientRect().right > innerWidth - 4).length);
+      const edge = await p.evaluate(() => [...document.querySelectorAll("#panelUsage :is(.pu-bar, .pu-tools) > *")].filter((e) => e.getBoundingClientRect().right > innerWidth - 4).length);
       assert.equal(edge, 0, "a control of the bar runs out of the panel");
       assert.equal(await p.locator("#panelUsage .pu-tot").evaluate((k) => getComputedStyle(k).gridTemplateColumns.split(" ").length), 2, "two totals to a row when narrow");
 
@@ -433,16 +436,17 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await settled(asked, (q) => q.get("provider") === "relay" && q.get("agent") === "codex");
       assert.equal(await w2.locator("#usageTab .opt.on").textContent(), lang === "zh" ? "请求" : "Requests");
       assert(!/provider=|tab=/.test(w2.url()), "the address is clean: " + w2.url());
-      // Every distinct chart color has a named legend row, with the rest grouped.
+      // Every distinct chart color has a named legend row, and the ones past
+      // them a row each in the chart's grey (connor_yang on Discord).
       const ranked = await p.evaluate(() => {
         const rows = Array.from({length:9}, (_,i) => ({id:"p"+i,name:"Provider "+i,calls:9-i,input:(9-i)*100,output:0,cache_read:0,cache_write:0,cost:0}));
         const rank = document.createElement("div");
         drawLedRank(rank,{by:{provider:rows}},"provider","tokens","",()=>{},true);
         return {names:[...rank.querySelectorAll(".rk-nm")].map(x=>x.textContent), colors:[...rank.querySelectorAll(".rk-sw")].map(x=>x.style.background)};
       });
-      assert.deepEqual(ranked.names.slice(0,7),Array.from({length:7},(_,i)=>"Provider "+i));
-      assert.equal(ranked.names.length,8);
+      assert.deepEqual(ranked.names,Array.from({length:9},(_,i)=>"Provider "+i));
       assert.equal(new Set(ranked.colors.slice(0,7)).size,7);
+      assert.deepEqual(ranked.colors.slice(7),["var(--faint)","var(--faint)"]);
       assert.deepEqual(errors, []);
     });
   }

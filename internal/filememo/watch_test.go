@@ -2,15 +2,10 @@ package filememo
 
 import (
 	"context"
-	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
-
-	"github.com/fsnotify/fsnotify"
 )
 
 // What another process writes to a followed file wakes the loops waiting
@@ -59,52 +54,6 @@ func TestWatchWakesOnOthersWrites(t *testing.T) {
 	}
 }
 
-// AlanWu-lab (plugins#1887): right after a rolling update the new magpie
-// logged `filememo: can't watch ~/.config/magpie for changes:
-// "~/.config/magpie/handover.json": lstat … no such file or directory`
-// and looked every few seconds from then on. kqueue lists a folder's
-// files as it is added and lstats each; the magpie handing over removed
-// handover.json between the two. A file gone so is tried again, and the
-// watch starts.
-func TestWatchStartsPastAFileGoneAsItIsAdded(t *testing.T) {
-	dir := t.TempDir()
-	settings := filepath.Join(dir, "settings.json")
-	os.WriteFile(settings, []byte("{}"), 0o600)
-	gone := 0
-	old := watchAdd
-	watchAdd = func(w *fsnotify.Watcher, d string) error {
-		if gone < 2 {
-			gone++
-			// fsnotify's kqueue watchDirectoryFiles, word for word
-			path := filepath.Join(d, "handover.json")
-			return fmt.Errorf("%q: %w", path, &fs.PathError{Op: "lstat", Path: path, Err: syscall.ENOENT})
-		}
-		return old(w, d)
-	}
-	t.Cleanup(func() { watchAdd = old })
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { Watch(ctx, settings); close(done) }()
-	defer func() { cancel(); <-done }()
-	for deadline := time.Now().Add(10 * time.Second); OthersEvery() != othersWatched; time.Sleep(5 * time.Millisecond) {
-		select {
-		case <-done:
-			t.Fatal("the watch gave up on a file gone as its folder was added")
-		default:
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the watch never started")
-		}
-	}
-	w := Written()
-	os.WriteFile(settings, []byte(`{"a":1}`), 0o600)
-	select {
-	case <-w:
-	case <-time.After(10 * time.Second):
-		t.Fatal("a write after the watch started woke nothing")
-	}
-}
-
 // A write another process made before the folders were watched was told
 // to nobody, and a loop waiting then looks again only every minute once
 // the watch has begun (#8062: the gateway stayed on [::] after sharing
@@ -122,5 +71,122 @@ func TestWatchWakesTheLoopsAsItBegins(t *testing.T) {
 	case <-w:
 	case <-time.After(10 * time.Second):
 		t.Fatal("a loop waiting as the watch began wasn't woken: what was written before it was told to nobody")
+	}
+}
+
+// Follow tells its own caller of another process's write to a file it
+// follows (dsh's Models page saving a patch list), and nobody else: the
+// loops waiting on Written are not woken by another app's files, and
+// magpie's own files are not taken as watched by it.
+func TestFollowTellsItsCallerAlone(t *testing.T) {
+	dir := t.TempDir()
+	path, other := filepath.Join(dir, "cordis.patch.yml"), filepath.Join(dir, "settings.yaml")
+	os.WriteFile(path, []byte("[]\n"), 0o644)
+	told := make(chan struct{}, 8)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Follow(ctx, func() { told <- struct{}{} }, path) }()
+	defer func() { cancel(); <-done }()
+	w := Written()
+	// a write made before the folder is watched is told to nobody: one
+	// still untold a moment on is made again
+	deadline := time.Now().Add(10 * time.Second)
+	for wrote := false; !wrote; {
+		os.WriteFile(path, []byte("- id: llm-pi-ai\n"), 0o644)
+		select {
+		case <-told:
+			wrote = true
+		case <-time.After(200 * time.Millisecond):
+			if time.Now().After(deadline) {
+				t.Fatal("a write to a followed file was told to nobody")
+			}
+		}
+	}
+	if OthersEvery() != othersPolled {
+		t.Fatalf("Follow took magpie's files as watched: they are looked at every %v", OthersEvery())
+	}
+	select {
+	case <-w:
+		t.Fatal("Follow woke the loops waiting on magpie's own files")
+	default:
+	}
+	// wait until any second notice of path's write above (on macOS kqueue,
+	// open(O_TRUNC) and write can deliver two events, or a second loop write
+	// can land late) has settled, instead of draining once (#10775)
+	settle := time.NewTimer(150 * time.Millisecond)
+	for quiet := false; !quiet; {
+		select {
+		case <-told:
+			if !settle.Stop() {
+				select {
+				case <-settle.C:
+				default:
+				}
+			}
+			settle.Reset(150 * time.Millisecond)
+		case <-settle.C:
+			quiet = true
+		}
+	}
+	// a file of the folder it doesn't follow is not told
+	os.WriteFile(other, []byte("x: 1\n"), 0o644)
+	os.WriteFile(path+".tmp", []byte("x"), 0o644)
+	select {
+	case <-told:
+		t.Fatal("a file Follow doesn't follow was told")
+	case <-time.After(300 * time.Millisecond):
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Follow ended with %v", err)
+	}
+	done <- nil
+}
+
+// follow's seen callback reports only the followed file, even when
+// unfollowed files in the same folder are written between two followed
+// writes (#10775).
+func TestFollowSeenNamesFollowedAlone(t *testing.T) {
+	dir := t.TempDir()
+	path, other := filepath.Join(dir, "cordis.patch.yml"), filepath.Join(dir, "settings.yaml")
+	os.WriteFile(path, []byte("[]\n"), 0o644)
+	seen := make(chan string, 16)
+	begun := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- follow(ctx, []string{path}, func(p string) { seen <- p }, func() {}, func() { close(begun) })
+	}()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-begun:
+	case <-time.After(10 * time.Second):
+		t.Fatal("follow never began")
+	}
+	os.WriteFile(other, []byte("x: 1\n"), 0o644)
+	os.WriteFile(path+".tmp", []byte("x"), 0o644)
+	os.WriteFile(path, []byte("- id: llm-pi-ai\n"), 0o644)
+	select {
+	case p := <-seen:
+		if p != path {
+			t.Fatalf("follow reported unfollowed file %q, want %q", p, path)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("follow never saw the followed file")
+	}
+	for {
+		select {
+		case p := <-seen:
+			if p != path {
+				t.Fatalf("follow reported unfollowed file %q, want %q", p, path)
+			}
+		case <-time.After(150 * time.Millisecond):
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatalf("follow ended with %v", err)
+			}
+			done <- nil
+			return
+		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/yetone/magpie/internal/sessions"
+	"github.com/yetone/magpie/internal/usage"
 )
 
 // statsAnswer writes the stats answer a day at a time, and the answer is
@@ -28,22 +29,26 @@ func TestStatsAnswerWritesWhatEncodeDid(t *testing.T) {
 			Active: []sessions.Active{active}}
 	}
 	for _, c := range []struct {
-		st     sessions.Stats
-		agents map[string]string
+		st            sessions.Stats
+		agents, repos map[string]string
+		others        []usage.RepoUse
 	}{
-		{sessions.Stats{}, nil},
-		{sessions.Stats{From: "2026-10-01", To: "2026-10-30", Days: []sessions.Day{}, Keys: []string{}}, map[string]string{}},
-		{sessions.Stats{From: "<", To: "&", Days: []sessions.Day{day("2026-10-29"), {Date: "2026-10-30"}, day("x")}, Keys: []string{"codex:1", "a<b"}, Sessions: []sessions.Summary{{Key: "hidden"}}}, map[string]string{"codex": "Codex", "z": "<Z>"}},
+		{sessions.Stats{}, nil, nil, nil},
+		{sessions.Stats{From: "2026-10-01", To: "2026-10-30", Days: []sessions.Day{}, Keys: []string{}}, map[string]string{}, map[string]string{}, []usage.RepoUse{}},
+		{sessions.Stats{From: "<", To: "&", Days: []sessions.Day{day("2026-10-29"), {Date: "2026-10-30"}, day("x")}, Keys: []string{"codex:1", "a<b"}, Sessions: []sessions.Summary{{Key: "hidden"}}}, map[string]string{"codex": "Codex", "z": "<Z>"},
+			map[string]string{"/a<b>&c": "github.com/a/b"}, []usage.RepoUse{{Computer: "<Studio>", Repo: "github.com/a/b", Agent: "codex", Model: "gpt x", Tokens: sessions.Tokens{Input: 3}, Cost: 1e21, Priced: true}}},
 	} {
 		var want bytes.Buffer
 		if err := json.NewEncoder(&want).Encode(struct {
 			sessions.Stats
 			Agents map[string]string `json:"agents"`
-		}{c.st, c.agents}); err != nil {
+			Repos  map[string]string `json:"repos,omitempty"`
+			Others []usage.RepoUse   `json:"others,omitempty"`
+		}{c.st, c.agents, c.repos, c.others}); err != nil {
 			t.Fatal(err)
 		}
 		var got bytes.Buffer
-		if err := statsAnswer(&got, c.st, c.agents); err != nil {
+		if err := statsAnswer(&got, c.st, c.agents, c.repos, c.others); err != nil {
 			t.Fatal(err)
 		}
 		if !bytes.Equal(got.Bytes(), want.Bytes()) {
@@ -71,13 +76,13 @@ func TestSameAnswerNotHeldWhole(t *testing.T) {
 	if !bytes.Equal(w.Body.Bytes(), big) || tag != hex.EncodeToString(sum[:16]) {
 		t.Fatalf("answer of %d bytes, tag %q: not what write gave", w.Body.Len(), tag)
 	}
-	var before, after runtime.MemStats
-	w = httptest.NewRecorder()
-	w.Body.Grow(len(big) + 1<<20) // the recorder's copy isn't magpie's
-	runtime.ReadMemStats(&before)
-	writeSame(w, httptest.NewRequest("GET", "/x", nil), write)
-	runtime.ReadMemStats(&after)
-	if got := after.TotalAlloc - before.TotalAlloc; got > uint64(len(big)/4) {
+	got := leastAlloc(func() {
+		w = httptest.NewRecorder()
+		w.Body.Grow(len(big) + 1<<20) // the recorder's copy isn't magpie's
+	}, func() {
+		writeSame(w, httptest.NewRequest("GET", "/x", nil), write)
+	})
+	if got > uint64(len(big)/4) {
 		t.Fatalf("writeSame allocated %d bytes for a %d-byte answer", got, len(big))
 	}
 	same := httptest.NewRequest("GET", "/x", nil)
@@ -101,15 +106,32 @@ func TestJSONRowsNotHeldWhole(t *testing.T) {
 		rows[i] = rowsBufRow{Name: big, N: float64(i)}
 	}
 	w := httptest.NewRecorder()
-	writeJSONRows(w, httptest.NewRequest("GET", "/x", nil), "rows", rows, struct{}{}) // warm
-	var before, after runtime.MemStats
-	w = httptest.NewRecorder()
-	w.Body.Grow(len(rows)*len(big) + 1<<20) // the recorder's copy isn't magpie's
-	runtime.ReadMemStats(&before)
-	writeJSONRows(w, httptest.NewRequest("GET", "/x", nil), "rows", rows, struct{}{})
-	runtime.ReadMemStats(&after)
+	writeJSONRows(w, httptest.NewRequest("GET", "/x", nil), "rows", rowsMade(rows), struct{}{}) // warm
+	got := leastAlloc(func() {
+		w = httptest.NewRecorder()
+		w.Body.Grow(len(rows)*len(big) + 1<<20) // the recorder's copy isn't magpie's
+	}, func() {
+		writeJSONRows(w, httptest.NewRequest("GET", "/x", nil), "rows", rowsMade(rows), struct{}{})
+	})
 	answer := uint64(w.Body.Len())
-	if got := after.TotalAlloc - before.TotalAlloc; got > answer/4 {
+	if got > answer/4 {
 		t.Fatalf("writeJSONRows allocated %d bytes for a %d-byte answer", got, answer)
 	}
+}
+
+// leastAlloc is the least TotalAlloc of five calls of measure, each read
+// on its own after prep: TotalAlloc is the whole process's, so another
+// goroutine's burst lands in one round, not in all five (#5244). A cost
+// in every round, like a copy of os.Environ, still counts (#8886).
+func leastAlloc(prep, measure func()) uint64 {
+	least := ^uint64(0)
+	for range 5 {
+		prep()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		measure()
+		runtime.ReadMemStats(&after)
+		least = min(least, after.TotalAlloc-before.TotalAlloc)
+	}
+	return least
 }

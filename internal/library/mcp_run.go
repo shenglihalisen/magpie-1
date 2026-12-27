@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -112,10 +113,14 @@ var runs struct {
 
 // runsFor says whether t's agent is given servers through the gateway at
 // base: Codex on this machine, on magpie, reaching the gateway as this
-// machine does.
+// machine does (with the local key while one is asked here, runVia), and
+// not through a proxy its MCP client would send that address to
+// (hubBridged): each server is its own command then, as off magpie.
 func runsFor(t *Target, base string) bool {
+	k := agent.KeyAt(base)
 	return runOn && t.MCP != nil && t.MCP.Format == fmtCodex && !t.MCP.WSL && t.Agent != nil &&
-		t.Agent.WSL == "" && agent.KeyAt(base) == gateway.Token && runWired(t.Agent)
+		t.Agent.WSL == "" && (k == gateway.Token || k == gateway.LocalKeyMade()) && runWired(t.Agent) &&
+		!hubBridged(t, base)
 }
 
 // runWired says the agent is on magpie, which it is given servers through
@@ -133,11 +138,7 @@ func init() {
 		if !runOn {
 			return
 		}
-		go func() {
-			if _, err := Sync(); err != nil {
-				log.Printf("library: syncing after agents in WSL moved: %v", err)
-			}
-		}()
+		resync("agents in WSL moved")
 	}
 	// a Codex connected or disconnected is given its servers the other
 	// way: through the gateway on magpie, by their commands off it
@@ -153,11 +154,7 @@ func init() {
 			was, seen := runs.wired[id]
 			runs.Unlock()
 			if !seen || was != runsFor(t, gatewayOf(t)) {
-				go func() {
-					if _, err := Sync(); err != nil {
-						log.Printf("library: syncing %s's MCP servers: %v", id, err)
-					}
-				}()
+				resync(id + " connected or disconnected")
 			}
 			return
 		}
@@ -174,6 +171,16 @@ func runVia(s *Server, base string) (*Server, runSpec, bool) {
 	c := *s
 	c.Transport, c.Command, c.Args, c.Env = "http", "", nil, nil
 	c.URL = strings.TrimRight(base, "/") + RunPath + url.PathEscape(s.Name)
+	// with the key, while one is asked of this computer's apps too
+	// (gateway.KeyHere)
+	if k := agent.KeyAt(base); k != gateway.Token {
+		h := maps.Clone(c.Headers)
+		if h == nil {
+			h = map[string]string{}
+		}
+		h["Authorization"] = "Bearer " + k
+		c.Headers = h
+	}
 	return &c, spec, true
 }
 
@@ -492,24 +499,35 @@ func runStart(s *runSession, spec runSpec, init json.RawMessage) (*runChild, jso
 	if err != nil {
 		return nil, nil, err
 	}
-	out, err := cmd.StdoutPipe()
+	// a pipe of magpie's own, as startServer's: Wait closed a
+	// StdoutPipe as the server exited, and the reply it wrote last was
+	// lost with it (#5652)
+	out, w, err := os.Pipe()
 	if err != nil {
+		in.Close()
 		return nil, nil, err
 	}
+	cmd.Stdout = w
 	errs := &tail{}
 	cmd.Stderr = errs
 	tree, err := proc.StartTree(cmd)
+	w.Close() // the server has its own copy
 	if err != nil {
+		out.Close()
 		return nil, nil, fmt.Errorf("couldn't start %s: %w", spec.Command, err)
 	}
 	c := &runChild{tree: tree, in: in, errs: errs, waits: map[string]chan json.RawMessage{}, done: make(chan struct{})}
+	waited := make(chan struct{})
+	before, grace := beforeServerRead, proc.OutputGrace
 	go func() {
 		err := tree.Wait()
+		close(waited)
 		if err != nil && !errors.Is(err, os.ErrProcessDone) {
 			if t := errs.last(); t != "" {
 				log.Printf("library: MCP server %s for Codex ended: %v: %s", s.name, err, t)
 			}
 		}
+		closeOut(out, c.done, grace)
 	}()
 	go func() {
 		defer func() {
@@ -521,6 +539,7 @@ func runStart(s *runSession, spec runSpec, init json.RawMessage) (*runChild, jso
 			}
 			c.mu.Unlock()
 		}()
+		before(waited)
 		sc := bufio.NewScanner(out)
 		sc.Buffer(make([]byte, 64*1024), 64<<20)
 		for sc.Scan() {
@@ -886,6 +905,18 @@ func ServeRun(w http.ResponseWriter, r *http.Request, name string) {
 	if !ok {
 		http.Error(w, "magpie gives Codex no server called "+name, http.StatusNotFound)
 		return
+	}
+	// magpie's own server asks the gateway as this computer's own,
+	// whatever key this request came with
+	if ownRoute(&Server{Args: spec.Args}) == gateway.VisionMCPPath {
+		if why := gateway.HeldFromVideo(r, body); why != "" {
+			if len(m.ID) == 0 {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			runReply(w, rpcError(m.ID, -32602, why))
+			return
+		}
 	}
 	if m.Method == "initialize" {
 		m.Params = namedIfNone(m.Params, gateway.RunClient(r))

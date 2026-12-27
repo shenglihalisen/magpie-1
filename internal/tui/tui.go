@@ -1,7 +1,8 @@
 // Package tui is magpie in the terminal: one row per agent, arrow keys to pick
 // a field, enter to change it; and pages for providers and usage beside it
 // (pages.go), routing groups (routing.go), sessions (sessions.go) and the
-// library (library.go), 1–6 to go between them.
+// library (library.go), 1–6 to go between them. In gateway mode
+// (gatewaymode.Decide) the Agents page is left out.
 package tui
 
 import (
@@ -9,8 +10,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -19,11 +22,14 @@ import (
 
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/gateway"
+	"github.com/yetone/magpie/internal/gatewaymode"
 	"github.com/yetone/magpie/internal/library"
 	"github.com/yetone/magpie/internal/profile"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/sessions"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/termsafe"
 	"github.com/yetone/magpie/internal/uilang"
 	"github.com/yetone/magpie/internal/usage"
 )
@@ -84,6 +90,8 @@ type picker struct {
 	// toggle, when set, is what enter does instead of onPick: it changes
 	// the item and the list stays open, with its items anew.
 	toggle func(string) (items []agent.Option, done string, ok bool)
+	// read, on a list to read: enter only goes back, and isn't offered
+	read bool
 	// refetch, on a provider's models, asks its vendor for the list again
 	// (ctrl+r): a free model list changes often (#2113)
 	refetch func() tea.Cmd
@@ -107,10 +115,12 @@ type model struct {
 
 	// failover: what an agent going through magpie for account failover
 	// alone, not connected, says of it (agent.FailoverSaid, #1385), or one
-	// on magpie through another app's gateway (agent.ThroughSaid)
+	// on magpie through another app's gateway (agent.ThroughSaid), or an
+	// app whose menu's agent isn't on magpie (agent.MenuNotOnSaid)
 	failover []string
 
 	page      page
+	gateway   bool // gateway mode: no Agents page
 	back      mode // where esc goes from a picker or a line to type
 	ask       ask
 	confirm   string // what a second d removes
@@ -128,11 +138,13 @@ type model struct {
 	period    usage.Period
 	sum       usage.Summary
 	direct    usage.Summary                // the agents' own calls, read from their session files
+	unread    *usage.LogFault              // why the usage log couldn't be read for the two, nil when it could
 	quotas    []provider.SubscriptionQuota // nil while the vendors are asked
 	qasked    bool                         // quotas were asked for
 	qaskedAt  time.Time                    // when they were last asked for (an asked read)
 	qgen      int                          // the quotas load the page waits for
 	qtries    int                          // that load's asks again while a read was under way
+	qsentAt   time.Time                    // when the last load went out, asked or not
 	qleft     bool                         // windows read as what is left, not what is used
 	sstats    sessions.Stats               // the sessions' usage in the range picked
 	srange    int                          // in sessRanges
@@ -147,6 +159,10 @@ type model struct {
 	libView   *library.View
 	libAgents []library.AgentView
 	libErr    string
+	// what the check found in the rows, as last read, and which reading
+	// of it is the one waited for
+	libFound map[string]map[string]library.ScanSummary
+	libAsk   int
 }
 
 type flashMsg struct {
@@ -166,15 +182,18 @@ func Run(ready func()) error {
 	if ready != nil {
 		ready()
 	}
-	if len(m.agents) == 0 {
-		return fmt.Errorf("%s", tr("no supported agents found on this machine"))
-	}
 	ctx, stop := context.WithCancel(context.Background())
+	// a reading made here while another magpie serves is told to that
+	// one, where its rests are (gateway.ToldPath)
+	gateway.TellOwner()
 	wait := serveGateway(ctx)
 	halt := func() { stop(); wait() }
 	serving.Store(&halt)
 	defer serving.Store(nil)
-	_, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
+	p := tea.NewProgram(m, tea.WithAltScreen())
+	stopLooking := lookForQuotas(p)
+	_, err := p.Run()
+	stopLooking()
 	served := gw.here.Load()
 	stop()
 	wait()
@@ -190,7 +209,7 @@ func newModel() model {
 	// nothing to pick here, nor one whose CLI is gone, its folder left
 	// behind (#2177): nothing would read what is picked
 	var set []*agent.Agent
-	for _, a := range agent.Detected() {
+	for _, a := range detectedAgents() {
 		if len(a.Fields) > 0 && !a.CLIMissing() {
 			set = append(set, a)
 		}
@@ -198,11 +217,33 @@ func newModel() model {
 	s := settings.Load()
 	shown, hidden := settings.Arrange(s, set, func(a *agent.Agent) string { return a.ID })
 	m := model{agents: append(shown, hidden...), hidden: len(shown), period: usage.Week, srange: 1, qleft: s.QuotaLeft}
+	// a gateway for other computers' agents (a server, a container) has
+	// no Agents page, as magpie web's hasn't; it, and a computer whose
+	// agents have nothing to pick here, open on the Providers page
+	// (sppp on Discord: the terminal quit on a server with no agents)
+	m.gateway = gatewayOn()
+	if m.gateway || len(m.agents) == 0 {
+		m.page, m.asked = pageProviders, true
+	}
 	// no model catalog yet: Init syncs it. Set here, as Init's receiver is
 	// a copy the program never sees.
 	m.syncing = catalog.Source() == ""
 	m.reload()
 	return m
+}
+
+// detectedAgents is agent.Detected; a test's own.
+var detectedAgents = agent.Detected
+
+// Gateway is `magpie tui --gateway`'s: gateway mode, unless Settings say
+// otherwise (gatewaymode.Decide).
+var Gateway atomic.Bool
+
+// gatewayOn says whether the terminal is in gateway mode, decided as
+// magpie web's page is; a test's own.
+var gatewayOn = func() bool {
+	on, _ := gatewaymode.Decide(Gateway.Load(), gatewaymode.ContainerApp, gatewaymode.AgentsHere)
+	return on
 }
 
 func (m *model) reload() {
@@ -213,6 +254,10 @@ func (m *model) reload() {
 		m.failover[i] = a.FailoverSaid()
 		if m.failover[i] == "" {
 			m.failover[i] = a.ThroughSaid()
+		}
+		// Paseo's Claude Code not on magpie (agent.MenuNotOn, BoYanZh on Discord)
+		if m.failover[i] == "" {
+			m.failover[i] = agent.MenuNotOnSaid(a, m.agents)
 		}
 	}
 	switch m.page {
@@ -227,7 +272,7 @@ func (m *model) reload() {
 			m.gsel = clamp(m.gsel, len(g.Members)+len(g.Rules))
 		}
 	case pageUsage:
-		m.sum, m.direct = usage.Summaries(m.period)
+		m.reloadUsage()
 	case pageSessions:
 		m.reloadSessions()
 	case pageLibrary:
@@ -248,6 +293,9 @@ func (m *model) goTo(p page) tea.Cmd {
 		// the last ask (going to another page and back)
 		return m.loadQuotas(!m.qasked || time.Since(m.qaskedAt) >= quotasOpenGap)
 	}
+	if p == pageLibrary {
+		return m.checkLibrary()
+	}
 	return nil
 }
 
@@ -255,10 +303,19 @@ func (m model) Init() tea.Cmd {
 	// a signed-in account's list exists only at its vendor: asked for at
 	// start, as the app does, or Cursor offered its fallback Auto alone
 	// until m on the Providers page asked for it (#1789)
+	cmds := []tea.Cmd{fetchModelsCmd}
 	if m.syncing {
-		return tea.Batch(syncCmd, fetchModelsCmd)
+		cmds = append(cmds, syncCmd)
 	}
-	return fetchModelsCmd
+	// opened on the Providers page: its balances asked for, as going to
+	// it does (newModel marked them asked)
+	if m.page == pageProviders {
+		cmds = append(cmds, balancesCmd(m.provs))
+	}
+	if len(cmds) == 1 {
+		return cmds[0]
+	}
+	return tea.Batch(cmds...)
 }
 
 // modelsMsg says FetchNew is done; missing, that an account is left
@@ -266,7 +323,7 @@ func (m model) Init() tea.Cmd {
 type modelsMsg struct{ missing bool }
 
 func fetchModelsCmd() tea.Msg {
-	return modelsMsg{missing: provider.FetchNew(20 * time.Second)}
+	return modelsMsg{missing: provider.FetchNewAtStart(20 * time.Second)}
 }
 
 // modelsRetry is how long the terminal waits to ask again for a list it
@@ -310,6 +367,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// and a picker of models open shows what was done to them (a list
 		// fetched again from it)
 		m.modelsChanged()
+		if m.page == pageLibrary {
+			return m, m.checkLibrary() // a skill may have come or changed
+		}
+		return m, nil
+	case libFoundMsg:
+		m.gotLibFound(msg)
+		return m, nil
+	case libReportMsg:
+		m.openReport(msg)
 		return m, nil
 	case balanceMsg:
 		m.bal = msg
@@ -319,6 +385,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case quotaMsg:
 		return m, m.gotQuotas(msg)
+	case quotaTickMsg:
+		return m, m.quotasDue()
 	case cardActionMsg:
 		m.flash, m.flashOK = msg.text, msg.ok
 		// the card shows what the action did: read again (the plugin's
@@ -398,6 +466,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if msg.String() == "r" {
 					m.reload()
 					m.flash, m.flashOK = tr("reloaded"), true
+					if m.page == pageLibrary {
+						return m, m.checkLibrary()
+					}
 					if m.page == pageUsage {
 						m.quotas = nil
 						// every account read again, a saved Claude
@@ -440,23 +511,47 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// pageKey is the page a key goes to: 1–6, or ] and [ for the next and
-// the one before.
+// pages are the pages shown, in order: in gateway mode every one but
+// Agents.
+func (m model) pages() []page {
+	var ps []page
+	for i := range pageNames {
+		if p := page(i); p != pageAgents || !m.gateway {
+			ps = append(ps, p)
+		}
+	}
+	return ps
+}
+
+// pagesKeys is the keys that go to the pages, for the hints: "1–6".
+func (m model) pagesKeys() string { return fmt.Sprintf("1–%d", len(m.pages())) }
+
+// pageKey is the page a key goes to: its number among the pages shown, or
+// ] and [ for the next and the one before.
 func (m model) pageKey(k string) (page, bool) {
-	n := page(len(pageNames))
-	switch k {
-	case "1", "2", "3", "4", "5", "6":
-		return page(k[0] - '1'), true
-	case "]":
-		return (m.page + 1) % n, true
-	case "[":
-		return (m.page + n - 1) % n, true
+	ps := m.pages()
+	n := len(ps)
+	at := max(0, slices.Index(ps, m.page))
+	switch {
+	case len(k) == 1 && k[0] >= '1' && int(k[0]-'1') < n:
+		return ps[k[0]-'1'], true
+	case k == "]":
+		return ps[(at+1)%n], true
+	case k == "[":
+		return ps[(at+n-1)%n], true
 	}
 	return 0, false
 }
 
 func (m model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	m.flash = ""
+	// no agent to move to or change: a row's keys do nothing
+	if len(m.agents) == 0 {
+		switch msg.String() {
+		case "j", "down", "k", "up", "l", "right", "tab", "h", "left", "shift+tab", "enter", " ":
+			return m, nil
+		}
+	}
 	switch msg.String() {
 	case "q", "esc":
 		return m, tea.Quit
@@ -518,6 +613,11 @@ func (m *model) openFieldPicker() {
 			}
 		},
 	}
+	// a field typed in (Codex's account name) has no list to wait for
+	if f.Options == nil {
+		m.pk.input = newInput(tr("type a value, then enter"))
+		m.pk.empty = ""
+	}
 	m.pk.refilter()
 	m.mode = modePick
 	m.back = modeList
@@ -557,7 +657,7 @@ func (m *model) openProfiles() {
 				for _, line := range profile.Report(a) {
 					text += " · " + line
 				}
-				return flashMsg{text: text, ok: a.Library == nil || len(a.Library.Problems) == 0}
+				return flashMsg{text: text, ok: a.Library == nil || len(library.Failed(a.Library.Problems)) == 0}
 			}
 		},
 		onDel: func(n string) tea.Cmd {
@@ -739,7 +839,31 @@ func (p *picker) refilter() {
 }
 
 // score ranks prefix < substring < subsequence < note match; lower is better.
+// A query of several words matches when each word does, in the value or
+// the note: "mistral glm" finds magpie/mistral/zai-glm-5-3, whose id has
+// no space for the whole query to match (#9274).
 func score(value, note, q string) (int, bool) {
+	if s, ok := scoreWord(value, note, q); ok {
+		return s, true
+	}
+	words := strings.Fields(q)
+	if len(words) < 2 {
+		return 0, false
+	}
+	total := 0
+	for _, w := range words {
+		s, ok := scoreWord(value, note, w)
+		if !ok {
+			return 0, false
+		}
+		total += s
+	}
+	// below every whole-query match of the same kind
+	return 3000 + total, true
+}
+
+// scoreWord is score for a query taken whole.
+func scoreWord(value, note, q string) (int, bool) {
 	if strings.HasPrefix(value, q) {
 		return 0, true
 	}
@@ -807,30 +931,34 @@ func (m model) View() string {
 		switch m.page {
 		case pageProviders:
 			body = m.viewProviders()
-			footer = hints("↑↓", "provider", "↵", "models", "e", "key", "w", "address", "g", "quota groups", "a", "add", "f", "family", "u", "list/groups only", "o", "on/off", "m", "fetch models", "t", "test", "b", "balances", "d", "remove", "1–6", "pages")
+			footer = hints("↑↓", "provider", "↵", "models", "e", "key", "w", "address", "g", "quota groups", "a", "add", "f", "family", "u", "agents' lists", "l", "rests", "o", "on/off", "m", "fetch models", "t", "test", "b", "balances", "d", "remove", m.pagesKeys(), "pages")
 		case pageGroups:
 			body = m.viewGroups()
-			footer = hints("↑↓", "group", "↵", "open", "n", "new", "o", "routing", "d", "remove", "u", "bring back", "1–6", "pages", "q", "quit")
+			footer = hints("↑↓", "group", "↵", "open", "n", "new", "o", "routing", "d", "remove", "u", "bring back", m.pagesKeys(), "pages", "q", "quit")
 		case pageLibrary:
 			body = m.viewLibrary()
-			footer = hints("↑↓", "item", "↵", "agents", "a", "add", "e", "edit", "u", "update skill", "i", "bring in", "d", "remove", "s", "sync", "r", "reload", "1–6", "pages", "q", "quit")
+			footer = hints("↑↓", "item", "↵", "agents", "a", "add", "e", "edit", "u", "update skill", "c", "check", "i", "bring in", "d", "remove", "s", "sync", "r", "reload", m.pagesKeys(), "pages", "q", "quit")
 		case pageSessions:
 			body = m.viewSessions()
 			if m.sstat {
-				footer = hints("←→", "range", "M", "model", "f", "folder", "x", "clear", "c", "tokens / cost", "s", "sessions", "r", "reload", "1–6", "pages", "q", "quit")
+				footer = hints("←→", "range", "M", "model", "f", "folder", "x", "clear", "c", "tokens / cost", "s", "sessions", "r", "reload", m.pagesKeys(), "pages", "q", "quit")
 			} else {
-				footer = hints("↑↓", "session", "↵", "resume", "←→", "range", "M", "model", "f", "folder", "x", "clear", "s", "stats", "r", "reload", "1–6", "pages", "q", "quit")
+				footer = hints("↑↓", "session", "↵", "resume", "←→", "range", "M", "model", "f", "folder", "x", "clear", "s", "stats", "r", "reload", m.pagesKeys(), "pages", "q", "quit")
 			}
 		case pageUsage:
 			body = m.viewUsage()
 			if hasCardActions(m.quotas) {
-				footer = hints("←→", "period", "t w m A", "today · 7 days · 30 days · all", "u", "used / left", "c", "daily check-in", "a", "card actions", "r", "reload", "1–6", "pages", "q", "quit")
+				footer = hints("←→", "period", "t w m A", "today · 7 days · 30 days · all", "u", "used / left", "c", "daily check-in", "a", "card actions", "r", "reload", m.pagesKeys(), "pages", "q", "quit")
 			} else {
-				footer = hints("←→", "period", "t w m A", "today · 7 days · 30 days · all", "u", "used / left", "c", "daily check-in", "r", "reload", "1–6", "pages", "q", "quit")
+				footer = hints("←→", "period", "t w m A", "today · 7 days · 30 days · all", "u", "used / left", "c", "daily check-in", "r", "reload", m.pagesKeys(), "pages", "q", "quit")
 			}
 		default:
 			body = m.viewList()
-			footer = hints("↑↓", "agent", "←→", "field", "↵", "change", "s", "save profile", "p", "profiles", "1–6", "pages", "q", "quit")
+			if len(m.agents) == 0 {
+				footer = hints(m.pagesKeys(), "pages", "q", "quit")
+				break
+			}
+			footer = hints("↑↓", "agent", "←→", "field", "↵", "change", "s", "save profile", "p", "profiles", m.pagesKeys(), "pages", "q", "quit")
 		}
 	case modePick, modeProfiles:
 		body = m.viewPicker()
@@ -841,6 +969,8 @@ func (m model) View() string {
 			footer = hints("↑↓", "move", "↵", "on / off", "ctrl+r", "fetch models again", "esc", "back")
 		case m.pk.toggle != nil:
 			footer = hints("↑↓", "move", "↵", "on / off", "esc", "back")
+		case m.pk.read:
+			footer = hints("↑↓", "move", "esc", "back")
 		default:
 			footer = hints("↑↓", "move", "↵", "select", "esc", "back")
 		}
@@ -877,7 +1007,9 @@ func (m model) View() string {
 	if fill < 1 {
 		fill = 1
 	}
-	return body + strings.Repeat("\n", fill) + pad + status + "\n" + pad + footer + "\n"
+	// a vendor's or relay's words drawn into it (a check-in message, an
+	// error) never drive the terminal: only the styles' own sequences stay
+	return termsafe.Frame(body + strings.Repeat("\n", fill) + pad + status + "\n" + pad + footer + "\n")
 }
 
 func (m model) header(crumbs ...string) string {
@@ -885,9 +1017,9 @@ func (m model) header(crumbs ...string) string {
 	if len(crumbs) == 0 {
 		// the pages, this one marked
 		s += "  "
-		for i, n := range pageNames {
-			label := fmt.Sprintf("%d %s", i+1, tr(n))
-			if page(i) == m.page {
+		for i, p := range m.pages() {
+			label := fmt.Sprintf("%d %s", i+1, tr(pageNames[p]))
+			if p == m.page {
 				s += sPill.Render(label) + " "
 			} else {
 				s += sMuted.Render(" "+label+" ") + " "
@@ -909,6 +1041,10 @@ func (m model) viewList() string {
 	var b strings.Builder
 	b.WriteString(m.header())
 	b.WriteString("\n\n")
+	if len(m.agents) == 0 {
+		b.WriteString(pad + "  " + sMuted.Render(tr("no agents on this computer · agents on other computers connect through Remote magpie or magpie agent config")))
+		return b.String()
+	}
 	// the rows around the one picked, as many as fit — a machine with more
 	// agents than the terminal has rows would otherwise scroll the highlight
 	// off and freeze the page, as the library page did (#2220)

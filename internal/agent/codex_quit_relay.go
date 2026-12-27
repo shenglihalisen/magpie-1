@@ -56,7 +56,7 @@ func codexRelayAddress() (string, error) {
 // The relay has one port and one handover record, so a later removal of
 // this gateway deliberately supersedes a record of another endpoint.
 func rememberCodexRelay(at place, base string) error {
-	if at.spell != nil || strings.TrimSuffix(base, "/") != gateway.URL()+gateway.CodexPath {
+	if at.spell != nil || !codexAtGateway(base) {
 		return nil
 	}
 	addr, err := codexRelayAddress()
@@ -94,9 +94,7 @@ func RelayOpenCodex() error {
 	if err != nil || addr == "" {
 		return err
 	}
-	stashMu.Lock()
 	m, err := stashLoadChecked()
-	stashMu.Unlock()
 	if err != nil {
 		return err
 	}

@@ -21,7 +21,7 @@ func artifacts(t *testing.T) http.Handler {
 	dir := t.TempDir()
 	was := artifact.Dir
 	artifact.Dir = func() string { return dir }
-	t.Cleanup(func() { artifact.CloseDBs(); artifact.Dir = was })
+	t.Cleanup(func() { endPageWork(t); artifact.CloseDBs(); artifact.Dir = was })
 	return lanGuard(New().Handler())
 }
 
@@ -166,7 +166,7 @@ func TestArtifactsPublishSaysWhy(t *testing.T) {
 func TestArtifactsMCPOnlyForAgentsHere(t *testing.T) {
 	h := artifacts(t)
 	list := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
-	if m := readMCP(t, mcpPostTo(h, ArtifactsMCPPath, "127.0.0.1:50000", list)); len(m.Result.Tools) != 7 {
+	if m := readMCP(t, mcpPostTo(h, ArtifactsMCPPath, "127.0.0.1:50000", list)); len(m.Result.Tools) != 13 {
 		t.Fatalf("tools: %+v", m.Result.Tools)
 	}
 	for _, c := range []struct {
@@ -303,13 +303,13 @@ func shareSite(t *testing.T) (puts func() int, up func() bool) {
 		case http.MethodPost:
 			live = true
 			w.WriteHeader(http.StatusCreated)
-			w.Write([]byte(`{"id":"` + id + `","url":"https://usemagpie.ai/a/` + id + `","token":"tok","version":1}`))
+			w.Write([]byte(`{"id":"` + id + `","url":"https://magpieusercontent.com/a/` + id + `","token":"tok","version":1}`))
 		case http.MethodGet:
 			// its assets (none)
 			w.Write([]byte(`{"blobs":[]}`))
 		case http.MethodPut:
 			n++
-			w.Write([]byte(`{"id":"` + id + `","url":"https://usemagpie.ai/a/` + id + `","version":2}`))
+			w.Write([]byte(`{"id":"` + id + `","url":"https://magpieusercontent.com/a/` + id + `","version":2}`))
 		case http.MethodDelete:
 			live = false
 			w.Write([]byte(`{"deleted":true}`))
@@ -323,7 +323,7 @@ func shareSite(t *testing.T) (puts func() int, up func() bool) {
 
 // Once the user shares an artifact, an agent's next version shows at its
 // shared link, and the agent says so; list and read name the link, and a
-// delete says it took the link down too. An agent can't share one.
+// delete says it took the link down too. Publish itself never shares.
 func TestArtifactsSharedFollowsPublish(t *testing.T) {
 	h := artifacts(t)
 	puts, up := shareSite(t)
@@ -336,14 +336,14 @@ func TestArtifactsSharedFollowsPublish(t *testing.T) {
 		t.Fatal(err)
 	}
 	said, isErr := artifactsCall(t, h, artifactPublishTool, map[string]any{"id": id, "html": "two"})
-	if isErr || puts() != 1 || !strings.Contains(said, "https://usemagpie.ai/a/abcdefghijklmnop") || strings.Contains(said, "private") {
+	if isErr || puts() != 1 || !strings.Contains(said, "https://magpieusercontent.com/a/abcdefghijklmnop") || strings.Contains(said, "private") {
 		t.Fatalf("a shared publish (%d updates): %s", puts(), said)
 	}
 	if sh, _ := artifact.Shared(id); sh == nil || sh.Version != 2 {
 		t.Fatalf("shared %+v", sh)
 	}
 	for _, tool := range []string{artifactListTool, artifactReadTool} {
-		if said, _ := artifactsCall(t, h, tool, map[string]any{"id": id}); !strings.Contains(said, "shared at https://usemagpie.ai/a/abcdefghijklmnop (version 2)") {
+		if said, _ := artifactsCall(t, h, tool, map[string]any{"id": id}); !strings.Contains(said, "shared at https://magpieusercontent.com/a/abcdefghijklmnop (version 2)") {
 			t.Fatalf("%s: %s", tool, said)
 		}
 	}
@@ -351,15 +351,82 @@ func TestArtifactsSharedFollowsPublish(t *testing.T) {
 		t.Fatalf("delete (link up %v): %s", up(), said)
 	}
 	for _, tool := range artifactsMCPTools() {
-		if b, _ := json.Marshal(tool.(map[string]any)["inputSchema"]); strings.Contains(string(b), "share") {
-			t.Fatalf("an agent can share: %s", b)
+		m := tool.(map[string]any)
+		if b, _ := json.Marshal(m["inputSchema"]); m["name"] != artifactShareTool && strings.Contains(string(b), "share") {
+			t.Fatalf("%s shares: %s", m["name"], b)
 		}
 	}
 }
 
-// The guide is a tool of its own, loaded with the server, read-only: it
-// gives the capabilities a list or a declaration names, and publish's
-// capabilities point an agent to it.
+// share_artifact shares the newest version when the user asks, gives the
+// link, says so again when shared already, refuses a version, and with
+// stop takes the link down; a link taken down on the site is never
+// shared again by the same call.
+func TestArtifactsShareTool(t *testing.T) {
+	h := artifacts(t)
+	puts, up := shareSite(t)
+	said, _ := artifactsCall(t, h, artifactPublishTool, map[string]any{"html": "<title>Plan</title>one"})
+	id := publishedID(t, said)
+	const link = "https://magpieusercontent.com/a/abcdefghijklmnop"
+	if said, isErr := artifactsCall(t, h, artifactShareTool, map[string]any{"id": id + "@1"}); !isErr || up() || !strings.Contains(said, "without @1") {
+		t.Fatalf("a version shared: %s", said)
+	}
+	said, isErr := artifactsCall(t, h, artifactShareTool, map[string]any{"id": ArtifactURL(id, 0)})
+	if isErr || !up() || !strings.Contains(said, "Shared \"Plan\": anyone with its link, "+link+", opens version 1") {
+		t.Fatalf("share: %s", said)
+	}
+	if sh, _ := artifact.Shared(id); sh == nil || sh.URL != link || sh.Version != 1 {
+		t.Fatalf("shared %+v", sh)
+	}
+	artifactsCall(t, h, artifactPublishTool, map[string]any{"id": id, "html": "two"})
+	if said, isErr := artifactsCall(t, h, artifactShareTool, map[string]any{"id": id}); isErr || puts() != 1 || !strings.Contains(said, "shared already; its link, "+link+", shows version 2") {
+		t.Fatalf("shared again (%d updates): %s", puts(), said)
+	}
+	said, isErr = artifactsCall(t, h, artifactShareTool, map[string]any{"id": id, "stop": true})
+	if isErr || up() || !strings.Contains(said, link+" no longer opens") {
+		t.Fatalf("stop: %s", said)
+	}
+	if sh, err := artifact.Shared(id); sh != nil || err != nil {
+		t.Fatalf("still shared: %+v %v", sh, err)
+	}
+	if said, isErr := artifactsCall(t, h, artifactShareTool, map[string]any{"id": id, "stop": true}); isErr || !strings.Contains(said, "isn't shared") {
+		t.Fatalf("stop again: %s", said)
+	}
+	// taken down on the site (a report): the call says so, and shares
+	// nothing at a new link
+	if _, isErr := artifactsCall(t, h, artifactShareTool, map[string]any{"id": id}); isErr || !up() {
+		t.Fatal("share once more")
+	}
+	artifactsCall(t, h, artifactPublishTool, map[string]any{"id": id, "html": "three"})
+	p := filepath.Join(artifact.Dir(), id, "share.json")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the site no longer knows its token, and the link is a version behind
+	var sh map[string]any
+	if err := json.Unmarshal(b, &sh); err != nil || sh["token"] != "tok" || sh["version"] != 3.0 {
+		t.Fatalf("share.json: %v %s", err, b)
+	}
+	sh["token"], sh["version"] = "gone", 2
+	gone, _ := json.Marshal(sh)
+	if err := os.WriteFile(p, gone, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	n := puts()
+	said, isErr = artifactsCall(t, h, artifactShareTool, map[string]any{"id": id})
+	if !isErr || !strings.Contains(said, "taken down on usemagpie.ai") || !strings.Contains(said, "only if they ask again") || puts() != n {
+		t.Fatalf("taken down: %s", said)
+	}
+	if sh, err := artifact.Shared(id); sh != nil || err != nil {
+		t.Fatalf("still shared after a takedown: %+v %v", sh, err)
+	}
+}
+
+// The guide is a tool of its own, read-only and left to an agent's tool
+// search (czr on Discord: always loaded, it cost every turn of every
+// session): it gives the capabilities a list or a declaration names, and
+// publish's capabilities name each capability and point an agent to it.
 func TestArtifactsGuideTool(t *testing.T) {
 	h := artifacts(t)
 	var guide, publish map[string]any
@@ -371,11 +438,21 @@ func TestArtifactsGuideTool(t *testing.T) {
 			publish = m
 		}
 	}
-	if guide == nil || guide["annotations"].(map[string]any)["readOnlyHint"] != true || guide["_meta"].(map[string]any)["anthropic/alwaysLoad"] != true {
+	if guide == nil || guide["annotations"].(map[string]any)["readOnlyHint"] != true {
 		t.Fatalf("the guide tool: %v", guide)
 	}
-	if b, _ := json.Marshal(publish["inputSchema"]); !strings.Contains(string(b), artifactGuideTool) || !strings.Contains(string(b), "view, interact, admin, owner, self") {
-		t.Fatalf("publish's capabilities don't name the guide or the levels: %s", b)
+	if _, ok := guide["_meta"]; ok {
+		t.Fatalf("the guide is always loaded: %v", guide["_meta"])
+	}
+	caps := publish["inputSchema"].(map[string]any)["properties"].(map[string]any)["capabilities"].(map[string]any)["description"].(string)
+	if !strings.Contains(caps, artifactGuideTool) {
+		t.Fatalf("publish's capabilities don't name the guide: %s", caps)
+	}
+	for _, n := range artifact.GuideNames() {
+		// permissions is built in, never declared
+		if n != "permissions" && !strings.Contains(caps, n+": ") {
+			t.Errorf("publish's capabilities don't name %s: %s", n, caps)
+		}
 	}
 	for _, args := range []map[string]any{{"capabilities": []string{"db"}}, {"capabilities": map[string]any{"db": map[string]any{}}}} {
 		said, isErr := artifactsCall(t, h, artifactGuideTool, args)
@@ -388,6 +465,37 @@ func TestArtifactsGuideTool(t *testing.T) {
 	}
 	if said, isErr := artifactsCall(t, h, artifactGuideTool, map[string]any{"capabilities": []string{"speech"}}); !isErr || !strings.Contains(said, "speech") {
 		t.Fatalf("speech: %v %s", isErr, said)
+	}
+}
+
+// Claude Code and Antigravity load an always-loaded tool whole into every
+// turn of every session, one that never publishes a page too (czr on
+// Discord: ~2.4K tokens a turn, most of it publish's capabilities, which
+// told every page call the guide tells). Publish alone is always loaded
+// (owner, 11-24), and its tools/list entry stays small: the page calls
+// are the guide's. 6458 bytes before, 3836 after.
+func TestArtifactsAlwaysLoadedStaySmall(t *testing.T) {
+	var loaded []string
+	for _, x := range artifactsMCPTools() {
+		m := x.(map[string]any)
+		meta, _ := m["_meta"].(map[string]any)
+		if meta[hubAlwaysClaude] != true && meta[hubAlwaysAgy] != true {
+			continue
+		}
+		name := m["name"].(string)
+		loaded = append(loaded, name)
+		var b strings.Builder
+		enc := json.NewEncoder(&b)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(m); err != nil {
+			t.Fatal(err)
+		}
+		if n := len(strings.TrimSpace(b.String())); n > 4000 {
+			t.Errorf("%s's tools/list entry is %d bytes, over 4000", name, n)
+		}
+	}
+	if strings.Join(loaded, " ") != artifactPublishTool {
+		t.Fatalf("always loaded: %v", loaded)
 	}
 }
 

@@ -36,18 +36,43 @@ type hello struct {
 	Error    string `json:"error"`
 }
 
+const (
+	maxHelloLine       = 64 << 10
+	maxProtocolMessage = 64 << 10
+)
+
+var errProtocolLineTooLong = errors.New("protocol line exceeds its size limit")
+
+type helperCallError struct {
+	err       error
+	transport bool
+}
+
+func (e *helperCallError) Error() string { return e.err.Error() }
+func (e *helperCallError) Unwrap() error { return e.err }
+
+func helperCallTransport(err error) bool {
+	var e *helperCallError
+	return errors.As(err, &e) && e.transport
+}
+
 // helper is one pf-serve running.
 type helper struct {
-	cmd *exec.Cmd
-	in  io.WriteCloser
-	out *bufio.Reader
+	cmd  *exec.Cmd
+	tree *proc.Tree
+	in   io.WriteCloser
+	out  *bufio.Reader
 	// outf is out's end of the stdout pipe. It is magpie's, not
 	// cmd's: cmd.Wait closes a StdoutPipe as the process exits, so a
 	// read after a death got "read |0: file already closed" in place of
 	// the EOF that says pf-serve died, and the status showed that as why
 	// the GPU was lost (#3741). Closed by kill and end.
 	outf   *os.File
+	errf   *os.File
+	pipes  sync.Once
 	stderr *tail
+	// copied is closed once stderr has been read to its end
+	copied chan struct{}
 	hello  hello
 	exited chan struct{}
 	// slow says magpie ended it, given too long to answer
@@ -119,7 +144,8 @@ var loadTimeout = 3 * time.Minute
 // time (#3682), and 40s still keeps a hung GPU's wait short.
 var gpuLoadTimeout = 40 * time.Second
 
-// giveUp is when a load is given up on; a test ends one when its state
+// giveUp is when a load, or the rest of what a pf-serve that ended said, is
+// given up on; a test ends one when its state
 // says so rather than after a duration.
 var giveUp = time.After
 
@@ -327,28 +353,52 @@ func startHelper(cmd *exec.Cmd, wait time.Duration, onWhat string, stop <-chan s
 		in.Close()
 		return nil, err
 	}
-	cmd.Stdout = w
-	h := &helper{cmd: cmd, in: in, out: bufio.NewReaderSize(out, 64<<10), outf: out, stderr: &tail{}, exited: make(chan struct{})}
-	cmd.Stderr = h.stderr
-	err = cmd.Start()
-	// pf-serve has its own copy: once it exits, a read here sees EOF
-	w.Close()
+	errR, errW, err := os.Pipe()
 	if err != nil {
+		in.Close()
 		out.Close()
+		w.Close()
 		return nil, err
 	}
+	cmd.Stdout = w
+	cmd.Stderr = errW
+	h := &helper{cmd: cmd, in: in, out: bufio.NewReaderSize(out, 64<<10), outf: out, errf: errR, stderr: &tail{}, copied: make(chan struct{}), exited: make(chan struct{})}
+	tree, err := proc.StartTree(cmd)
+	// pf-serve has its own copy: once it exits, a read here sees EOF
+	w.Close()
+	errW.Close()
+	if err != nil {
+		in.Close()
+		out.Close()
+		errR.Close()
+		return nil, err
+	}
+	h.tree = tree
+	before := beforeCopy
 	go func() {
-		cmd.Wait()
+		defer close(h.copied)
+		before(h)
+		_, _ = io.Copy(h.stderr, errR)
+		errR.Close()
+	}()
+	go func() {
+		_ = tree.Wait()
 		close(h.exited)
 	}()
-	line := make(chan string, 1)
+	type helloReply struct {
+		line string
+		err  error
+	}
+	line := make(chan helloReply, 1)
 	go func() {
-		s, _ := h.out.ReadString('\n')
-		line <- s
+		s, err := readLineLimited(h.out, maxHelloLine)
+		line <- helloReply{s, err}
 	}()
 	var s string
+	var readErr error
 	select {
-	case s = <-line:
+	case got := <-line:
+		s, readErr = got.line, got.err
 	case <-giveUp(wait):
 		h.kill()
 		return nil, fmt.Errorf("%s: the model didn't load in %s%s", baseName(path), wait, onWhat)
@@ -356,15 +406,71 @@ func startHelper(cmd *exec.Cmd, wait time.Duration, onWhat string, stop <-chan s
 		h.kill()
 		return nil, errStopped
 	}
-	if err := json.Unmarshal([]byte(s), &h.hello); err != nil || h.hello.Error != "" || h.hello.Device == "" {
+	if errors.Is(readErr, io.EOF) && h.hasEnded() {
+		// it ended while it loaded the model: how, and what it said last,
+		// a GPU the driver reset among it, as for one that ends at a
+		// request
+		why := h.died()
 		h.kill()
+		return nil, fmt.Errorf("%s: %s", baseName(path), why)
+	}
+	if readErr != nil {
+		h.kill()
+		return nil, fmt.Errorf("%s: invalid greeting: %w", baseName(path), readErr)
+	}
+	if err := json.Unmarshal([]byte(s), &h.hello); err != nil || h.hello.Error != "" || h.hello.Device == "" {
 		why := h.hello.Error
 		if why == "" {
+			// ended before its pipes are closed: what it said last is
+			// still to be read
+			h.killTree()
 			why = h.died()
 		}
+		h.kill()
 		return nil, fmt.Errorf("%s: %s", baseName(path), why)
 	}
 	return h, nil
+}
+
+// readLineLimited reads one newline-terminated line without letting an
+// untrusted helper grow memory without bound.
+func readLineLimited(r *bufio.Reader, limit int) (string, error) {
+	var b []byte
+	for {
+		part, err := r.ReadSlice('\n')
+		if len(b)+len(part) > limit {
+			return "", errProtocolLineTooLong
+		}
+		b = append(b, part...)
+		if err == nil {
+			return string(b), nil
+		}
+		if err != bufio.ErrBufferFull {
+			return string(b), err
+		}
+	}
+}
+
+// goneSoon reports whether the helper process ends now or within wait.
+// It is used only after a transport error, to tell a one-shot helper that
+// ended between requests from a genuine detector failure.
+func (h *helper) goneSoon(wait time.Duration) bool {
+	select {
+	case <-h.exited:
+		return true
+	default:
+	}
+	if wait <= 0 {
+		return false
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-h.exited:
+		return true
+	case <-t.C:
+		return false
+	}
 }
 
 func baseName(path string) string {
@@ -385,12 +491,19 @@ func onWhat(cpu bool) string {
 // ended for being slow (lazyeo: "pf-serve ended: ggml_metal_device_init:
 // tensor API disabled for pre-M5 …", which every Mac before the M5
 // prints and means nothing).
+//
+// Its exit can be seen before what it said last has been read: on a busy
+// Mac a GPU's "device lost" was still in the pipe, and the status said
+// only "ended (exit status 3)" and no longer that the GPU was reset
+// (#11129). So its stderr is read to the end first, for OutputGrace at
+// most: something it started can hold the other end open for good.
 func (h *helper) died() string {
-	exited := true
-	select {
-	case <-h.exited:
-	case <-time.After(2 * time.Second):
-		exited = false
+	exited := h.hasEnded()
+	if exited {
+		select {
+		case <-h.copied:
+		case <-giveUp(proc.OutputGrace):
+		}
 	}
 	var why []string
 	if s := h.slow.Load(); s != nil {
@@ -404,6 +517,17 @@ func (h *helper) died() string {
 		why = append(why, t)
 	}
 	return strings.Join(why, ": ")
+}
+
+// hasEnded is whether the process is gone, which is seen a moment after its
+// pipes close; one that isn't in 2s has only closed them.
+func (h *helper) hasEnded() bool {
+	select {
+	case <-h.exited:
+		return true
+	case <-time.After(2 * time.Second):
+		return false
+	}
 }
 
 // startup are the lines ggml writes as it starts, every time, on a GPU
@@ -435,12 +559,34 @@ func lastSaid(stderr string, n int) string {
 }
 
 func (h *helper) kill() {
-	h.in.Close()
-	if h.cmd.Process != nil {
+	h.closePipes()
+	h.killTree()
+	select {
+	case <-h.exited:
+	case <-time.After(2 * time.Second):
+	}
+}
+
+// closePipes closes magpie's ends of the helper's pipes at once: a helper
+// that escaped its process tree (a grandchild in a session of its own)
+// can hold the other ends, and an open reader or writer would wait on it
+// forever. Idempotent and safe to call while a request is reading.
+func (h *helper) closePipes() {
+	h.pipes.Do(func() {
+		h.in.Close()
+		h.outf.Close()
+		if h.errf != nil {
+			h.errf.Close()
+		}
+	})
+}
+
+func (h *helper) killTree() {
+	if h.tree != nil {
+		h.tree.Kill()
+	} else if h.cmd.Process != nil {
 		h.cmd.Process.Kill()
 	}
-	<-h.exited
-	h.outf.Close()
 }
 
 // Warm starts pf-serve in the background, where the model is on disk, so
@@ -514,7 +660,7 @@ func end(h *helper) {
 	h.in.Close()
 	select {
 	case <-h.exited:
-		h.outf.Close()
+		h.closePipes()
 	case <-time.After(5 * time.Second):
 		h.kill()
 	}
@@ -556,7 +702,7 @@ func heldBack() error {
 	if srv.lastErr == nil || !time.Now().Before(srv.retryAt) {
 		return nil
 	}
-	return fmt.Errorf("%w; it is tried again in %s, and until then a request it hasn't read is held back at once. To send requests masked by the rules alone, turn the model off in Settings › Privacy",
+	return fmt.Errorf("%w; it is tried again in %s, and until then a request it hasn't read is held back at once. To send requests masked by the rules alone, turn the model off in Settings › Privacy & Security",
 		srv.lastErr, time.Until(srv.retryAt).Round(time.Second))
 }
 
@@ -691,38 +837,50 @@ func (h *helper) classify(texts []string) ([][]redact.Found, error) {
 			// a hung pf-serve: killed, its pipe ends the read below
 			s := fmt.Sprintf("didn't answer in %s (%d KB%s), so magpie ended it", timeout, (size+1023)/1024, onWhat(!h.hello.GPU))
 			h.slow.Store(&s)
-			h.cmd.Process.Kill()
+			h.closePipes()
+			h.killTree()
 		}
 	}()
 	if _, err := h.in.Write(b.Bytes()); err != nil {
-		return nil, fmt.Errorf("%s %s (%v)", baseName(h.cmd.Path), h.died(), err)
+		return nil, &helperCallError{
+			err:       fmt.Errorf("%s couldn't take the request: %w", baseName(h.cmd.Path), err),
+			transport: true,
+		}
 	}
 	beforeRead(h)
 	r := &reader{r: h.out}
 	status := r.u32()
+	if r.err != nil {
+		return nil, r.fail(h)
+	}
 	if status == 1 {
-		msg := r.bytes(int(r.u32()))
+		msg := r.string32(maxProtocolMessage)
 		if r.err != nil {
 			return nil, r.fail(h)
 		}
 		return nil, errors.New(string(msg))
 	}
+	if status != 0 {
+		r.failProtocol(fmt.Errorf("status %d", status))
+		return nil, r.fail(h)
+	}
 	out := make([][]redact.Found, len(texts))
 	for i, t := range texts {
-		n := int(r.u32())
-		if r.err == nil && n > len(t)+1 {
-			r.err = fmt.Errorf("%d spans in %d bytes", n, len(t))
+		n := r.u32()
+		if r.err != nil {
+			break
 		}
-		for j := 0; j < n && r.err == nil; j++ {
+		if uint64(n) > uint64(len(t)+1) {
+			r.failProtocol(fmt.Errorf("%d spans in %d bytes", n, len(t)))
+			break
+		}
+		for j := uint32(0); j < n && r.err == nil; j++ {
 			start, end := int32(r.u32()), int32(r.u32())
 			// pf-serve sends only those over its default threshold, 0.5: Floor
 			score := math.Float32frombits(r.u32())
 			label := string(r.bytes(int(r.u8())))
 			out[i] = append(out[i], redact.Found{Start: int(start), End: int(end), Label: label, Score: float64(score)})
 		}
-	}
-	if status != 0 && r.err == nil {
-		r.err = fmt.Errorf("status %d", status)
 	}
 	if r.err != nil {
 		return nil, r.fail(h)
@@ -734,10 +892,16 @@ func (h *helper) classify(texts []string) ([][]redact.Found, error) {
 // a test to read after pf-serve has exited (TestGPUDeathReadAfterExit).
 var beforeRead = func(*helper) {}
 
+// beforeCopy runs as pf-serve's stderr starts to be read, for a test to
+// read it only after pf-serve has exited (TestGPUDeathSaidAfterExit).
+// Taken before the reader's goroutine starts, so a test can put it back.
+var beforeCopy = func(*helper) {}
+
 type reader struct {
-	r   *bufio.Reader
-	err error
-	b   [4]byte
+	r        *bufio.Reader
+	err      error
+	protocol bool
+	b        [4]byte
 }
 
 func (r *reader) u32() uint32 {
@@ -763,16 +927,41 @@ func (r *reader) bytes(n int) []byte {
 	if r.err != nil {
 		return nil
 	}
+	if n < 0 || n > maxProtocolMessage {
+		r.failProtocol(fmt.Errorf("protocol field of %d bytes exceeds %d", n, maxProtocolMessage))
+		return nil
+	}
 	b := make([]byte, n)
 	_, r.err = io.ReadFull(r.r, b)
 	return b
 }
 
-func (r *reader) fail(h *helper) error {
-	if errors.Is(r.err, io.EOF) || errors.Is(r.err, io.ErrUnexpectedEOF) {
-		return fmt.Errorf("pf-serve %s", h.died())
+func (r *reader) string32(limit int) string {
+	n := r.u32()
+	if r.err != nil {
+		return ""
 	}
-	return r.err
+	if uint64(n) > uint64(limit) {
+		r.failProtocol(fmt.Errorf("protocol field of %d bytes exceeds %d", n, limit))
+		return ""
+	}
+	return string(r.bytes(int(n)))
+}
+
+func (r *reader) failProtocol(err error) {
+	if r.err == nil {
+		r.err, r.protocol = err, true
+	}
+}
+
+func (r *reader) fail(h *helper) error {
+	if r.err == nil {
+		return nil
+	}
+	if errors.Is(r.err, io.EOF) || errors.Is(r.err, io.ErrUnexpectedEOF) || errors.Is(r.err, os.ErrClosed) {
+		return &helperCallError{err: fmt.Errorf("pf-serve %s", h.died()), transport: true}
+	}
+	return &helperCallError{err: r.err, transport: !r.protocol}
 }
 
 // tail keeps the last 4 KB written to it.

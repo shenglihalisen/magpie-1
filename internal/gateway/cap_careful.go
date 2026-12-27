@@ -44,6 +44,12 @@ var (
 func carefulDoubt(a *provider.Account, al provider.Allowance, known bool, model string, caps provider.WindowCaps, now time.Time) string {
 	at, failed, ok := usageRead(a.UsageAgent(), a.User)
 	age := now.Sub(at)
+	if known && a.UsageAgent() == "claude" && provider.ClaudeReadsAsked() {
+		// Claude's allowance read only when the user asks: its last
+		// reading is what routing goes by, however old. Held for its age,
+		// the account would answer nothing till the next refresh.
+		return ""
+	}
 	switch {
 	case !ok:
 		return "its usage hasn't been read yet"
@@ -87,11 +93,11 @@ func readCareful(ctx context.Context, ps []provider.Provider, models []string) {
 				continue
 			}
 			caps := provider.HoldCaps(p, a.Agent, a.User)
-			if !caps.Holds() {
+			if !caps.HoldsAt() {
 				continue
 			}
 			al, known := allowances(a.UsageAgent())[a.User]
-			if carefulDoubt(a, al, known, models[i], caps, now) == "" {
+			if carefulDoubt(a, al, known, acct.OwnModelID(models[i]), caps, now) == "" {
 				continue
 			}
 			key := a.UsageAgent() + "/" + strings.ToLower(a.User)
@@ -147,13 +153,13 @@ func anyCareful(ps []provider.Provider) bool {
 
 // capShare is the cap caps hold an account at, for saying so: its own,
 // else the lowest a window of it has, else 100 (credits not spent).
-func capShare(caps provider.WindowCaps) int {
+func capShare(caps provider.WindowCaps) float64 {
 	if caps.All >= provider.MinCap && caps.All <= provider.MaxCap {
 		return caps.All
 	}
-	share := 100
-	for _, v := range caps.Windows {
-		if v >= provider.MinCap && v < share {
+	share := 100.0
+	for id := range caps.Windows {
+		if v := caps.Window(id); v >= provider.MinCap && v < share {
 			share = v
 		}
 	}

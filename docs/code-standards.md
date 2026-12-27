@@ -20,6 +20,7 @@ describe and review a change to a subsystem is in the
 | magpie's default never overrides a value the user set. | Before writing a key, list everywhere the agent or magpie reads that setting from, and test with a user-set value present. A migration that rewrites a setting names the users who set it themselves, and leaves their value alone or says in the release why not. CLAUDE_CODE_AUTO_COMPACT_WINDOW overrode the user's own autoCompactWindow for ~150 releases (602d4ec6). On 10-10 four fixes (603dc0c4, 5aca7d09, c65d9fb4, d9bf7c1c) each started without a test holding a user-set value. On 10-17 5a2414acd turned every unmarked Essentials preset into All, including one a user picked with `magpie plugin preset essentials` (#2749). |
 | A size budget is met, not raised. | A change that reaches a budget (app.js, the core scripts) moves something out first: to a plugin page, a lazily loaded file like `updatesource.js`, or code it replaces. A raise names what the owner agreed to, not "nothing left to move". Comments are not what gets cut: the budget counts code. After a rebase, run the budget test again at the pushed head. app.js's budget rose four times in 2.5 days to 1,269,000 (85eef5d87, #2710). On 11-12 coreScriptBudget rose four times in one afternoon, 1,089 bytes, with nothing moved out (d96403141, 05cadcafd, 4519eea71, 09e2eef0d). A raise says why in its commit body, never in the budget's own comment: by 11-30 the two constants' comments had grown to 46KB of "+N for …, no page to move it to", one line every raise rewrote (cleared in 1125b77ef). |
 | Work on a path every request or poll takes is costed at that rate. | A read, parse or scan added to a request, a poll or an API every page asks is timed on its largest input and kept (memo, fingerprint of what it read) when the input hasn't changed. Put a body scan after the cheap checks that rule it out. 644f4316f read Codex's consumption again on every 15s Sessions poll (019199e0f). b14784c03 ran `failure` over every passing reply, and a 24MB one waited past its client's timeout on CI (7ac20247a, 10-18). On 12-02 #8491's patch re-read every synced day since a typed balance on each /api/providers poll (1cdf1dac0). |
+| An edit to a file a cache is keyed by says what it costs. | internal/usage's requests-v1.bin is named by a hash of rowSource's files (the `//go:embed` list in request_disk.go), and log-v1.bin by logSource's. One byte changed in a rowSource file makes every user's next start read every call shard again: on a long history ~14 s of CPU and ~2.6 GB of allocations. Keep the change out of those files when it can live elsewhere (log_index.go and probes.go are logSource only, a cheap re-read; what only asks the rows, the page's queries, sums and pairings, is in request_query.go, which is in neither). When it can't, the commit body says the cache rebuilds, and TestRowSourceKeyMovesOnPurpose's key is set again in the same commit. A change shipped this way stays: putting it back costs every upgrader a second rebuild. e8e3a3eb2 (11-27) reused one Record in usage.go and was put back in v0.1.4971; a610e77382 (12-06) threaded settings through ledger.go and shipped in v0.1.5765 to v0.1.5767; 570cf7fa7c (12-08) unrolled rowChunk's string slots in request_page.go inside a 9,187-line perf commit and shipped in v0.1.5915. None of the three bodies named the rebuild. |
 | Checks cover the edges the change touches. | For numbers, check the boundaries. For paths, check each platform (macOS, Linux, Windows). For concurrency, check races and stale state. Pick checks by risk. |
 
 ## Tests
@@ -27,17 +28,22 @@ describe and review a change to a subsystem is in the
 | Rule | What a reviewer looks at |
 | --- | --- |
 | A fix comes with a test that fails without it. | The reviewer puts the old code back and runs the test, and the test must fail. A PR description says what it failed with. A test named for a guarantee goes red when that guarantee is broken by hand: #1318's TestHistoryWriteHoldsNoWaiter passed with the waiter held (#1358). On 10-12 bbe8825c0's memo test passed with its eviction reversed (9dd5917a4), and on 10-13 e21b1dbc1's tests passed with is_error dropped (cc93b566e). |
-| A test never reaches the network. | A vendor's page or API is served from httptest, built from bytes saved from the real one. A package comes from a lock file, not a registry's latest. Break the change and watch where the test's requests go. 9755201b opened ChatGPT and hung on its Cloudflare challenge. On 10-11 a library test reached the real GitHub with the icon proxy off (f04792f9). On 10-13 TestPiPackage tested npm's latest pi that minute (f230fa23b), and plugin and cli tests waited 30s on the real models.dev (bde11c778). |
+| A test never reaches the network. | A vendor's page or API is served from httptest, built from bytes saved from the real one. A package comes from a lock file, not a registry's latest. Break the change and watch where the test's requests go. 9755201b opened ChatGPT and hung on its Cloudflare challenge. On 10-11 a library test reached the real GitHub with the icon proxy off (f04792f9). On 10-13 TestPiPackage tested npm's latest pi that minute (f230fa23b), and plugin and cli tests waited 30s on the real models.dev (bde11c778). `testenv.Main` now refuses, and names on stderr, whatever leaves this computer; a package whose TestMain isolates itself calls `testenv.Offline`, and `TestEveryPackageStaysOffTheNetwork` fails for a package that comes without either (#2661). A test that passes only because of the refusal proves nothing: serve the vendor. |
 | Tests use real inputs. | Fixtures look like real requests, real serialized output and real files on disk. That includes missing fields, empty values and defaults. |
 | Tests check behavior, not implementation. | Assert what the user or caller needs. Formatting changes and internal refactors shouldn't break a test, unless exact bytes are the requirement. |
 | A test that fails on `main` is a bug to fix now. | "Fails the same on origin/main" is not a baseline, and neither is "fails under the full run, passes alone". Fix it at its cause, or open an issue naming the cause, in a commit of its own, before shipping on top of it. From 10-05 to 10-07 dozens of commits shipped past red tests. Some were real bugs: a data race (a45b3e09), test order (bfe8bcaf), and click-scroll red since 5d871723 while dcbae2ef, 76d82528 and b2345078 shipped past it. Run `go test -race -count=20 -run X` before calling a Go test a flake. |
-| A red's issue is read to its last comment, and a patch on it is taken first. | Before filing, commenting on or shipping past a red, search its test's name and read every comment. "Seen again" is not work on it: take it, or say who has it. A patch posted there is reviewed and ported before anyone writes another. #1794 got four "seen again" comments before anyone took it (10-12). #2444 had ump45nose's patch for 22 hours while two sessions commented, until CI went red at f191d6423 (10-17). JoeyWu-tech's #3568 patch, with red-on-old tests, waited three days until 0a7633136's CI went red and 11c427eaa ported it (10-28). |
+| A red's issue is read to its last comment, and a patch on it is taken first. | Before filing, commenting on or shipping past a red, search its test's name and read every comment. "Seen again" is not work on it, and neither is filing it: whoever files a red on main takes it, or names who has it. A patch posted there is reviewed and ported before anyone writes another. #1794 got four "seen again" comments before anyone took it (10-12). #2444 had ump45nose's patch for 22 hours while two sessions commented, until CI went red at f191d6423 (10-17). JoeyWu-tech's #3568 patch, with red-on-old tests, waited three days until 0a7633136's CI went red and 11c427eaa ported it (10-28). #9893 was filed by the review with no owner while ubuntu CI went red at three commits in a row; yishu-ziyu's patch, posted an hour later, was ported in 331d091c52 (12-12). |
 | A check that a value is gone looks past text magpie or the test made up. | A substring check strips placeholders and stand-ins first, or looks for a value no port, id, time, hash or random name can spell (letters only, longer than a few characters). 6c099edd's "ops" was in a placeholder's suffix ({{HOSTNAME_mlopsiy3}}, f0453192, 10-10). On 11-10 a port and then a route_id held TestSearchAPIFailureKeepsNoURL's "4410" (17b9b5b03). On 11-15 TestMoreKinds' "ops" was in the made-up user name zpxopsat (#4345, filed 11-12 as "passes on rerun"); a key found to spell it reproduces the red. |
 | Tests stay out of the real machine. | Run them under a temp HOME with Go's caches pinned (see the snippet in [provider-plugins.md](subsystems/provider-plugins.md)). Never touch a real agent's config or `~/.config/magpie`. An agent's variable goes in `agentenv.Vars`, so the sandbox clears it. |
 | Whatever a test starts ends when the test does. | A fake process, a goroutine or an async refresh a test sets going is stopped or waited for before the test returns, or it writes into the next test's folder ("directory not empty") or spins for days. A package that isolates itself in its own `TestMain` instead of `testenv.Run` sets what testenv sets, `testenv.Marker` included. TestClaudeSignInByPaste's fake polled for 2 days (38a0f470). On 10-11 a CLI-identity ask outliving its test broke the next one (#1524): 4ee3a76b fixed it in internal/gateway only, 9c377231 for every package through the marker, which the gateway never set (a349de82). The helper every test goes through (a new HOME, a reset of shared state) stops or waits for what is still out before the next test starts, and before `t.Setenv` gives HOME back: a write that reads HOME when it runs lands outside the test. #6761's plugin host (11-15); on 11-27 fakeReach dropped reach.m under a probe an earlier test left out and panicked internal/agent on CI (5456743b7), and pageHome's chunk write outlived its test (#4390, bcb683af5). |
 | A path or rule that differs by OS is tested on each OS. | A test that sets a folder variable (HOME, XDG_*, APPDATA) sets it before anything reads a path from it, gives the sandbox every variable the code reads, and forces the OS switch where the code has one. A change whose paths or rules differ by OS runs on Linux (`wsl-run`) as well as macOS; with the Linux box down, say so and wait for CI's ubuntu job before building on it. ee7a9b24a (10-11) read Grok App's folder from an XDG_DATA_HOME the sandbox didn't set (f38f65030). 8472f8a096 (12-04) took away only the programs of agents that Linux detects by folder (#8993). 32a6edd7ae (12-05) set XDG_CONFIG_HOME after placing files under the folder it moves on Linux (#9038). |
+| A new GUI test file runs the guards that read every GUI file. | With a file added or changed under `internal/gui/tests`, run the source guards CI's cli job runs (the "GUI guards that need no browser" step in test.yml: nav-timeout, page-going, i18n-keys, i18n-en-no-cjk). They take under a second and read every file there, so running only the new file misses them. A page given a short `setDefaultTimeout` gets `setDefaultNavigationTimeout(60000)` too. The cli job was red from this on 11-18 (cf20df721 to 2acc2660e), three times on 12-02, and on 12-09 at cfa7838ad6 until decf35d977, after 257285d337 and be5f4dca76 ran their own routing files only. On 12-11 618218c831 added panel-routing-hover.test.cjs, ran it beside the Routing files and `go test ./internal/gui`, and the cli job was red until 6b8f7e6c6b. internal/gui's TestGUITestPagesLoadWithAMinute is now the guard's twin, so the package an asset change runs catches it. |
 | One full suite runs on a machine at a time. | A full `go test ./...` or GUI suite waits for the one already running on that machine (mote, then mica), and a record from a run beside another suite is not a pass. Its reds are named with an issue each, not "files this change doesn't touch". On 10-16 three suites from one session at load 300 to 400 all timed out (#2557). On 10-17 three `go test ./...` runs and ~35 GUI runners shared one box, and a run's Go cache was trimmed mid-run by another (#2544, #2645). On 11-16 64c426158 ran the whole GUI suite on mica beside another session's full suite and was pushed with 90 reds named only by page (accounts, Details, keys, plugins, providers). |
 | A record is written once its run has ended. | A body names the result of a run that finished: "still running at push" or "N in, M red when this was written" is not a record, and every red in it is named with its issue. ca9b5048e (10-28) recorded 531 ok and 5 red with its run going on, and routing-model-rest, not among the five, went 20 of 20 red (a8098a886). On 11-18 97e0ecdaa recorded 3736 tests in and 127 red, named issues for some files and left the rest to another session's rerun. "Runs after the push; result follows" is a promise no session keeps: 9b538a3f3's GUI suite (12-02) left #4388 red for five weeks, the 12-04 routing stack (52346d8107 to 300aaac156) left group-share and routing-group-planbars (#8998) red on every run, and 0e3c70b787 (12-04) and 7a7a01a0c4 (12-05, "queued on mote… not finished at push") never wrote a result anywhere. When the suite can't finish first, run the files and packages that draw or call what the change moves, and say the full run wasn't done. |
+| A bound on process-wide bytes measures the call alone. | runtime.MemStats' TotalAlloc and Mallocs count every goroutine and every cost the process grew, so the least of several rounds takes out a burst but not a steady cost. Before raising or reshaping such a bound after a red, profile the full package run against the test run alone (`pprof -base`) and remove what differs at its cause. A call that reads the environment compacts it first (`testenv.CompactEnv`): on Unix each unset variable keeps a slot os.Environ() copies. #8886 (12-02) and #7032 were red from that copy, 401 KB a read for 144 live variables in internal/gui; 8c00b130f5's least of five polls (12-04) left #7032 red on macOS CI until 00bf1c0852 (12-06). |
+| A byte or allocation count runs once under -race before it lands. | The race detector allocates for itself and lets sync.Pool drop a quarter of what is put back, so a TotalAlloc, Mallocs or AllocsPerRun bound that holds in the plain run can be 2 to 16 times over under -race, and CI's Race step runs every such test. Run the new test once with `-race`; gate the count on the package's `raceOn` (race_on_test.go / race_off_test.go) and keep checking the output under -race. A budget that needs a pool or cache warm holds with it empty, or counts what the pool made (9b5082f62f). 3ae84cf1f6, ba0ab5f203, 930558481f and 948db44e76 (12-09) and 9430d7a180 (12-10) each turned the race job red; 36f6f507ae's TestWriterStreamAllocates (12-13) took 138 times its 1 MB stream under -race against 8.5 without it, red on every race run and in a downstream fork's CI until da6dc9bde4 (#10100). |
+| A test that counts days holds every clock it reads. | Today, a week, a day's key: a fixture stamped "a minute ago" or "5 to 50 minutes back" from the real now falls on yesterday in the first minutes after midnight, and CI runs in UTC at every hour. Hold the package's clock (usage's `holdClock`) at noon, or put the fixture at noon of a day, and check every clock the path reads, a file's mtime included: Linux stamps files from a coarse clock that can read before a `time.Now()` taken just earlier. Inject a "now" just after midnight and see it fail before the fix; run once with TZ=UTC and once in a far zone. 3c4b4dc97 (#1591, 10-14) held one clock and not the overview's; #8606's rollouts 5 to 50 minutes back were counted on two days (b7b166d52, 12-03); TestGLM54UsageRowPriced read $0 at 00:01 UTC (e3bd55a65c, 12-12); #9893. |
+| A test never swaps time.Local. | Every time.Now, time.Unix and Format in local time reads the package variable time.Local, so `time.Local = loc` (testenv.Zone included) races any goroutine an earlier test left running: a conn finishing, a request's narrowWhenRead, a gateway's 30s idle-release timer. Waiting on one such reader leaves the next. The code under test takes its zone from a variable of its own (as memoryStamp's memoryZone does), and a timer that can outlive its test times itself on the monotonic clock (time.Since of a time.Now taken at start reads no time.Local). 4028687b8 (11-12) raced an http conn on macOS -race; 4a49c29217's TestHistoryDaysInTheZoneSet raced narrowWhenRead on ubuntu CI (5216611303 waited on it, 12-07) and then, at 570cf7fa7c, the idle release (a29156e483, 12-08). #2949, #4360 and #7103 are the open rest of the class. |
 | A timing test leaves room on both sides. | Never bound a test by wall-clock time a loaded runner can exceed, and keep a threshold classifier's fixture far from every threshold it has. Reproduce a timing failure by injecting the delay (a held write, a late first arrival), not by rerunning until it fails, and list every timing assumption in the test when fixing one. 319b72c7 fixed one of two loops sharing a 2000-line bound and the other went red 9h later (229ce19a). On 10-11 TestMaxRPM's flake was a real gap: a first request that reached the vendor late let the vendor see one too many in its minute (ce1ecaa4), and the queued-stream tests timed the client's clock under CPU starvation (3f4287e6). |
 
 ## Acceptance criteria
@@ -77,24 +83,60 @@ listed as not run, never left out.
    test that pinned the old text. On 10-13 four commits ran chosen
    packages and turned main red this way: 6fa3109ea (494609866),
    43d8a5633 (24146c031), 5617281f5 and cdb7b5ff7 (c6de0d2a5).
+   On 12-06 865726e644 (context-mode, 1215 lines) ran four packages,
+   and its new reader of Codex's config.toml called toml.Unmarshal.
+   internal/edit's TestTOMLReadsGoThroughUnmarshalTOML turned main red on
+   ubuntu and macOS until bd94579b3b.
+   Chosen tests inside a package miss that package's guards too. On
+   12-09 7e9e7d515a (#9532) and 7ba8026897 (#9314) added balanceText and
+   marker to QuotaSpan, ran "internal/provider balance, marker and
+   Checkin tests" by name, and pushed with the full suite "queued, not
+   finished". TestQuotaSpanCarriesEveryWindowField, in the same package,
+   reflects over every QuotaSpan field, and was red on ubuntu and macOS
+   CI from 721f0f4ff7 (#9617). A whole package is minutes; run it.
+   On 12-11 fcd590f9de added Provider.OffUntil and ran internal/provider
+   with -run 'TimedOff|OffByHand|OffTime'; TestProviderFieldsSortedForSync
+   was red on ubuntu and macOS CI from 36452ae8cc, and the field it named
+   was a real sync bug (fixed in 0519686e6b).
+   On 12-13 d7a85c7896 gave Codex the first agent field with no
+   Options, fixed the non-test readers that assumed every field has
+   them, and ran internal/agent with -run 'Codex|Picks|OwnModels|
+   EveryField|Orca|Own'. TestDriftUnwiredEveryAgent and four other
+   every-agent loops in the package's tests called g.Options on it,
+   and the panic took internal/agent down on ubuntu and macOS CI until
+   768ac7b437. When a change ends something code took as always true,
+   grep the tests for it as well as the callers.
+   A change to Windows behaviour runs, on the Windows box (`win-run`),
+   every package that uses what it changed: Windows CI only compiles
+   the tests, so a Windows-only red shows nowhere else. On 12-11
+   118c3563d7 (#9712) made Orca on Windows need Orca.exe and ran
+   internal/agent's TestOrca tests there; internal/gui's
+   TestOrcaAndCodexSwitchTogetherSaidAPI still made Orca from its data
+   folder alone and was red on Windows until d401241b15. TestCursor was
+   red there for three days the same way (10-08), and 023a56373 shipped
+   past ten Windows reds called "the same at origin/main" (11-16).
    A guard that keeps being missed gets a twin in the package the change
    runs: internal/gui's TestEveryRouteIsNamedForTheCLI for a new route,
    internal/agent's TestEveryAgentNamedForTheLibrary for a new agent
    (red on main four times before it, last at 00b2c11a6, 11-17), and
-   its TestEveryFieldLabelHasTUIZh for a new field's label (618bfc1a9).
+   its TestEveryFieldLabelHasTUIZh for a new field's label (618bfc1a9),
+   and internal/gui's TestGUITestPagesLoadWithAMinute for a GUI test
+   page's navigation timeout (618218c831, 12-11).
    A change under `site/public/docs` ends with `node search-index.mjs`
-   in site/ (it writes llms-full.txt, search/*.json and
-   docs-index.sums), then `node --test site/*.test.mjs` from the repo
+   in site/ (it writes llms-full.txt, search/*.json, sitemap.xml,
+   sitemap-dates.tsv and docs-index.sums: commit all it changed), then `node --test site/*.test.mjs` from the repo
    root: those files are built from the pages and committed, and a Go
    change that adds a docs row left them stale on main five times from
    11-13 to 11-17 (459d668b3, 256910f17, 9dcec6751, dbbb2f26b,
    00b2c11a6). Every package using testenv now fails its run while a
-   page differs from docs-index.sums.
+   page differs from docs-index.sums, or from the sitemap's own hashes
+   and days (left out twice on 12-25, #11437).
 4. **GUI tests in both engines.** A change to `internal/gui/assets` runs the
    Playwright tests it touches in Chromium and WebKit (`make test-ui`, or
    `BROWSER=webkit node --test …`). The suite must also pass in Chinese,
-   English, and `gui-zh-tw`/`gui-ja`/`gui-de` (every string has its
-   Traditional Chinese, Japanese and German, with the same placeholders).
+   English, and `gui-zh-tw`/`gui-ja`/`gui-de`/`gui-ko` (every string has
+   its Traditional Chinese, Japanese, German and Korean, with the same
+   placeholders).
    CI doesn't run this suite, so it is run locally. Run the whole suite, not only the touched page's tests, when a
    change adds an API the GUI calls, a selector or class other pages share,
    a CSS feature older WebKit lacks (`:has()`), or a layout breakpoint. On
@@ -142,14 +184,14 @@ A release counts only when all of these hold:
 - A CI Test run on the tagged commit, or a later one containing it, finished
   green. A run cancelled by the next push is not a pass.
 - The tag `vX.Y.Z` is on `main`, an ancestor of `origin/main`.
-- The release in `yetone/magpie-releases` has all 17 assets.
+- The release in `yetone/magpie-releases` has all 31 assets.
 - That release is marked Latest, the highest version.
 
 Check `git tag` for the next free version first, because releases can be
 made from more than one place. `git fetch --tags` and check the commit
 isn't tagged already: on 10-12 two sessions tagged 396a6a3d4 a minute
 apart, and the lower v0.1.1192 became Latest. A tag is not a release:
-check the release exists with its 17 assets before naming the version to
+check the release exists with its 31 assets before naming the version to
 anyone, and file a release whose build failed instead of letting the next
 tag cover it. v0.1.1213 (hdiutil "Resource busy") and v0.1.1218 (notarising
 lost the network) were never published, and nobody noticed the first for

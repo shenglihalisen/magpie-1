@@ -35,7 +35,7 @@ import (
 // Their files are served under
 // pluginPagePrefix and a token only this run of magpie hands out, with a
 // policy that lets the page load nothing but its own files and reach
-// nothing over the network; it has no way to magpie's /api (apiFramed),
+// nothing over the network; it has no way to magpie's /api (apiFramed, appPageOnly),
 // and what it may read of magpie's it asks the window for, which asks
 // /api/plugin-pages/read for the reads its package declared.
 
@@ -152,7 +152,10 @@ func windowParts() (pages []pluginPage, panels []pluginPanel) {
 		}
 		return gives[spec]
 	}
-	for _, e := range plugin.Load().Plugins {
+	l := plugin.Load()
+	// a service another plugin's shares a port with runs on one of its own
+	moved := plugin.MovedServices(l)
+	for _, e := range l.Plugins {
 		if e.Off {
 			continue
 		}
@@ -180,7 +183,7 @@ func windowParts() (pages []pluginPage, panels []pluginPanel) {
 			tok := pageToken(e.Spec)
 			rel, _ := filepath.Rel(spec.Dir, spec.File)
 			p := pluginPage{Spec: e.Spec, Name: name, Key: key, Title: spec.Title, Titles: spec.Titles, Reads: reads, token: tok, dir: spec.Dir,
-				URL: pluginPagePrefix + tok + "/" + filepath.ToSlash(rel), file: filepath.ToSlash(rel), hosted: !only, options: e.Options, KeepAlive: spec.KeepAlive}
+				URL: pluginPagePrefix + tok + "/" + filepath.ToSlash(rel), file: filepath.ToSlash(rel), hosted: !only, options: moved[e.Spec].Apply(e.Options), KeepAlive: spec.KeepAlive}
 			if !only {
 				p.service = spec.Service
 			}
@@ -468,8 +471,9 @@ func servePluginPage(rw http.ResponseWriter, r *http.Request, web bool) {
 // apiFramed is whether r is a request for /api that no page of the window's
 // own makes: one from a sandboxed frame (Origin: null, which a plugin's
 // page's fetch would send were its policy not to stop it), one that loads
-// /api into a frame, or one another site's page sends. The desktop
-// window's /api has no key, so this is what keeps a plugin's page out.
+// /api into a frame, or one another site's page sends. It is for a browser
+// (magpie web). WebKit names none of these on a custom scheme's requests, so
+// in the desktop window appPageOnly is what keeps such a page out.
 func apiFramed(r *http.Request) bool {
 	if !strings.HasPrefix(r.URL.Path, "/api/") {
 		return false
@@ -482,6 +486,31 @@ func apiFramed(r *http.Request) bool {
 		return true
 	}
 	return r.Header.Get("Sec-Fetch-Site") == "cross-site" && r.Header.Get("Sec-Fetch-Dest") != "document"
+}
+
+// keepAbsentPages is the sidebar order dragged to, order, with the pages
+// of old it leaves out kept where they were, each after the page it
+// followed. The sidebar sends every page it shows, so those are the pages
+// of a plugin removed or turned off (chen on Discord): installed again or
+// turned back on, it has its page back in its place, a drag made
+// meanwhile or not.
+func keepAbsentPages(old, order []string) []string {
+	out := make([]string, 0, len(order)+len(old))
+	for _, k := range order {
+		if k = strings.TrimSpace(k); k != "" && !slices.Contains(out, k) {
+			out = append(out, k)
+		}
+	}
+	after := -1 // where in out the last page of old that is there sits
+	for _, k := range old {
+		if i := slices.Index(out, k); i >= 0 {
+			after = i
+			continue
+		}
+		after++
+		out = slices.Insert(out, after, k)
+	}
+	return out
 }
 
 // pluginPageRoutes are the routes of the plugins' pages and panels. web is
@@ -530,7 +559,7 @@ func pluginPageRoutes(mux *http.ServeMux, web bool) {
 			fail(rw, err)
 			return
 		}
-		s.PluginPageOrder = in.Order
+		s.PluginPageOrder = keepAbsentPages(s.PluginPageOrder, in.Order)
 		if err := settings.Save(s); err != nil {
 			fail(rw, err)
 			return
@@ -538,6 +567,44 @@ func pluginPageRoutes(mux *http.ServeMux, web bool) {
 		writeJSON(rw, settingsState())
 	})
 	// the sidebar's Plugins group folded under its heading, or open
+	// a sidebar group folded or opened under its heading (pluginfold.js):
+	// Work, Models, Insights, Extend or Plugins, the last kept as before
+	mux.HandleFunc("POST /api/nav/fold", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Group  string
+			Folded *bool
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, 4<<10)).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if in.Folded == nil || !slices.Contains(navGroups, in.Group) {
+			http.Error(rw, `send "group" (work, models, insights, extend or plugins) and "folded"`, http.StatusBadRequest)
+			return
+		}
+		s, err := settings.LoadChecked()
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		if in.Group == "plugins" {
+			s.PluginPagesFolded = *in.Folded
+		} else {
+			s.NavFolded = slices.DeleteFunc(s.NavFolded, func(g string) bool { return g == in.Group })
+			if *in.Folded {
+				s.NavFolded = append(s.NavFolded, in.Group)
+			}
+			if len(s.NavFolded) == 0 {
+				s.NavFolded = nil
+			}
+		}
+		if err := settings.Save(s); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
+	// the Plugins group's alone, what a window before nav/fold sends
 	mux.HandleFunc("POST /api/plugin-pages/fold", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct{ Folded *bool }
 		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, 4<<10)).Decode(&in); err != nil {
@@ -597,6 +664,29 @@ func pluginPageRoutes(mux *http.ServeMux, web bool) {
 		}
 		writeJSON(rw, v)
 	})
+	// whether a page's local service keeps the desktop window out of its
+	// frame (pageframed.go): asked once the page said hello
+	mux.HandleFunc("POST /api/plugin-pages/framed", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Spec string `json:"spec"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, 64<<10)).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		out := map[string]string{}
+		if window := windowOrigin(r); window != nil && !web {
+			for _, p := range pluginPages() {
+				if p.Spec == in.Spec {
+					if v := framedRefusal(r.Context(), &p, window); v != "" {
+						out["refused"] = v
+					}
+					break
+				}
+			}
+		}
+		writeJSON(rw, out)
+	})
 	// a page's or a panel's own options, as plugins.json keeps them: no
 	// other plugin's
 	mux.HandleFunc("POST /api/plugin-pages/options", func(rw http.ResponseWriter, r *http.Request) {
@@ -604,8 +694,8 @@ func pluginPageRoutes(mux *http.ServeMux, web bool) {
 			Spec    string          `json:"spec"`
 			Options json.RawMessage `json:"options"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, 64<<10)).Decode(&in); err != nil {
-			fail(rw, err)
+		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, optionsBody)).Decode(&in); err != nil {
+			fail(rw, optionsRead(err))
 			return
 		}
 		if _, _, ok := windowOf(in.Spec); !ok {
@@ -624,6 +714,19 @@ func pluginPageRoutes(mux *http.ServeMux, web bool) {
 				http.Error(rw, "a page sets its options once a second at most", http.StatusTooManyRequests)
 				return
 			}
+			// the port magpie moved its service to, handed back as the
+			// page was told it, is not one to keep: what plugins.json had
+			// for it stays
+			if m := plugin.MovedServices(plugin.Load())[in.Spec]; m != nil {
+				if p, ok := opts[m.Option].(float64); ok && p == float64(m.Port) {
+					delete(opts, m.Option)
+					for _, e := range plugin.Load().Plugins {
+						if v, had := e.Options[m.Option]; e.Spec == in.Spec && had {
+							opts[m.Option] = v
+						}
+					}
+				}
+			}
 			if err := plugin.SetPageOptions(in.Spec, opts); err != nil {
 				fail(rw, err)
 				return
@@ -631,7 +734,9 @@ func pluginPageRoutes(mux *http.ServeMux, web bool) {
 		}
 		for _, e := range plugin.Load().Plugins {
 			if e.Spec == in.Spec {
-				opts := e.Options
+				// as the plugin runs with them: its service's port is the
+				// one magpie moved it to, if it did
+				opts := plugin.RunOptions(e.Spec, e.Options)
 				if opts == nil {
 					opts = map[string]any{}
 				}
@@ -641,6 +746,22 @@ func pluginPageRoutes(mux *http.ServeMux, web bool) {
 		}
 		writeJSON(rw, map[string]any{})
 	})
+}
+
+// optionsBody is how much a request that sets a plugin's options may
+// carry: plugin.MaxOptions, and room for the rest of the request.
+const optionsBody = plugin.MaxOptions + 64<<10
+
+// optionsRead is a request's read error, the request one that sets a
+// plugin's options: one cut off at optionsBody is options over the limit,
+// said as such (413, options_too_large), never Go's "http: request body
+// too large" (#5688).
+func optionsRead(err error) error {
+	var cut *http.MaxBytesError
+	if errors.As(err, &cut) {
+		return &plugin.OptionsTooLargeError{}
+	}
+	return err
 }
 
 var pageSets = struct {
@@ -664,14 +785,27 @@ func pageSetAllowed(spec string, now time.Time) bool {
 func pageRead(read string, params map[string]any) (any, error) {
 	switch read {
 	case "providers:list":
-		// a name and an id each: no key, no account, no address
+		// a name, an id and the logo the Providers page draws each: no key,
+		// no account, no address. The logo is a data: picture (pageIconOf),
+		// a page's only kind, and none for a provider with no logo of its
+		// own (chen on Discord: page-chat's model menu drew a letter for
+		// every built-in logo, which its service can't read out of magpie)
 		type prov struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
+			ID   string    `json:"id"`
+			Name string    `json:"name"`
+			Icon *pageIcon `json:"icon,omitempty"`
 		}
 		out := []prov{}
+		icons := map[string]*pageIcon{}
 		for _, p := range provider.All() {
-			out = append(out, prov{ID: p.ID, Name: p.Name})
+			ic, seen := icons[p.Icon]
+			if !seen {
+				if got, ok := pageIconOf(p.Icon); ok {
+					ic = &got
+				}
+				icons[p.Icon] = ic
+			}
+			out = append(out, prov{ID: p.ID, Name: p.Shown(), Icon: ic})
 		}
 		return out, nil
 	case "usage:day":
@@ -686,6 +820,9 @@ func pageRead(read string, params map[string]any) (any, error) {
 			return nil, fmt.Errorf("no period %q: today, 7d or 30d", period)
 		}
 		s := usage.Summarize(period)
+		if usage.NotCounted(s.Calls) != nil {
+			return nil, errPageUnread
+		}
 		type model struct {
 			Model  string  `json:"model"`
 			Calls  int     `json:"calls"`
@@ -740,4 +877,20 @@ func pageRead(read string, params map[string]any) (any, error) {
 func isHTML(rel string) bool {
 	ext := strings.ToLower(filepath.Ext(rel))
 	return ext == ".html" || ext == ".htm"
+}
+
+// navGroups are the sidebar's groups a heading folds (index.html's
+// data-gl, and Plugins)
+var navGroups = []string{"work", "models", "insights", "extend", "plugins"}
+
+// navFolded is what boot.js says is folded: the groups settings.json
+// keeps, in the sidebar's order, a name it doesn't know left out
+func navFolded(s settings.Settings) []string {
+	var out []string
+	for _, g := range navGroups {
+		if g == "plugins" && s.PluginPagesFolded || g != "plugins" && slices.Contains(s.NavFolded, g) {
+			out = append(out, g)
+		}
+	}
+	return out
 }

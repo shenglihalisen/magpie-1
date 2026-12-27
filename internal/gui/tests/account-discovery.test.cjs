@@ -1,5 +1,5 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
-// Settings → Privacy → Subscription accounts (#1535, MaxHaiCom): whether
+// Settings → Privacy & Security → Subscription accounts (#1535, MaxHaiCom): whether
 // magpie reads the agents' own sign-ins (Claude Code's and Codex's files,
 // the Keychain) at all. On by default; Off first asks, naming the
 // subscriptions it stops (#1761: a click that didn't mean it left a user with
@@ -14,7 +14,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
-const { openPart } = require("./reader.cjs");
+const { openPart, reach } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 
@@ -93,8 +93,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
     for (const [lang, head, name, ask, take] of [
       ["en", "Agents' sign-ins", "Subscription accounts", "Turn off subscription accounts?", "Turn them off"],
-      ["zh", "智能体登录", "订阅账号", "关闭订阅账号？", "关闭"],
-      ["zh-TW", "智慧體登入", "訂閱帳號", "關閉訂閱帳號？", "關閉"],
+      ["zh", "Agent 登录", "订阅账号", "关闭订阅账号？", "关闭"],
+      ["zh-TW", "Agent 登入", "訂閱帳號", "關閉訂閱帳號？", "關閉"],
       ["ja", "エージェントのサインイン", "サブスクリプションアカウント", "サブスクリプションアカウントをオフにしますか？", "オフにする"],
       ["de", "Anmeldungen der Agenten", "Abo-Konten", "Abo-Konten ausschalten?", "Ausschalten"],
     ]) {
@@ -171,8 +171,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             "a save of another setting turned discovery back on");
 
           // Mask secrets on draws what is done with each kind above it
-          await toRow();
-          await page.locator("#discoveryList .opt").nth(1).click();
+          const on = page.locator('#discoveryList [data-seg="on"]');
+          await reach(page, on);
+          await on.click();
           for (let i = 0; i < 50 && posts.length < 2; i++) await page.waitForTimeout(50);
           assert.deepEqual(posts.at(-1), { off: false });
           await page.waitForFunction(() => document.querySelectorAll("#discoveryList .opt")[1]?.classList.contains("on"));

@@ -58,9 +58,10 @@ window.tlsTyped = (draft, body) => {
   for (const k of ["clientCert", "clientKey", "serverCA", "serverPin"]) if (draft[k] != null) body[k] = draft[k].trim();
   if (draft.resolve) body.resolve = draft.resolve;
   if (draft.addresses) body.addresses = draft.addresses;
+  if (draft.mediaURL != null) body.mediaURL = draft.mediaURL;
 };
 
-window.tlsCertRows = function ({ p, pr, draft, at, certTakes, http1Takes, onHTTPS, addressOf, asTyped, show, save }) {
+window.tlsCertRows = function ({ p, pr, draft, at, certTakes, http1Takes, onHTTPS, addresses, asTyped, show, save }) {
   if (!at.isConnected) return;
   const rows = [], saves = [];
   const keep = (f) => saves.push(f);
@@ -71,12 +72,14 @@ window.tlsCertRows = function ({ p, pr, draft, at, certTakes, http1Takes, onHTTP
     box.onchange = () => { draft.http1 = box.checked; };
     const row = field(t("HTTP version"), tickRow);
     rows.push(row);
-    show(() => { for (const e of row) e.style.display = onHTTPS() ? "" : "none"; });
+    show(shownWhile(row, onHTTPS));
   }
-  // a Remote magpie's other addresses (evjohnicu on X), first
-  if ((p?.preset || pr?.id) === "remote-magpie" && !p?.account) rows.push(addressesRow(p, draft));
+  // a Remote magpie's other addresses (evjohnicu on X), or a provider of
+  // the user's own's backup base URLs (acezan on Discord), first
+  const remote = (p?.preset || pr?.id) === "remote-magpie";
+  if (p ? !!p.takesAddresses : remote || !pr) rows.push(addressesRow(p, draft, remote));
   const takes = certTakes() || (p ? !!p.takesServerPin || (!!p.preset && !p.account) : !!pr) && (p?.preset || pr?.id) !== "google-vertex";
-  if (takes) rows.push(pinRow({ p, pr, draft, certTakes, addressOf, asTyped, show, save: keep }));
+  if (takes) rows.push(pinRow({ p, pr, draft, certTakes, addresses, asTyped, show, save: keep }));
   if (certTakes()) {
     const box = el("div", "client-cert");
     for (const [k, label, hold] of [["clientCert", t("Certificate"), "client.pem"], ["clientKey", t("Key"), "client-key.pem"], ["serverCA", t("Server CA"), "ca.pem"]]) {
@@ -88,7 +91,7 @@ window.tlsCertRows = function ({ p, pr, draft, at, certTakes, http1Takes, onHTTP
     }
     const crow = field(t("Client certificate"), box, t("PEM files, for a server that asks for one (mTLS)"));
     rows.push(crow);
-    show(() => { for (const e of crow) e.style.display = onHTTPS() ? "" : "none"; });
+    show(shownWhile(crow, onHTTPS));
   }
   // connect addresses (quantum_lsfc on X), for a provider of the user's own
   if (p ? !!p.takesResolve : !pr) rows.push(resolveRow(draft));
@@ -121,31 +124,36 @@ function resolveRow(draft) {
 }
 
 // addressesRow: the same magpie reached other ways (Tailscale, EasyTier…),
-// one per line; a request goes to the one that last answered, and on to
-// the next when it takes no connection (provider.Addresses).
-function addressesRow(p, draft) {
+// or a provider of the user's own's backup base URLs, one per line; a
+// request goes to the one that last answered, and on to the next when it
+// takes no connection (provider.Addresses).
+function addressesRow(p, draft, remote) {
   draft.addresses ??= [...(p?.addresses || [])];
   const box = el("textarea", "words other-addresses");
   box.rows = 2;
   box.spellcheck = false;
   box.value = draft.addresses.join("\n");
-  box.placeholder = "http://100.101.2.3:3425";
+  box.placeholder = remote ? "http://100.101.2.3:3425" : "https://backup.example.com/v1";
   box.onkeydown = (e) => e.stopPropagation();
   box.oninput = () => { draft.addresses = box.value.split(/[\s,]+/).filter(Boolean); };
-  return field(t("Other addresses"), box, t("The same magpie reached another way, such as Tailscale or EasyTier, one per line. When an address takes no connection, the next is tried."));
+  return field(t("Other addresses"), box, remote
+    ? t("The same magpie reached another way, such as Tailscale or EasyTier, one per line. When an address takes no connection, the next is tried.")
+    : t("Backup base URLs, one per line. When an address takes no connection, the next is tried; an error the server answers is not sent elsewhere."));
 }
 
-function pinRow({ p, pr, draft, certTakes, addressOf, asTyped, show, save }) {
+function pinRow({ p, pr, draft, certTakes, addresses, asTyped, show, save }) {
   const host = (u) => { try { return new URL(String(u).trim()).hostname.toLowerCase(); } catch { return ""; } };
   const own = new Set([pr?.chat, pr?.responses, pr?.anthropic, pr?.decide, ...(pr?.regions || []).flatMap((r) => [r.chat, r.responses, r.anthropic])].filter(Boolean).map(host));
+  // the addresses provider.PinHosts has: each one it is asked at, so a pin
+  // for its Decisions, images or backup address alone is shown and kept
   const addrs = () => {
-    const us = ["chat", "responses", "anthropic", "gemini", "decide"].map(addressOf).filter((u) => /^\s*https:\/\//i.test(u));
+    const us = addresses().filter((u) => /^\s*https:\/\//i.test(u));
     return certTakes() ? us : us.filter((u) => host(u) && !own.has(host(u)));
   };
   const pin = el("div", "server-pin");
-  drawPin(pin, draft, () => api("provider/peekcert", { ...asTyped(), id: p?.id || "", preset: draft.preset || "" }));
+  drawPin(pin, draft, () => api("provider/peekcert", { ...asTyped(), decisions: draft.decisions, id: p?.id || "", preset: draft.preset || "" }));
   const row = field(t("Server certificate"), pin, t("For your own server with a self-signed certificate. Check the fingerprint against the server's before you trust it; a certificate renewed later has to be trusted again."));
-  show(() => { for (const e of row) e.style.display = addrs().length || draft.serverPin ? "" : "none"; });
+  show(shownWhile(row, () => addrs().length || draft.serverPin));
   save((body) => { if (addrs().length || draft.serverPin) body.serverPin = addrs().length ? (draft.serverPin || "").trim() : ""; });
   return row;
 }

@@ -21,10 +21,11 @@ const { chromium, webkit } = require("playwright");
 const { watchSettingsReads, agentRow, openAgentSettings } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
-const CODEX = ["codexAgentsV1Row", "codexOpenRow", "codexServiceTierRow", "codexClientRow", "fullContextRow", "codexAsyncRow", "codexTitlesRow", "codexDescriptionsRow", "codexPredictionsRow", "codexSuggestionsRow", "codexAutoReviewRow", "codexMemoriesRow"];
+const CODEX = ["codexAgentsV1Row", "codexOpenRow", "codexServiceTierRow", "codexClientRow", "fullContextRow", "codexAsyncRow", "codexTitlesRow", "codexDescriptionsRow", "codexPredictionsRow", "codexSuggestionsRow", "codexAutoReviewRow", "codexMemoriesRow", "codexImagesRow"];
 // shown in a sheet: every agent's Long conversations gives its place to the
 // agent's own row, one row for one thing (the owner, 11-12)
-const CODEX_SHOWN = CODEX.filter((id) => id !== "fullContextRow");
+// Codex image generation is under the sheet's Advanced, shut while unset
+const CODEX_SHOWN = CODEX.filter((id) => id !== "fullContextRow" && id !== "codexImagesRow");
 const ownLong = (page, box) => page.locator(`${box} .row.agent-compact`).evaluate((r) => r.checkVisibility());
 
 function settingsPayload(over) {
@@ -55,7 +56,7 @@ function server(lang, { gateway = false, none = false, posts = [] } = {}) {
     if (url.pathname === "/api/settings/full-context") {
       const body = route.request().postDataJSON();
       posts.push(body);
-      settings = { ...settings, fullContext: body.on, ...(body.at !== undefined ? { compactAt: body.at } : {}) };
+      settings = { ...settings, fullContext: body.on, defaultWindow: !!body.default, ...(body.at !== undefined ? { compactAt: body.at } : {}) };
       return json(settings);
     }
     if (url.pathname === "/api/settings") return json(settings);
@@ -240,7 +241,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.goto("http://magpie.test/?view=settings&tab=general");
       const row = page.locator("#setPage-general #fullContextRow");
       await row.waitFor();
-      for (const id of CODEX.filter((id) => id !== "fullContextRow")) assert.equal(await page.locator(`#view-settings #${id}`).count(), 0, `${id} not in Settings`);
+      // but Codex's auto-review model, which the other computers' Codex
+      // reads from here: Settings › Models › Advanced (codex-auto-review.test.cjs)
+      const review = opts.gateway ? ["codexAutoReviewRow"] : [];
+      for (const id of CODEX.filter((id) => id !== "fullContextRow" && !review.includes(id))) assert.equal(await page.locator(`#view-settings #${id}`).count(), 0, `${id} not in Settings`);
+      for (const id of review) assert.equal(await page.locator(`#setPage-models #modelsMoreList #${id}`).count(), 1, `${id} in Models › Advanced`);
       const segs = row.locator("#fullContextSegs");
       assert.match(await segs.locator(".opt.on").textContent(), /200K/i, "the size set before");
       const num = segs.locator("input.compact-num");
@@ -250,6 +255,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await num.blur();
       await page.waitForFunction(() => document.querySelector("#fullContextSegs .opt.on")?.textContent.includes("150"));
       assert.deepEqual(posts.at(-1), { on: false, at: 150000 });
+      // Default window: each model's listed window (Mahiro on Discord)
+      await segs.getByText("Default window", { exact: true }).click();
+      await page.waitForFunction(() => document.querySelector("#fullContextSegs .opt.on")?.dataset.seg === "default" && document.querySelector("#fullContextSegs input.compact-num")?.hidden);
+      assert.deepEqual(posts.at(-1), { on: true, default: true });
+      await segs.getByText("Full window", { exact: true }).click();
+      await page.waitForFunction(() => document.querySelector("#fullContextSegs .opt.on")?.dataset.seg === "on");
+      assert.deepEqual(posts.at(-1), { on: true });
       assert.deepEqual(errors, []);
     });
   }

@@ -278,6 +278,9 @@ func Move(root string) error {
 		// the folder they were in on the other disk, if nothing else is in it
 		os.Remove(filepath.Dir(prev))
 	}
+	// renamed within one disk, they still have who might open them where
+	// they were
+	KeepPrivate()
 	return nil
 }
 
@@ -340,7 +343,7 @@ func moveOne(at, to string) error {
 	if err := emptyOrNone(to); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
+	if err := makePrivate(filepath.Dir(to)); err != nil {
 		return err
 	}
 	if !there { // nothing yet (no cache made): an empty folder there
@@ -413,6 +416,10 @@ func undoMove(renamed bool, cur, to string) {
 		os.RemoveAll(to)
 	}
 }
+
+// CopyTree is copyTree for other packages: Claude Desktop's extensions
+// carried into its 3p userData (internal/agent).
+func CopyTree(from, to string) error { return copyTree(from, to) }
 
 // copyTree copies the folder from into to, which isn't there: folders,
 // files with their modes and times, links as links. Anything else (a

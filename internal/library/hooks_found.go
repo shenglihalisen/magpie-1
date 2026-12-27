@@ -13,6 +13,7 @@ import (
 
 	"github.com/tidwall/gjson"
 
+	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/edit"
 )
 
@@ -42,15 +43,18 @@ type FoundHook struct {
 	Timeout int    `json:"timeout,omitempty"`
 	File    string `json:"file"`
 	// Hook is what bringing it in makes it; nil when the library can't
-	// keep it as it is written (Why: "several", "type" or "shape"), and
-	// then it can only be removed
+	// keep it as it is written (Why: "several", "type" or "shape"), or it
+	// is a second copy of an entry in the same list ("twice"), and then it
+	// can only be removed
 	Hook *Hook  `json:"hook,omitempty"`
 	Why  string `json:"why,omitempty"`
 	// Joins is the library hook it is the same as, for another agent:
 	// bringing it in ticks this agent for that hook
 	Joins string `json:"joins,omitempty"`
 	// Own: written by a tool magpie runs from another tab ("rtk", RTK's
-	// installer), which takes it out there; the page doesn't list it
+	// installer), or by magpie's own switch for it ("magpie", Claude
+	// Code's action check), which takes it out there; the page doesn't
+	// list it
 	Own string `json:"own,omitempty"`
 
 	entry json.RawMessage
@@ -58,15 +62,39 @@ type FoundHook struct {
 }
 
 // foundOwner is the tool of magpie's another tab that writes a hook with
-// this command: RTK's installer writes "rtk hook <agent>" (rtk.go), Gemini's
-// as rtk-hook-gemini.
+// these commands: RTK's installer (rtk.go). A hook it owns isn't listed, so
+// each of them has to be RTK's: one of another's beside it is listed.
 func foundOwner(cmds []string) string {
-	for _, c := range cmds {
-		if strings.Contains(c, "rtk hook ") || strings.Contains(c, "rtk-hook-") {
-			return "rtk"
+	if len(cmds) == 0 || slices.ContainsFunc(cmds, func(c string) bool { return !rtkCommand(c) }) {
+		return ""
+	}
+	return "rtk"
+}
+
+// rtkCommand says cmd is a hook as RTK's installer writes it, "rtk hook
+// <agent>", or Gemini's rtk-hook-gemini.sh, with or without a path, and
+// runs nothing else.
+func rtkCommand(cmd string) bool {
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" || strings.ContainsAny(cmd, ";&|<>$`()#\n") {
+		return false
+	}
+	// the program, in quotes when its path has a space
+	exe, args, _ := strings.Cut(cmd, " ")
+	if q := cmd[:1]; q == `"` || q == "'" {
+		var closed bool
+		if exe, args, closed = strings.Cut(cmd[1:], q); !closed {
+			return false
 		}
 	}
-	return ""
+	exe = exe[strings.LastIndexAny(exe, `/\`)+1:]
+	switch f := strings.Fields(args); len(f) {
+	case 0:
+		return exe == "rtk-hook-gemini.sh"
+	case 2:
+		return (exe == "rtk" || exe == "rtk.exe") && f[0] == "hook"
+	}
+	return false
 }
 
 // foundHooksOf lists the hooks of these agents that no record of magpie's
@@ -88,6 +116,7 @@ func foundHooksOf(l *Library, targets []*Target) []FoundHook {
 			continue
 		}
 		claimed := map[string]map[int]bool{}
+		kept := map[string]bool{} // event and entry of each magpie keeps here
 		for _, rec := range l.applied(t.Agent.ID).Hooks {
 			c := canonical(rec.Entry)
 			for i, e := range lists[rec.Event] {
@@ -96,6 +125,7 @@ func foundHooksOf(l *Library, targets []*Target) []FoundHook {
 						claimed[rec.Event] = map[int]bool{}
 					}
 					claimed[rec.Event][i] = true
+					kept[rec.Event+"\x00"+c] = true
 					break
 				}
 			}
@@ -111,6 +141,11 @@ func foundHooksOf(l *Library, targets []*Target) []FoundHook {
 				seen[c]++
 				f := foundHook(l, t.Agent.ID, sp, ev, e)
 				f.Key, f.canon = foundKey(t.Agent.ID, ev, c, n), c
+				// a second copy of one entry: the library keeps one, and
+				// two records of it would have the next write take one out
+				if f.Hook != nil && (n > 0 || kept[ev+"\x00"+c]) {
+					f.Hook, f.Joins, f.Why = nil, "", "twice"
+				}
 				out = append(out, f)
 			}
 		}
@@ -207,7 +242,7 @@ func foundHook(l *Library, id string, sp *hookSpec, ev string, e json.RawMessage
 		typ, _ := h["type"].(string)
 		cmd, _ := h["command"].(string)
 		if (typ == "" || typ == "command") && cmd != "" {
-			f.Commands = append(f.Commands, cmd)
+			f.Commands = append(f.Commands, hookText(h))
 		} else {
 			if typ == "" {
 				typ = "?"
@@ -223,6 +258,12 @@ func foundHook(l *Library, id string, sp *hookSpec, ev string, e json.RawMessage
 		}
 	}
 	f.Own = foundOwner(f.Commands)
+	if len(handlers) > 0 && !slices.ContainsFunc(handlers, func(h map[string]any) bool {
+		u, _ := h["url"].(string)
+		return !agent.IsClaudeCheckHere(u)
+	}) {
+		f.Own = "magpie"
+	}
 	switch {
 	case why != "":
 	case len(handlers) != 1:
@@ -346,7 +387,7 @@ func pickFound(found []FoundHook, keys []string) ([]FoundHook, error) {
 	for _, k := range slices.Compact(slices.Sorted(slices.Values(keys))) {
 		i := slices.IndexFunc(found, func(f FoundHook) bool { return f.Key == k })
 		if i < 0 {
-			return nil, errors.New("that hook is no longer in the agent's file: it changed since the page was drawn")
+			return nil, errFoundGone
 		}
 		out = append(out, found[i])
 	}
@@ -356,38 +397,116 @@ func pickFound(found []FoundHook, keys []string) ([]FoundHook, error) {
 // ImportHooks brings the hooks named into the library: each is the
 // library's from then on, given to the agent it was found in, the entry
 // there left exactly as it is. One the same as a library hook given to
-// other agents ticks this agent for that hook.
+// other agents ticks this agent for that hook. All of them or none.
 func ImportHooks(keys []string) (*Result, error) {
-	return change(func(l *Library) error {
+	brought := map[string]string{}
+	res, err := change(func(l *Library) error {
 		found, err := pickFound(foundHooksOf(l, Targets()), keys)
 		if err != nil {
 			return err
 		}
 		for _, f := range found {
-			if f.Hook == nil {
-				return fmt.Errorf("magpie can't keep %s's %s hook as it is written: it can only be removed", f.Agent, f.Event)
+			name, err := importFoundHook(l, f)
+			if err != nil {
+				return fmt.Errorf("%s's %s hook: %w", f.Agent, f.Event, err)
 			}
-			// the same hook in the library, one brought in a moment ago
-			// from another agent too, takes this agent as well
-			var h *Hook
-			for _, x := range l.Hooks {
-				if x.Event == f.Hook.Event && x.Matcher == f.Hook.Matcher && x.Command == f.Hook.Command && x.Timeout == f.Hook.Timeout && hookTakes(x, f.Agent) {
-					h = x
-					break
-				}
-			}
-			if h == nil {
-				c := *f.Hook
-				c.Name = freeHookName(l, c.Command)
-				h = &c
-				l.Hooks = append(l.Hooks, h)
-			}
-			h.Agents = orNone(slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(h.Agents), f.Agent)))))
-			a := l.applied(f.Agent)
-			a.Hooks = append(a.Hooks, HookEntry{Name: h.Name, Event: f.Event, Entry: f.entry})
+			brought[f.Key] = name
 		}
 		return nil
 	})
+	if res != nil {
+		res.Brought = brought
+	}
+	return res, err
+}
+
+// ImportSomeHooks is ImportHooks for many at once, the Hooks tab's Bring
+// in all and its Select (normalcoder_ on X: some 70 hooks in their agents,
+// each brought in with two clicks): each is brought in for the agent it
+// was found in alone, as ImportHooks does, and one that can't be is said
+// in Unimported (What is hook:<key>), why with it, while the others are
+// brought in all the same. Brought says the library hook each key became.
+func ImportSomeHooks(keys []string) (*Result, error) {
+	keys = slices.Compact(slices.Sorted(slices.Values(keys)))
+	if len(keys) == 0 {
+		return nil, errors.New("no hooks named")
+	}
+	var failed []Problem
+	brought := map[string]string{}
+	res, err := change(func(l *Library) error {
+		all := foundHooksOf(l, Targets())
+		for _, k := range keys {
+			i := slices.IndexFunc(all, func(f FoundHook) bool { return f.Key == k })
+			if i < 0 {
+				failed = append(failed, Problem{What: "hook:" + k, Error: errFoundGone.Error()})
+				continue
+			}
+			f := all[i]
+			name, err := importFoundHook(l, f)
+			if err != nil {
+				failed = append(failed, Problem{Agent: f.Agent, What: "hook:" + k, Error: err.Error()})
+				continue
+			}
+			brought[k] = name
+		}
+		if len(failed) == len(keys) {
+			return errors.New(failed[0].Error)
+		}
+		return nil
+	})
+	if res != nil {
+		res.Unimported, res.Brought = failed, brought
+	}
+	return res, err
+}
+
+var errFoundGone = errors.New("that hook is no longer in the agent's file: it changed since the page was drawn")
+
+// importFoundHook brings one found hook in, and says the library hook it
+// is now. One the library can't keep as it is written is refused, saying
+// why: magpie's next write would change it.
+func importFoundHook(l *Library, f FoundHook) (string, error) {
+	if f.Hook == nil {
+		return "", errors.New(whyNotKept(f.Why))
+	}
+	a := l.applied(f.Agent)
+	// a second copy of an entry magpie keeps for this agent already, one
+	// brought in a moment ago too: two records of one entry would have
+	// the next write keep one and take the other out of the user's file
+	if slices.ContainsFunc(a.Hooks, func(r HookEntry) bool { return r.Event == f.Event && canonical(r.Entry) == f.canon }) {
+		return "", errors.New(whyNotKept("twice"))
+	}
+	// the same hook in the library, one brought in a moment ago from
+	// another agent too, takes this agent as well
+	var h *Hook
+	for _, x := range l.Hooks {
+		if x.Event == f.Hook.Event && x.Matcher == f.Hook.Matcher && x.Command == f.Hook.Command && x.Timeout == f.Hook.Timeout && hookTakes(x, f.Agent) {
+			h = x
+			break
+		}
+	}
+	if h == nil {
+		c := *f.Hook
+		c.Name = freeHookName(l, c.Command)
+		h = &c
+		l.Hooks = append(l.Hooks, h)
+	}
+	h.Agents = orNone(slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(h.Agents), f.Agent)))))
+	a.Hooks = append(a.Hooks, HookEntry{Name: h.Name, Event: f.Event, Entry: f.entry})
+	return h.Name, nil
+}
+
+// whyNotKept says why a found hook (its Why) can only be removed.
+func whyNotKept(why string) string {
+	switch why {
+	case "several":
+		return "it runs several commands: the library keeps a hook as one command"
+	case "type":
+		return "it isn't a command: the library keeps command hooks"
+	case "twice":
+		return "it is in the agent's file twice: the library keeps one of them, and this copy can only be removed"
+	}
+	return "it has settings the library doesn't keep: bringing it in would change it"
 }
 
 // foundSentinel names the record of a found hook being taken out, which

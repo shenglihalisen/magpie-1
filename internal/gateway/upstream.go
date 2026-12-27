@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"time"
 	"unicode"
+	"unsafe"
 
+	"github.com/tidwall/gjson"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -95,28 +98,83 @@ func upstreamOf(b []byte) string {
 // what the upstream said of it — a relay's "end_turn" after a few words,
 // or nothing at all (蓝猫 on Discord). "" when this one says none.
 func upstreamStop(b []byte) string {
-	if !bodyHas(b, `stop_reason"`) && !bodyHas(b, `finish_reason"`) && !bodyHas(b, `"response.`) {
-		return ""
+	if !mayStop(b) {
+		return "" // v, which escapes to the decode, made only for a stop
 	}
-	var v struct {
-		Type       string `json:"type"`
+	var v stopFacts
+	return upstreamStopIn(b, &v)
+}
+
+// eventBytes is an event's data as bytes for the readers of every event
+// that take them, its own bytes, not a copy: each reads them and none
+// writes them (chatTail.see, searchTally.see, upstreamStop, upstreamOf,
+// upstreamTier). A copy for each was five allocations an event of every
+// translated reply.
+func eventBytes(data string) []byte {
+	return unsafe.Slice(unsafe.StringData(data), len(data))
+}
+
+// mayStop says whether b may name a stop upstreamStop reads, without
+// decoding it: a stop_reason; a Responses event's status (its type starts
+// "response.", but only an event with its response carries one, not each
+// delta); or a finish_reason that is not null (a Chat stream names one,
+// null, in every chunk till the last). Each delta of a Responses or Chat
+// stream was decoded for it, a Responses one by encoding/json, since its
+// "delta" is text where stopFacts reads an object.
+func mayStop(b []byte) bool {
+	if bodyHas(b, `stop_reason"`) || bodyHas(b, `"response.`) && bodyHas(b, `status"`) {
+		return true
+	}
+	const key = `finish_reason"`
+	for i := 0; ; {
+		j := bodyIndex(b[i:], key)
+		if j < 0 {
+			return false
+		}
+		i += j + len(key)
+		k := skipJSONSpace(b, i)
+		if k < len(b) && b[k] == ':' {
+			k = skipJSONSpace(b, k+1)
+		}
+		if !bytes.HasPrefix(b[k:], []byte("null")) {
+			return true
+		}
+	}
+}
+
+// stopFacts is what upstreamStop reads of an event.
+type stopFacts struct {
+	Type       string `json:"type"`
+	StopReason string `json:"stop_reason"`
+	Delta      struct {
 		StopReason string `json:"stop_reason"`
-		Delta      struct {
-			StopReason string `json:"stop_reason"`
-		} `json:"delta"`
-		Choices []struct {
-			FinishReason string `json:"finish_reason"`
-		} `json:"choices"`
-		Response struct {
-			Status            string `json:"status"`
-			IncompleteDetails *struct {
-				Reason string `json:"reason"`
-			} `json:"incomplete_details"`
-		} `json:"response"`
-	}
-	if json.Unmarshal(b, &v) != nil {
+	} `json:"delta"`
+	Choices []struct {
+		FinishReason string `json:"finish_reason"`
+	} `json:"choices"`
+	Response struct {
+		Status            string `json:"status"`
+		IncompleteDetails *struct {
+			Reason string `json:"reason"`
+		} `json:"incomplete_details"`
+	} `json:"response"`
+}
+
+// upstreamStopIn is upstreamStop reading into v, which it zeroes first: a
+// stream's reader keeps one for its events.
+func upstreamStopIn(b []byte, v *stopFacts) string {
+	if !mayStop(b) {
 		return ""
 	}
+	*v = stopFacts{}
+	if decodeJSON(b, v) != nil {
+		return ""
+	}
+	return v.stop()
+}
+
+// stop is the stop an event read into v names.
+func (v *stopFacts) stop() string {
 	switch {
 	case v.Delta.StopReason != "":
 		return v.Delta.StopReason
@@ -160,7 +218,60 @@ func replyEnds(proto provider.Protocol, data, stop string) bool {
 }
 
 // eventType is an event's own "type", "" when it names none.
+//
+// It is read as decoding the event into a struct with a Type field
+// reads it (eventTypeDecoded): any valid JSON object, its member named
+// "type" in any case, the last of them, a string. A translated stream
+// asks it of every event, twice (saidOver, replyEnds), and the decode
+// allocated six times an event; this reads data in place, and a plain
+// type is data's own bytes.
 func eventType(data string) string {
+	if len(data) >= validMemoMin {
+		return eventTypeDecoded(data)
+	}
+	b := unsafe.Slice(unsafe.StringData(data), len(data)) // read, never written
+	if !jsonCheck(b) {
+		return ""
+	}
+	lead := skipJSONSpace(b, 0)
+	if b[lead] != '{' {
+		return ""
+	}
+	v0, v1 := -1, -1
+	eachMemberAt(b[lead:], func(k0, k1, s, e int) bool {
+		if typeKey(b[lead+k0 : lead+k1]) {
+			v0, v1 = lead+s, lead+e
+		}
+		return true
+	})
+	if v0 < 0 || b[v0] != '"' {
+		return "" // none, null, or not a string
+	}
+	if plainASCII(b[v0+1 : v1-1]) {
+		return data[v0+1 : v1-1]
+	}
+	t, _ := unquoteJSON(b[v0:v1])
+	return t
+}
+
+// typeKey tells whether a quoted key names "type" as encoding/json
+// matches a field's name to it: in any case. No rune outside ASCII folds
+// to t, y, p or e.
+func typeKey(quoted []byte) bool {
+	if len(quoted) == 6 {
+		k := quoted[1:5]
+		return k[0]|0x20 == 't' && k[1]|0x20 == 'y' && k[2]|0x20 == 'p' && k[3]|0x20 == 'e'
+	}
+	if bytes.IndexByte(quoted, '\\') < 0 {
+		return false
+	}
+	s, _ := unquoteJSON(quoted)
+	return strings.EqualFold(s, "type")
+}
+
+// eventTypeDecoded is eventType by decoding: a long event's, which the
+// validity memo would remember for nothing.
+func eventTypeDecoded(data string) string {
 	var v struct {
 		Type json.RawMessage `json:"type"`
 	}
@@ -197,10 +308,78 @@ func carriedError(data string) (ev Event, ok bool) {
 	}
 	code, status, said := filterRefused(data)
 	if status == 0 {
-		// the status the error names for itself (#4855)
-		status = cmp.Or(namedStatusOf(r.Error), namedStatusOf(v.Error))
+		// the status the error names for itself (#4855), else the one
+		// its code and words stand for (#9421)
+		status = cmp.Or(namedStatusOf(r.Error), namedStatusOf(v.Error), eventStatus(data))
 	}
-	return Event{Kind: KError, Text: streamErrorText(data, r.Error, v.Error), Code: code, Status: status, Said: said, Resets: saidResets(data, time.Now())}, true
+	return Event{Kind: KError, Text: provider.SaidTyped(streamErrorText(data, r.Error, v.Error), []byte(data)), Code: code, Status: status, Said: said,
+		Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code), ErrType: streamErrType(data)}, true
+}
+
+// eventStatus is the status an upstream's error event (its data) stands
+// for, as the hold reads the same event relayed untranslated (eventOf):
+// the status it names for itself (namedEventStatus), else the one its
+// code, type and words stand for (streamStatus). A decoder keeps only the
+// error's message, so a translated reply was read by its message alone:
+// a Responses stream's server_is_overloaded, its message not saying
+// overloaded, failed as a 502 and was rested as any failure, where the
+// same stream relayed to a Responses client was a 529 (#9421). 0 when the
+// event is no error, a refusal (the decoder's filterRefused reads those),
+// or an error of no status of its own (eventOf's 502).
+func eventStatus(data string) int {
+	if s := namedEventStatus(data); s != 0 {
+		return s
+	}
+	kind, status, _ := eventOf("", []byte(data))
+	if kind != eventError || status == http.StatusBadGateway {
+		return 0
+	}
+	return status
+}
+
+// streamErrorCode is the vendor's own code for an upstream's error event (its
+// data), a string: its response's error's, its error's, or a Responses
+// error event's own. "" when it names none, or when the event is a
+// refusal (refused, filterRefused's code), whose code is the Event's own.
+// A client is told it as the vendor said it (#9421): a Responses client's
+// response.failed said server_error for every upstream error.
+func streamErrorCode(data, refused string) string {
+	if refused != "" {
+		return ""
+	}
+	// OpenRouter's canonical type, where it is a code clients know: its
+	// Responses error says invalid_prompt or server_error for a
+	// conversation too long, and its Chat error a number
+	switch name, _ := provider.TypedError([]byte(data)); name {
+	case "context_length_exceeded", "rate_limit_exceeded":
+		return name
+	}
+	paths := []string{"response.error.code", "error.code"}
+	if gjson.Get(data, "type").String() == "error" {
+		paths = append(paths, "code")
+	}
+	for _, path := range paths {
+		// a code is a word: a relay's sentence there is its message's
+		if c := gjson.Get(data, path); c.Type == gjson.String && c.String() != "" && len(c.String()) <= 128 && !strings.ContainsFunc(c.String(), unicode.IsSpace) {
+			return c.String()
+		}
+	}
+	return ""
+}
+
+// streamErrType is what an upstream's error event (its data) calls the
+// error, as a relayed stream's is noted (usageSniffer): the usage row of a
+// translated reply said none.
+func streamErrType(data string) string {
+	b := []byte(data)
+	if gjson.GetBytes(b, "type").String() == "response.failed" {
+		e := gjson.GetBytes(b, "response.error")
+		if !e.IsObject() {
+			return ""
+		}
+		b = append(append([]byte(`{"error":`), withErrorType(json.RawMessage(e.Raw), b)...), '}')
+	}
+	return provider.ErrorType(b)
 }
 
 // streamErrorText is what an upstream's error event says: the message of

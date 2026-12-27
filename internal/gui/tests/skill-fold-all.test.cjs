@@ -25,9 +25,10 @@ function server(lang, state, posts) {
     const req = route.request();
     const url = new URL(req.url());
     const json = (data) => route.fulfill({ json: data });
-    // the window says it is open (/api/update/using) on its own; what the
-    // page posts is what counts (#6667, as skill-manual's #6668)
-    if (req.method() === "POST" && url.pathname !== "/api/update/using") posts.push(url.pathname);
+    // the window says it is open (/api/update/using) and the list asks for
+    // its descriptions in the page's language on their own; what the page
+    // posts besides is what counts (#6667, as skill-manual's #6668)
+    if (req.method() === "POST" && !["/api/update/using", "/api/library/market/translate"].includes(url.pathname)) posts.push(url.pathname);
     if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:true};` });
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: { lang, theme: "light" } });
@@ -75,7 +76,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         };
         const posts = [];
         const ctx = await browser.newContext({ viewport: { width, height: 760 }, reducedMotion: "reduce" });
-        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "library"); } catch {} });
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
         page.setDefaultNavigationTimeout(60000);

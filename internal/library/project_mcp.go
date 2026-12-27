@@ -75,6 +75,9 @@ var projectMCPFiles = map[string]struct {
 	// one file for both, as their user-wide one is
 	"agy":         {".agents/mcp_config.json", fmtAntigravity},
 	"antigravity": {".agents/mcp_config.json", fmtAntigravity},
+	// a stdio server there starts once the user trusts it in Juggler
+	// (loadMergedConfig and trust.go in cmd/juggler/mcp, v0.8.5)
+	"juggler": {".juggler/mcp.json", fmtJuggler},
 }
 
 // ProjectMCPFile is the file, in a project, an agent reads the project's
@@ -130,7 +133,10 @@ func formatOfRel(rel string) (mcpFormat, bool) {
 // a server the router serves goes to that agent through its entry, not as
 // an entry of its own, and Codex's is written in its file here (Claude
 // Code's is in its own record of the project, syncClaudeLocal).
-func (l *Library) syncProjectMCP(p *Project, hubs map[string]*Server, fail func(what string, err error)) {
+//
+// unfit is told of an agent that can't take a server by what it is
+// (Problem.Unfit), fail of a write that failed.
+func (l *Library) syncProjectMCP(p *Project, hubs map[string]*Server, fail, unfit func(what string, err error)) {
 	want := map[string][]*Server{} // the file → its servers
 	for _, name := range slices.Sorted(func(yield func(string) bool) {
 		for n := range p.Servers {
@@ -154,7 +160,7 @@ func (l *Library) syncProjectMCP(p *Project, hubs map[string]*Server, fail func(
 				if errors.Is(err, errNoSSE) {
 					err = fmt.Errorf("%s can't reach a server over SSE", rel)
 				}
-				fail("mcp:"+name, err)
+				unfit("mcp:"+name, err)
 				continue
 			}
 			if !slices.ContainsFunc(want[rel], func(x *Server) bool { return x.Name == s.Name }) {

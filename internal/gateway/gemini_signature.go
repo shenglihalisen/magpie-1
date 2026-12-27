@@ -325,7 +325,7 @@ func chatCallSignatures(body []byte, gemini bool, by string, keep bool) []byte {
 			}
 		}
 		var calls []map[string]json.RawMessage
-		if json.Unmarshal(m["tool_calls"], &calls) != nil || len(calls) == 0 {
+		if decodeJSONView(m["tool_calls"], &calls) != nil || len(calls) == 0 {
 			return changed
 		}
 		sigs := make([]string, len(calls))
@@ -444,7 +444,7 @@ func (t *sigTidy) write(b []byte) []byte {
 			t.buf = append(t.buf, b...)
 		}
 		if t.sse {
-			if i := bytes.LastIndexByte(t.buf, '\n'); i >= 0 {
+			if i := lineEnded(t.buf, len(b)); i >= 0 {
 				noteGeminiSigners(t.buf[:i+1], t.by)
 				t.buf = append(t.buf[:0], t.buf[i+1:]...)
 			}
@@ -455,7 +455,7 @@ func (t *sigTidy) write(b []byte) []byte {
 	if !t.sse {
 		return nil
 	}
-	i := bytes.LastIndexByte(t.buf, '\n')
+	i := lineEnded(t.buf, len(b))
 	if i < 0 {
 		return nil
 	}
@@ -578,20 +578,38 @@ func signReply(data []byte, by string) ([]byte, bool) {
 
 // signersNoted is dec with each signature in its events noted as provider
 // by's: a tool call's, which rides in its id (signedID), and a text's.
+// Like the decoders it wraps it reads one stream, an event at a time.
 func signersNoted(dec func(string, func(Event)) error, by string) func(string, func(Event)) error {
-	return func(data string, emit func(Event)) error {
-		return dec(data, func(ev Event) {
-			switch ev.Kind {
-			case KToolStart:
-				if _, sig := unsignedID(ev.ID); sig != "" {
-					noteSigner(sig, by)
-				}
-			case KTextSig:
-				noteSigner(ev.Text, by)
-			}
-			emit(ev)
-		})
+	n := &signerNoter{dec: dec, by: by}
+	n.see = n.note
+	return n.decode
+}
+
+// signerNoter is signersNoted's decoder. What it gives dec to emit to is
+// made once: a closure over each event's emit was an allocation an
+// event of every reply.
+type signerNoter struct {
+	dec  func(string, func(Event)) error
+	by   string
+	emit func(Event) // the event being decoded's
+	see  func(Event) // note, made once
+}
+
+func (n *signerNoter) decode(data string, emit func(Event)) error {
+	n.emit = emit
+	return n.dec(data, n.see)
+}
+
+func (n *signerNoter) note(ev Event) {
+	switch ev.Kind {
+	case KToolStart:
+		if _, sig := unsignedID(ev.ID); sig != "" {
+			noteSigner(sig, n.by)
+		}
+	case KTextSig:
+		noteSigner(ev.Text, n.by)
 	}
+	n.emit(ev)
 }
 
 // ownSignatures is req for provider by with no signature another provider
@@ -639,6 +657,23 @@ func dropSignatures(req *Request, drop func(sig string) bool) *Request {
 // the account: the request is asked again without signatures, and no
 // account rests for it.
 var signatureRefused = lazyre.New(`(?i)\b(invalid|corrupted) thought signature`)
+
+// historyRefusedWords is a relay serving Gemini through Anthropic's API
+// (anthropic-genai-bridge) turning a model turn away as not the one it
+// signed: 500 "Error handling request Signed GenAI history no longer
+// matches its text Part boundaries", or "… contains content outside its
+// Part layout" (#9566, xiaoqun666; _iryssss on X, whose 36 failures came
+// with redaction on).
+var historyRefusedWords = lazyre.New(`(?i)\bsigned genai history\b`)
+
+// historyRefused says a vendor turned the request's history away as not
+// the one it signed, at whatever error status it gave. It is the
+// history's doing, not the account's or a moment's: the same turn is
+// refused on every ask and every account, so it is never asked again in
+// place (busy, passing) and no account rests for it (restAfterMarked).
+func historyRefused(status int, body []byte) bool {
+	return status >= 400 && historyRefusedWords.Match(wordsOf(body))
+}
 
 // signaturesReach says a request built for provider p on API to carries
 // Gemini's signatures there: Gemini's own API (Vertex AI, AI Studio, Code
@@ -723,19 +758,19 @@ func geminiBodySignatures(body []byte, by string, keep bool) []byte {
 	}
 	var q map[string]json.RawMessage
 	var contents []map[string]json.RawMessage
-	if json.Unmarshal(body, &q) != nil || json.Unmarshal(q["contents"], &contents) != nil {
+	if decodeJSONView(body, &q) != nil || decodePart(q["contents"], &contents, shareRaw) != nil {
 		return body
 	}
 	changed := false
 	for _, c := range contents {
 		var parts []map[string]json.RawMessage
-		if json.Unmarshal(c["parts"], &parts) != nil {
+		if decodePart(c["parts"], &parts, shareRaw) != nil {
 			continue
 		}
 		edited := false
 		for _, p := range parts {
 			var sig string
-			if json.Unmarshal(p["thoughtSignature"], &sig) != nil || sig == "" || sig == skipSignature {
+			if decodePart(p["thoughtSignature"], &sig, shareRaw) != nil || sig == "" || sig == skipSignature {
 				continue
 			}
 			if keep && !foreignSignature(sig, by) {

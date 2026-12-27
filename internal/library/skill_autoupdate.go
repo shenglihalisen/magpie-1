@@ -12,6 +12,8 @@ package library
 // update by hand does holds: a skill changed here is left as it is and keeps its
 // Update button (updateSkills refuses it), one removed there is only
 // marked, and a replaced version that was changed goes to the backups.
+// One whose update has warnings the version here doesn't isn't updated by
+// itself: it waits, its row saying so (skill_update_check.go).
 // Off, the default, the page shows what changed and the user updates it.
 
 import (
@@ -21,18 +23,36 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/yetone/magpie/internal/skillscan"
 )
 
 // SetAutoUpdateSkills turns updating the skills by themselves on or off.
 // Switched on, it looks at once and updates what changed there: its
 // answer is that update's when one was made.
 func SetAutoUpdateSkills(on bool) (*Result, error) {
+	return SetAutoUpdateSkillsCtx(context.Background(), on)
+}
+
+// SetAutoUpdateSkillsCtx is SetAutoUpdateSkills that, for an Anonymous
+// ctx, only turns the switch: the look is magpie's own, within the hour
+// (autoUpdatePoll).
+func SetAutoUpdateSkillsCtx(ctx context.Context, on bool) (*Result, error) {
+	was := false
 	res, err := change(func(l *Library) error {
-		l.AutoUpdateSkills = on
+		was, l.AutoUpdateSkills = l.AutoUpdateSkills, on
 		return nil
 	})
 	if err != nil || !on {
 		return res, err
+	}
+	if anonymous(ctx) {
+		if !was { // due, whenever it last looked
+			autoUpdate.Lock()
+			autoUpdate.at = time.Time{}
+			autoUpdate.Unlock()
+		}
+		return res, nil
 	}
 	_, up, err := lookNow(time.Now())
 	if err != nil {
@@ -93,14 +113,19 @@ func checkUpdating(now time.Time) ([]SkillCheck, *Result, error) {
 	autoUpdate.Unlock()
 	var names []string
 	for _, c := range found {
-		if c.Status == "update" {
+		// one held for its new warnings waits for the user (Hexguu on X)
+		if c.Status == "update" && (c.Held == nil || !skillscan.On()) {
 			names = append(names, c.Name)
 		}
 	}
 	if len(names) == 0 {
-		return found, nil, nil
+		// nothing changed, but a folder taken whole may have a skill more
+		if !slices.ContainsFunc(newSkills(l), func(n NewSkill) bool { return n.Auto }) {
+			return found, nil, nil
+		}
+		names = []string{}
 	}
-	up, err := UpdateSomeSkills(names)
+	up, err := updateSkills(context.Background(), names, lookInWhole)
 	return found, up, err
 }
 
@@ -173,6 +198,11 @@ func KeepSkillsCurrent(ctx context.Context) {
 		autoUpdate.Unlock()
 		if res != nil && len(res.Updated) > 0 {
 			log.Printf("skills updated by themselves: %s", strings.Join(res.Updated, ", "))
+		}
+		if res != nil {
+			for _, h := range res.Warned {
+				log.Printf("%s waits for the user: its update has new warnings", h.Name)
+			}
 		}
 	}
 }

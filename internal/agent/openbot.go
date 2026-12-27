@@ -253,7 +253,7 @@ func openBotEntry(gw string) openBotProvider {
 			break
 		}
 	}
-	return openBotProvider{ID: magpieID, Name: "magpie", BaseURL: gateway.AgentURL(gw, "openbot") + "/v1", Models: ms, Secret: json.RawMessage("null")}
+	return openBotProvider{ID: magpieID, Name: "magpie", BaseURL: keyedAgentURL(gw, "openbot") + "/v1", Models: ms, Secret: json.RawMessage("null")}
 }
 
 // openBotEfforts are the levels of in that OpenBot offers, in its order,
@@ -399,7 +399,7 @@ func openBotWire(path string, want openBotProvider) error {
 	} else {
 		list = append(list, w)
 	}
-	if _, has := edit.GetJSON(path, "version"); !has {
+	if !edit.HasJSON(path, "version") {
 		return edit.SetJSON(path, edit.KV{Path: "version", Value: 1}, edit.KV{Path: "providers", Value: list})
 	}
 	return edit.SetJSON(path, edit.KV{Path: "providers", Value: list})

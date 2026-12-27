@@ -135,6 +135,10 @@ const (
 	updateEvery = time.Hour
 	// bunEvery is how often magpie looks for a newer Bun
 	bunEvery = 6 * time.Hour
+	// roundLasts is how long one look and the updates it makes may take:
+	// they are made one at a time, and a slow download holds nothing else
+	// up any more
+	roundLasts = 30 * time.Minute
 	// keepUpdated is how many updates magpie remembers making
 	keepUpdated = 20
 )
@@ -207,7 +211,14 @@ func waitsNoMore(have map[string]Entry) func(Waiting) bool {
 	return func(w Waiting) bool {
 		e, ok := have[w.Package]
 		if ok && w.Git {
-			return e.Off || e.Spec != w.Spec || !GitBehind(e.Spec, w.Latest) || !SameCommit(GitCommit(e.Spec), w.Version)
+			have := GitCommit(e.Spec)
+			if e.Off || e.Spec != w.Spec || !SameCommit(have, w.Version) {
+				return true
+			}
+			if head := GitHeadCached(e.Spec); head != "" && SameCommit(have, head) {
+				return true
+			}
+			return !GitBehind(e.Spec, w.Latest)
 		}
 		return !ok || e.Off || !update.Newer(w.Latest, Installed(e.Spec))
 	}
@@ -292,6 +303,7 @@ func CheckUpdates(ctx context.Context) (Updates, error) {
 			names = append(names, Name(e.Spec))
 		}
 	}
+	es, gits = silentLast(es), silentLast(gits)
 	start := time.Now()
 	latest := map[string]NPM{}
 	if len(names) > 0 {
@@ -306,7 +318,8 @@ func CheckUpdates(ctx context.Context) (Updates, error) {
 	var errs []error
 	// the plugins updated, whose providers alone are listed again
 	var updated []string
-	// the updates held while the plugins answer requests (UpdateWaits);
+	// the updates held while the plugins answer requests (UpdateWaits),
+	// and those whose install failed, which keep how long they waited;
 	// every other plugin looked at has none held now
 	holds := map[string]bool{}
 	defer func() {
@@ -332,6 +345,9 @@ func CheckUpdates(ctx context.Context) (Updates, error) {
 		if err != nil {
 			unknown[e.Spec] = true
 		}
+		if errors.As(err, new(*hostQuiet)) {
+			log.Printf("the plugin %s isn't looked at this round: %s", e.Spec, err)
+		}
 		if err != nil || !GitBehind(e.Spec, head) {
 			continue
 		}
@@ -345,6 +361,7 @@ func CheckUpdates(ctx context.Context) (Updates, error) {
 			continue
 		}
 		if err := reinstallGit(ctx, e.Spec); err != nil {
+			holds[e.Spec] = true
 			errs = append(errs, err)
 			log.Printf("updating the plugin %s: %s", e.Spec, err)
 			waiting = append(waiting, w)
@@ -383,6 +400,7 @@ func CheckUpdates(ctx context.Context) (Updates, error) {
 			continue
 		}
 		if err := installNewest(ctx, pkg, now); err != nil {
+			holds[e.Spec] = true
 			errs = append(errs, err)
 			log.Printf("updating the plugin %s: %s", pkg, err)
 			waiting = append(waiting, Waiting{Spec: e.Spec, Package: pkg, Version: have, Latest: now})
@@ -441,7 +459,7 @@ func CheckUpdates(ctx context.Context) (Updates, error) {
 func InstallMissing(ctx context.Context) (int, error) {
 	var errs []error
 	var made []string
-	for _, e := range Load().Plugins {
+	for _, e := range silentLast(Load().Plugins) {
 		if IsPath(e.Spec) || Installed(e.Spec) != "" {
 			continue
 		}
@@ -465,7 +483,12 @@ func InstallMissing(ctx context.Context) (int, error) {
 // KeepUpdated looks for plugin updates a little after magpie starts, then
 // every updateEvery, run by the magpie serving the gateway (one magpie,
 // never two at once).
+//
+// Each look, and magpie's start, asks the malware advisories of every
+// npm plugin at its version installed first (CheckInstalled).
 func KeepUpdated(ctx context.Context) {
+	sweepFetches()
+	lookForMalware(ctx)
 	t := time.NewTimer(30 * time.Second)
 	defer t.Stop()
 	for {
@@ -475,10 +498,11 @@ func KeepUpdated(ctx context.Context) {
 		case <-t.C:
 		}
 		if len(Load().Plugins) > 0 {
-			cctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+			cctx, cancel := context.WithTimeout(OneRound(ctx), roundLasts)
 			if n, err := InstallMissing(cctx); n > 0 || err != nil {
 				log.Printf("installed %d missing plugins again: %v", n, err)
 			}
+			lookForMalware(cctx)
 			_, _ = CheckUpdates(cctx)
 			cancel()
 		}
@@ -497,13 +521,18 @@ type VersionCheck struct {
 	// (npm didn't say: Why and Error say why), or "folder" for one that
 	// has no versions to ask about. For a plugin from a git repository it
 	// is its repository's answer: "update" when it is at another commit
-	// than Commit (Head), "current", "unknown" (it didn't say), or "git"
-	// when no commit can be compared (bun named none it installed).
+	// than Commit (Head), "current", "pinned" when the spec names that
+	// commit, "unknown" (it didn't say), or "git" when no commit can be
+	// compared (bun named none it installed).
 	Status string `json:"status"`
 	// Commit and Head are a git one's commit installed and its
-	// repository's now, as the page shows them
+	// repository's now, as the page shows them. A pinned one has no Head:
+	// its pin is not the branch's head.
 	Commit string `json:"commit,omitempty"`
 	Head   string `json:"head,omitempty"`
+	// Pin is the commit a git spec fixes (#<commit>), as the spec writes
+	// it: the check was scoped to it, not to the repository's branch.
+	Pin string `json:"pin,omitempty"`
 	// Why is why npm didn't say: "offline" (not reached), "limited" (too
 	// many requests), "registry" (it answered with an error) or "missing"
 	// (it has no such package)
@@ -541,7 +570,16 @@ var checkEach = 15 * time.Second
 // Upgrade. What npm says is kept, as Info keeps it, and the updates found
 // for the reader (someone else's, or pinned) wait for them as the
 // background look's do, putting the dot on Plugins.
+//
+// The malware advisories are asked beside npm, not before it: with neither
+// answering, the reader waited for the one's whole time and then the
+// other's.
 func CheckNow(ctx context.Context, only ...string) VersionChecks {
+	looked := make(chan struct{})
+	go func() {
+		defer close(looked)
+		lookForMalware(ctx)
+	}()
 	es := Load().Plugins
 	if len(only) > 0 {
 		es = slices.DeleteFunc(slices.Clone(es), func(e Entry) bool { return !slices.Contains(only, e.Spec) })
@@ -556,6 +594,7 @@ func CheckNow(ctx context.Context, only ...string) VersionChecks {
 		case IsPath(e.Spec):
 			c.Status = "folder"
 		case IsGit(e.Spec):
+			c.Pin = GitPin(e.Spec)
 			if c.Commit = short(GitCommit(e.Spec)); c.Commit == "" {
 				c.Status = "git"
 			}
@@ -570,6 +609,13 @@ func CheckNow(ctx context.Context, only ...string) VersionChecks {
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
+				if c.Pin != "" {
+					c.Status = "update"
+					if SameCommit(c.Commit, c.Pin) {
+						c.Status = "pinned"
+					}
+					return
+				}
 				cctx, cancel := context.WithTimeout(ctx, checkEach)
 				head, err := GitHead(cctx, spec, true)
 				cancel()
@@ -616,6 +662,13 @@ func CheckNow(ctx context.Context, only ...string) VersionChecks {
 		}(&out[i])
 	}
 	wg.Wait()
+	<-looked
+	// one flagged just now was turned off meanwhile
+	for _, e := range Load().Plugins {
+		if i := slices.IndexFunc(out, func(c VersionCheck) bool { return c.Spec == e.Spec }); i >= 0 {
+			out[i].Off, out[i].Auto = e.Off, AutoUpdates(e)
+		}
+	}
 	now := time.Now().UTC().Truncate(time.Second)
 
 	// the updates found wait for the reader, as the background look's do;
@@ -631,6 +684,10 @@ func CheckNow(ctx context.Context, only ...string) VersionChecks {
 		asked[c.Package] = true
 		switch {
 		case c.Status != "update" || c.Off || c.Auto:
+		case c.Pin != "":
+			// installed off its pin: the pin is what an update gives, as
+			// the hourly look's GitBehind has it
+			waiting = append(waiting, Waiting{Spec: c.Spec, Package: c.Package, Version: c.Commit, Latest: short(c.Pin), Git: true})
 		case c.Head != "":
 			waiting = append(waiting, Waiting{Spec: c.Spec, Package: c.Package, Version: c.Commit, Latest: c.Head, Git: true})
 		default:
@@ -649,7 +706,7 @@ func CheckNow(ctx context.Context, only ...string) VersionChecks {
 	u.Waiting = waiting
 	for _, c := range out {
 		switch c.Status {
-		case "current", "update":
+		case "current", "update", "pinned":
 			u.look(c.Spec, now, nil)
 		case "unknown":
 			u.look(c.Spec, now, lookErr{c})
@@ -708,7 +765,7 @@ func whyNot(err error) string {
 	switch {
 	case errors.As(err, &le):
 		return le.c.Why
-	case errors.Is(err, errUnanswered):
+	case errors.Is(err, errUnanswered), errors.As(err, new(*hostQuiet)):
 		return "offline"
 	case errors.Is(err, errNotFound):
 		return "missing"
@@ -720,4 +777,15 @@ func whyNot(err error) string {
 		return "offline"
 	}
 	return "registry"
+}
+
+// lookForMalware is CheckInstalled, its failure logged: a plugin that
+// couldn't be checked keeps what was found of it before.
+func lookForMalware(ctx context.Context) {
+	if len(Load().Plugins) == 0 {
+		return
+	}
+	if err := CheckInstalled(ctx); err != nil {
+		log.Printf("plugins: %v", err)
+	}
 }

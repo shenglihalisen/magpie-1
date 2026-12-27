@@ -254,7 +254,7 @@ func seersRanked(skip func(string) bool) []rankedSeer {
 // recognition's Automatic pick is held to (heldPick), before every other
 // of its readiness: a Claude account added later doesn't take it over. A
 // Claude or Codex account held to with only a flagship that sees is not
-// held first (#8989).
+// held first (#8989). A provider kept to some agents goes after the rest.
 func seersRankedHeld(skip func(string) bool, held string) []rankedSeer {
 	tier := func(p provider.Provider, c smallCand) int {
 		// a Claude or Codex account whose only model that sees is a
@@ -263,6 +263,8 @@ func seersRankedHeld(skip func(string) bool, held string) []rankedSeer {
 		// with other accounts, after every API key's model, by cost
 		plan := p.Account != nil && (p.Account.Agent == "claude" || p.Account.Agent == "codex")
 		switch {
+		case p.KeptToSome():
+			return 4 // not every agent's images may be asked of it
 		case plan && c.large:
 			return 3
 		case held != "" && p.ID == held:
@@ -596,29 +598,6 @@ func (s *Server) forgetSightLocked(key string, e *sight) {
 	}
 }
 
-// notDescribed puts on the Routing page a request whose images weren't
-// described before it was routed: call says why. Its describers' rows
-// stood in for it while it waited (noteRoute), and without this it had
-// none of its own once it ended (Pkh on Discord: only "Image
-// description" rows, the request they were for gone). One magpie
-// answered for, held too long (giveUp), has its own already.
-func (s *Server) notDescribed(r *http.Request, call *Call, start time.Time) {
-	if f := inflightOf(r.Context()); f != nil {
-		f.mu.Lock()
-		answered := f.unrouted != nil && f.unrouted.ended
-		f.mu.Unlock()
-		if answered {
-			return
-		}
-	}
-	rt := s.trace.beginFor(r, Route{Time: start, Agent: call.Agent, Session: sessionOf(r.Header), Kind: call.Kind, For: call.For, Model: call.Model, Provider: "magpie"})
-	ms := time.Since(start).Milliseconds()
-	s.trace.update(rt, func(t *Route) {
-		t.Done, t.Status, t.Error, t.Millis = true, call.Status, call.Error, ms
-	})
-	call.Route = rt.ID
-}
-
 // visionTries is how many models are asked about one image, the first
 // with those in its place.
 const visionTries = 3
@@ -723,6 +702,16 @@ func (s *Server) askVision(ctx context.Context, model, src string) (string, erro
 // askVisionWith asks model about the image at src: system, and the user's
 // text beside the image. most is how long it may take, the waits for a
 // slot or a resting provider with it: what describeWith has left.
+//
+// A level picked in Settings is asked with room to think in. With none
+// picked the model is asked with thinking off as Chat turns it off
+// (WithSideOff): no reasoning field for a model whose levels have no none
+// or minimal. One that refuses that, or thinks anyway until its reply is
+// cut with nothing said, is remembered (SideOffFailed, as memory's side
+// calls remember it) and asked at its least level with room
+// (WithSideLeast), now and from then on. Before, the default asked such a
+// model its lowest level, which thinks, and glm-5.4 spent the 4096 tokens
+// on it and described nothing (#8878).
 func (s *Server) askVisionWith(ctx context.Context, model, src, system, text string, most time.Duration) (string, error) {
 	if err := autoSpent(model); err != nil {
 		return "", err
@@ -741,17 +730,44 @@ func (s *Server) askVisionWith(ctx context.Context, model, src, system, text str
 		},
 		"max_tokens": 4096,
 	}
-	if effort := visionEffort(model); effort != "" {
-		req["reasoning_effort"] = effort
+	picked := sideEffort(model, provider.HeldSettings().VisionEffort)
+	if picked != "" {
+		req["reasoning_effort"] = picked
 		// a level picked in Settings is given room to think in
-		if picked := sideEffort(model, provider.HeldSettings().VisionEffort); picked != "" {
-			req["max_tokens"] = replyRoom(4096, picked)
-		}
+		req["max_tokens"] = replyRoom(4096, picked)
 	}
-	body, _ := json.Marshal(req)
+	plain, _ := json.Marshal(req)
+	// the vendor's API, which the gateway remembers a refused off under
+	proto := s.AskProtocol(model)
+	off := picked == "" && s.SideOffTaken(proto, model)
+	for {
+		body := plain
+		switch {
+		case picked != "":
+		case off:
+			body = WithSideOff(provider.Chat, plain, model)
+		default:
+			body = WithSideLeast(provider.Chat, plain, model)
+		}
+		said, cut, code, failed, err := s.sendVision(ctx, body)
+		if err == nil || !off || !cut && !SideOffRefused(code, failed) {
+			return said, err
+		}
+		// it must think, or thought with thinking off: at its least,
+		// with room for it, now and from now on
+		s.SideOffFailed(proto, model)
+		off = false
+	}
+}
+
+// sendVision sends an image's Chat body through the gateway itself, as a
+// client would: what the model said, or, when it said nothing, whether
+// its reply was cut at its length with nothing said (cut), the status and
+// the failed reply's body, and the error the description fails with.
+func (s *Server) sendVision(ctx context.Context, body []byte) (said string, cut bool, code int, failed []byte, err error) {
 	r, err := http.NewRequestWithContext(ownAsk(magpieChose(ctx)), http.MethodPost, "http://magpie/v1/chat/completions", nil)
 	if err != nil {
-		return "", err
+		return "", false, 0, nil, err
 	}
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("User-Agent", VisionAgent)
@@ -766,6 +782,7 @@ func (s *Server) askVisionWith(ctx context.Context, model, src, system, text str
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 		Error *struct {
 			Message string `json:"message"`
@@ -776,32 +793,37 @@ func (s *Server) askVisionWith(ctx context.Context, model, src, system, text str
 		if said := strings.TrimSpace(out.Choices[0].Message.Content); said != "" {
 			// a description that came whole is kept, though what asked
 			// for it ended as it came: it was paid for
-			return said, nil
+			return said, false, w.Code, nil, nil
 		}
 	}
 	if t, ok := sideTimeout(ctx); ok {
-		return "", t
+		return "", false, w.Code, nil, t
 	}
 	if ctx.Err() != nil {
-		return "", ctx.Err()
+		return "", false, w.Code, nil, ctx.Err()
 	}
 	if !parsed {
-		return "", fmt.Errorf("%d, not an answer", w.Code)
+		return "", false, w.Code, w.Body.Bytes(), fmt.Errorf("%d, not an answer", w.Code)
 	}
 	if w.Code >= 300 || out.Error != nil {
 		msg := http.StatusText(w.Code)
 		if out.Error != nil && out.Error.Message != "" {
 			msg = out.Error.Message
 		}
-		return "", errors.New(msg)
+		// the gateway fails a reply cut with nothing said on Chat
+		// (cutVoidFailed)
+		return "", CutVoid(w.Body.Bytes()), w.Code, w.Body.Bytes(), errors.New(msg)
 	}
-	return "", errors.New("no description")
+	cut = len(out.Choices) > 0 && out.Choices[0].FinishReason == "length"
+	return "", cut, w.Code, w.Body.Bytes(), errors.New("no description")
 }
 
 // seenBody is the body with each of its images described by model in its
 // place. An image of the latest turn that can't be described is an error:
 // the model would be asked about what it isn't given. One in an older turn
-// or a tool's result is left out, as textOnlyBody leaves it.
+// or a tool's result is left out, as textOnlyBody leaves it. What is said of
+// an image has the values covered in it put back, and body goes to a vendor
+// that was sent none of them: it is masked first (lateMasked).
 func (s *Server) seenBody(ctx context.Context, proto provider.Protocol, body []byte, model string) ([]byte, error) {
 	// the images described before a route is begun: a wait magpie knows
 	// of (unrouted.go)
@@ -844,6 +866,9 @@ func (s *Server) seenBody(ctx context.Context, proto provider.Protocol, body []b
 			}
 			defer func() { <-slots }()
 			text, by, err := s.describeKeyed(ctx, model, src, keys[i])
+			if err == nil {
+				text, err = lateMasked(ctx, text)
+			}
 			results[i] = result{text, by, err}
 		}()
 	}

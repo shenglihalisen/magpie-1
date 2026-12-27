@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -246,15 +247,57 @@ var (
 	ErrDesktopNoApp      = errors.New("Claude Desktop (Claude.app) isn't installed")
 )
 
-// desktopClaudeApp is the user's Claude.app, "" when none is installed; a
-// var for tests.
+// desktopClaudeApp is the user's Claude.app, "" when none is installed,
+// never Claude Magpie's own copy of it (desktopiso.Copy), which Spotlight
+// may find too; a var for tests.
 var desktopClaudeApp = func() string {
+	home, _ := os.UserHomeDir()
+	mine := desktopiso.Path(home) + string(filepath.Separator)
 	for _, b := range macBundles(claudeDesktopApp) {
-		if bundleExecutable(b, claudeDesktopApp.id) != "" {
+		if !strings.HasPrefix(b, mine) && bundleExecutable(b, claudeDesktopApp.id) != "" {
 			return b
 		}
 	}
 	return ""
+}
+
+// desktopTwinBundles is where the isolated Desktop runs from besides
+// Claude.app: Claude Magpie's copy of it (desktopiso.Copy), while magpie's
+// Claude Magpie.app is there.
+func desktopTwinBundles() []string {
+	home, _ := os.UserHomeDir()
+	if desktopiso.Here(home) == "" {
+		return nil
+	}
+	return []string{desktopiso.Copy(home)}
+}
+
+// KeepClaudeMagpieCurrent makes Claude Magpie.app again when magpie made
+// it before it ran Desktop from a copy of its own (desktopiso.Outdated):
+// such an app runs Desktop from the user's Claude.app, which then won't
+// open beside it. A Desktop already running from it keeps running until
+// it is quit and Claude Magpie opened again. Run once as magpie starts
+// serving.
+func KeepClaudeMagpieCurrent(context.Context) {
+	home, err := os.UserHomeDir()
+	if err != nil || desktopdir.Isolated(desktopdir.OS, home) == "" {
+		return
+	}
+	p := desktopiso.Here(home)
+	if p == "" || !desktopiso.Outdated(p) {
+		return
+	}
+	app := desktopClaudeApp()
+	if app == "" {
+		return
+	}
+	iso, ok := desktopIsolatedSet(desktopdir.OS, home, os.Getenv)
+	if !ok {
+		return
+	}
+	if _, err := desktopIsoAdd(home, app, iso.dir3p, desktopIsoClaudeArg(home)); err != nil {
+		log.Printf("claude magpie: making it again: %v", err)
+	}
 }
 
 // desktopIsoAdd is desktopiso.Add; a test sets it, so no app is
@@ -354,6 +397,59 @@ func SetDesktopIsolated(home string, on bool) (string, error) {
 	}
 	desktopClaudeSync(home)
 	return "", nil
+}
+
+// desktopIsoRemove is desktopiso.Remove; a var for tests.
+var desktopIsoRemove = desktopiso.Remove
+
+// desktopTwinLeave takes Claude Magpie away after the user disconnected
+// Claude Desktop (Agent.Left), as turning the Separate app off does:
+// Claude-Magpie-3p off magpie, the app removed (a Desktop running from its
+// copy quit first) and the choice saved off, so the row is Claude Desktop
+// again with Use Claude Magpie beside it. Before, the app stayed in
+// Applications, Spotlight and Launchpad, a Desktop on no gateway and
+// signed in to nothing (Armitage on Discord: "Claude Magpie是什么，如何从
+// Spotlight中删除"). Nothing of the user's own Desktop is put on magpie,
+// whichever Desktop the wiring came from. Claude-Magpie-3p, with its
+// chats, stays, for Use Claude Magpie to find again. The app goes before
+// the choice is saved: one that can't go (still running) leaves the
+// Separate app on, its switch there to try again.
+func desktopTwinLeave(home string) error {
+	iso, ok := desktopIsolatedSet(desktopdir.OS, home, os.Getenv)
+	if !ok || !desktopIsolatedOn() && desktopiso.Here(home) == "" {
+		return nil
+	}
+	if desktopWired(iso) {
+		if err := desktopOff(iso); err != nil {
+			return err
+		}
+	}
+	forget(desktopIsolatedFrom)
+	if _, err := desktopIsoRemove(home); err != nil {
+		return err
+	}
+	if desktopIsolatedOn() {
+		if err := saveDesktopIsolated(false); err != nil {
+			return err
+		}
+	}
+	desktopClaudeSync(home)
+	return nil
+}
+
+// LeaveClaudeMagpie takes Claude Magpie away as magpie is uninstalled,
+// connected or not (desktopTwinLeave): uninstalling disconnects only the
+// agents on magpie, and one turned on with Desktop off magpie stayed in
+// Applications. It says whether there was one.
+func LeaveClaudeMagpie() (bool, error) {
+	home, err := os.UserHomeDir()
+	if err != nil || desktopdir.Isolated(desktopdir.OS, home) == "" {
+		return false, nil
+	}
+	if !desktopIsolatedOn() && desktopiso.Here(home) == "" {
+		return false, nil
+	}
+	return true, desktopTwinLeave(home)
 }
 
 // desktopInstance says whether a Claude.app process's command line is the

@@ -39,6 +39,7 @@ import (
 	"github.com/yetone/magpie/internal/library"
 	"github.com/yetone/magpie/internal/redact"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/skillscan"
 )
 
 // The kinds shared, as usemagpie.ai's paths name them.
@@ -239,10 +240,17 @@ type RuleItem struct {
 	Body  string   `json:"body"`
 }
 
-// InstrItem is a set of instructions shared.
-type InstrItem struct {
+// InstrSub is one sub-rule of a shared set of instructions, in order.
+type InstrSub struct {
 	Name string `json:"name"`
 	Text string `json:"text"`
+}
+
+// InstrItem is a set of instructions shared.
+type InstrItem struct {
+	Name string     `json:"name"`
+	Text string     `json:"text"`
+	Subs []InstrSub `json:"subs,omitempty"`
 }
 
 // text is what the item says.
@@ -251,7 +259,17 @@ func (it Item) text() string {
 	case it.Rule != nil:
 		return it.Rule.Body + "\n" + strings.Join(it.Rule.Paths, "\n")
 	case it.Instructions != nil:
-		return it.Instructions.Name + "\n" + it.Instructions.Text
+		var b strings.Builder
+		b.WriteString(it.Instructions.Name)
+		b.WriteByte('\n')
+		b.WriteString(it.Instructions.Text)
+		for _, s := range it.Instructions.Subs {
+			b.WriteByte('\n')
+			b.WriteString(s.Name)
+			b.WriteByte('\n')
+			b.WriteString(s.Text)
+		}
+		return b.String()
 	}
 	return ""
 }
@@ -268,14 +286,21 @@ func Public(kind, name string) (Item, error) {
 		}
 		it = Item{Magpie: "rule", Version: 1, Rule: &RuleItem{Name: r.Name, Paths: r.Paths, Body: r.Body}}
 	case Instructions:
-		n, text, err := library.SetNamed(name)
+		n, text, subs, err := library.SetNamed(name)
 		if err != nil {
 			return it, err
 		}
 		if strings.TrimSpace(text) == "" {
 			return it, errors.New("the set has no text to share")
 		}
-		it = Item{Magpie: "instructions", Version: 1, Instructions: &InstrItem{Name: n, Text: text}}
+		var sharedSubs []InstrSub
+		if len(subs) > 0 {
+			sharedSubs = make([]InstrSub, len(subs))
+			for i, s := range subs {
+				sharedSubs[i] = InstrSub{Name: s.Name, Text: s.Text}
+			}
+		}
+		it = Item{Magpie: "instructions", Version: 1, Instructions: &InstrItem{Name: n, Text: text, Subs: sharedSubs}}
 	default:
 		return it, fmt.Errorf("%q can't be shared", kind)
 	}
@@ -467,6 +492,9 @@ type Page struct {
 	// Free: for a rule, a name it can be added under here, its own or
 	// its own with -2, -3… (filled in by the page's API)
 	Free string `json:"free,omitempty"`
+	// Scan: what the skill check found in its text (Item.Check), nil
+	// when nothing (filled in by Fetch)
+	Scan *skillscan.Report `json:"scan,omitempty"`
 }
 
 func kindOK(kind string) bool { return kind == Rules || kind == Instructions }
@@ -495,6 +523,7 @@ func Fetch(ctx context.Context, kind, id string) (Page, error) {
 	p.Kind = kind
 	st := Now()
 	mark(st, p.ID, &p.Liked, &p.Imported, &p.Mine)
+	p.Scan = p.Item.Check()
 	return p, nil
 }
 
@@ -536,8 +565,19 @@ type Market struct {
 	More  bool   `json:"more,omitempty"`
 }
 
-// List is a page of kind's market: sort "top" or "new", q what the user
-// searches for.
+// sortOf is sort when the site's list knows it, else top: site/'s
+// ORDER in groups.js and libshares.js.
+func sortOf(sort string) string {
+	switch sort {
+	case "hot", "liked", "new":
+		return sort
+	}
+	return "top"
+}
+
+// List is a page of kind's market: sort "top" (most used), "hot" (most
+// popular this week), "liked" (most liked) or "new", any other top; q
+// what the user searches for.
 func List(ctx context.Context, kind, sort, q string, page int) (Market, error) {
 	var g Market
 	site := Site()
@@ -547,10 +587,7 @@ func List(ctx context.Context, kind, sort, q string, page int) (Market, error) {
 	if !kindOK(kind) {
 		return g, fmt.Errorf("there is no market of %q", kind)
 	}
-	if sort != "new" {
-		sort = "top"
-	}
-	v := url.Values{"sort": {sort}}
+	v := url.Values{"sort": {sortOf(sort)}}
 	if q = strings.TrimSpace(q); q != "" {
 		v.Set("q", q)
 	}

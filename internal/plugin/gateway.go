@@ -3,16 +3,17 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"io/fs"
 	"math"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/yetone/magpie/internal/gwmw"
-
-	"github.com/yetone/magpie/internal/filememo"
 )
 
 // Gateway is the asynchronous request-hook entry a package runs in Bun:
@@ -35,13 +36,22 @@ func Gateway(target string) string {
 		}
 		return ""
 	}
+	b, err := readAt(target, filepath.Join(target, "package.json"))
+	if err != nil {
+		return ""
+	}
+	return hooksIn(target, b)
+}
+
+// hooksIn is the request-hook entry b names, the package.json of the
+// package at target.
+func hooksIn(target string, b []byte) string {
 	var pkg struct {
 		Magpie struct {
 			Hooks string `json:"hooks"`
 		} `json:"magpie"`
 	}
-	b, err := readAt(target, filepath.Join(target, "package.json"))
-	if err != nil || json.Unmarshal(b, &pkg) != nil || strings.TrimSpace(pkg.Magpie.Hooks) == "" {
+	if json.Unmarshal(b, &pkg) != nil || strings.TrimSpace(pkg.Magpie.Hooks) == "" {
 		return ""
 	}
 	return filepath.Join(target, filepath.FromSlash(strings.TrimSpace(pkg.Magpie.Hooks)))
@@ -65,7 +75,7 @@ func GatewayOnly(target string) bool {
 		Exports json.RawMessage
 	}
 	b, err := readAt(target, filepath.Join(target, "package.json"))
-	if err != nil || json.Unmarshal(b, &pkg) != nil || pkg.Main != "" || len(pkg.Exports) != 0 {
+	if err != nil || json.Unmarshal(b, &pkg) != nil || hasHostEntry(pkg.Main, pkg.Exports) {
 		return false
 	}
 	if file, _ := Agent(target); file != "" {
@@ -105,6 +115,9 @@ type GatewayContext struct {
 	// absent from ctx, for a request with no key (plugins#1772: a plugin
 	// that leaves one key's requests alone).
 	Key *GatewayKey `json:"key,omitempty"`
+	// Valid says the caller has checked the body it hands GatewayBegin and
+	// found it valid JSON, so it isn't checked again. No hook is told.
+	Valid bool `json:"-"`
 }
 
 // GatewayKey names a gateway key to a hook: its id and its name, never its
@@ -149,7 +162,7 @@ func GatewayStates(ctx context.Context) map[string]GatewayState {
 
 // HasGateway avoids starting Bun for users who have no asynchronous hooks.
 // Every request asks it, so the plugins are looked at once a second, and at
-// once after magpie wrote a file of its own (filememo.Gen): reading
+// once after this magpie changed the list or a plugin (lookAgain): reading
 // plugins.json and each plugin's package.json took ~1ms a request with 12
 // plugins on Windows (#3725).
 func HasGateway() bool {
@@ -157,39 +170,201 @@ func HasGateway() bool {
 }
 
 // gatewayLook is HasGateway's look at the plugins, with the hooks' budget.
+//
+// One look is made for all the requests of its moment: with 12 plugins it
+// is ~25 files, and each request in flight made its own (43 of the stacks
+// waiting in front of routing in #11204 were at one). When a look's second
+// is up, the request that finds it so looks again and the others go by it
+// meanwhile, lookLate past its second at most. With none to go by (the
+// first, an old one, one from before a change magpie made) they wait for
+// that one look.
 func gatewayLook() *gatewaySeen {
-	now, g, list := time.Now().UnixNano(), filememo.Gen(), listPath()
-	if c := hasGateway.Load(); c != nil && c.gen == g && c.list == list && now < c.until {
-		return c
+	for {
+		c, now := hasGateway.Load(), time.Now().UnixNano()
+		ask := gatewayAsk{changes.Load(), listPath()}
+		usable := c != nil && c.gatewayAsk == ask
+		if usable && now < c.until {
+			return c
+		}
+		gatewayLooks.Lock()
+		if w := gatewayLooks.way; w != nil && w.gatewayAsk == ask {
+			gatewayLooks.Unlock()
+			if usable && now < c.until+int64(lookLate) {
+				return c
+			}
+			<-w.done
+			if w.seen != nil {
+				return w.seen
+			}
+			continue // that look panicked: its own caller has the panic
+		}
+		if d := hasGateway.Load(); d != c { // one ended since
+			gatewayLooks.Unlock()
+			continue
+		}
+		w := &gatewayWay{gatewayAsk: ask, done: make(chan struct{})}
+		gatewayLooks.way = w
+		gatewayLooks.Unlock()
+		return w.look()
+	}
+}
+
+// lookFor is how long a look is gone by, and lookLate how long past that
+// it still is while the next one is made; a test makes them longer.
+var lookFor, lookLate = time.Second, 5 * time.Second
+
+// gatewayAsk is what a look answers for: the plugins.json at list, as
+// this magpie's change number change left it and the plugins.
+type gatewayAsk struct {
+	change uint64
+	list   string
+}
+
+// gatewaySeen is HasGateway's last look, good until until (UnixNano),
+// lookFor after it ended. budget is the hook chain's, as the host reckons
+// it.
+type gatewaySeen struct {
+	gatewayAsk
+	on     bool
+	budget time.Duration
+	until  int64
+	// packages are the package.json it went by, by plugin: the next look
+	// reads only those that changed since.
+	packages map[string]hookPackage
+}
+
+// hookPackage is what a look takes from a plugin's package.json: its hook
+// entry, and the options it declares when it has one. st is the file as it
+// was before it was read.
+type hookPackage struct {
+	st      fs.FileInfo
+	hooks   string
+	options map[string]any
+}
+
+// packageSettled is how old a package.json's time must be when it is read
+// for any later write to stamp a later one: one written since is read again.
+const packageSettled = 2 * time.Second
+
+// is says st is the package.json p was read from, unchanged. A package
+// npm unpacks may have the time of every other, so on a system that tells
+// it without opening the file, a replaced one is told by its identity too;
+// one this magpie replaced is told by its change number (gatewayAsk).
+func (p hookPackage) is(st fs.FileInfo) bool {
+	return p.st.Size() == st.Size() && p.st.ModTime().Equal(st.ModTime()) &&
+		(runtime.GOOS == "windows" || os.SameFile(p.st, st))
+}
+
+// hookPackageOf is the plugin at target, as kept has it while its
+// package.json is unchanged, or read now. keep says the next look may go by
+// it: a read that failed is no answer to keep, and a file written just now
+// may be written again with the same time.
+func hookPackageOf(target string, kept map[string]hookPackage) (p hookPackage, keep bool) {
+	file := filepath.Join(target, "package.json")
+	st, err := statAt(target, file)
+	if err != nil { // a hook file added by its path, or nothing there
+		p.hooks = Gateway(target)
+		return p, false
+	}
+	if p, ok := kept[target]; ok && p.is(st) {
+		return p, true
+	}
+	now := time.Now()
+	b, err := readAt(target, file)
+	if err != nil {
+		return p, false
+	}
+	p.st, p.hooks = st, hooksIn(target, b)
+	if p.hooks != "" {
+		p.options = optionsIn(b)
+	}
+	return p, now.Sub(st.ModTime()) > packageSettled
+}
+
+// gatewayWay is a look under way: seen is what it found, once done is
+// closed.
+type gatewayWay struct {
+	gatewayAsk
+	done chan struct{}
+	seen *gatewaySeen
+}
+
+var gatewayLooks struct {
+	sync.Mutex
+	way *gatewayWay // the last one begun, nil once it ended
+}
+
+// look looks at the plugins, and keeps what it found unless magpie has
+// changed them since.
+func (w *gatewayWay) look() *gatewaySeen {
+	defer func() {
+		gatewayLooks.Lock()
+		if w.seen != nil && w.change == changes.Load() {
+			hasGateway.Store(w.seen)
+		}
+		if gatewayLooks.way == w {
+			gatewayLooks.way = nil
+		}
+		gatewayLooks.Unlock()
+		close(w.done)
+	}()
+	beforeGatewayLook()
+	var last map[string]hookPackage
+	if c := hasGateway.Load(); c != nil && c.gatewayAsk == w.gatewayAsk {
+		last = c.packages
 	}
 	var each []time.Duration
-	for _, e := range Load().Plugins {
-		if !e.Off && Gateway(Target(e.Spec)) != "" {
-			each = append(each, gatewayTimeout(e.Options))
+	read := map[string]hookPackage{}
+	for _, e := range list().Plugins {
+		if e.Off {
+			continue
+		}
+		t := Target(e.Spec)
+		p, keep := hookPackageOf(t, last)
+		if keep {
+			read[t] = p
+		}
+		if p.hooks != "" {
+			each = append(each, gatewayTimeout(e.Options, p.options))
 		}
 	}
-	c := &gatewaySeen{on: len(each) > 0, budget: gatewayBudget(each), gen: g, list: list, until: now + int64(time.Second)}
-	hasGateway.Store(c)
+	c := &gatewaySeen{gatewayAsk: w.gatewayAsk, on: len(each) > 0, budget: gatewayBudget(each), packages: read}
+	c.until = time.Now().Add(lookFor).UnixNano()
+	w.seen = c
 	return c
 }
 
-// gatewaySeen is HasGateway's last look: for the plugins.json at list,
-// while filememo's generation is gen, until until (UnixNano). budget is
-// the hook chain's, as the host reckons it.
-type gatewaySeen struct {
-	on     bool
-	budget time.Duration
-	gen    uint64
-	list   string
-	until  int64
-}
+// beforeGatewayLook runs as a look begins; a test counts the looks and
+// holds one there.
+var beforeGatewayLook = func() {}
+
+// changes is how many times this magpie changed plugins.json or a plugin:
+// a look from before the last one isn't gone by.
+var changes atomic.Uint64
+
+// lookAgain has the plugins looked at on the next request: this magpie
+// changed plugins.json, or a plugin's files.
+func lookAgain() { changes.Add(1) }
 
 // gatewayTimeout is a hook's own timeout, as host.js's gatewayTimeout
-// reckons it: gatewayTimeoutMs, a whole number clamped to 100–30000 ms, or
-// one second when it isn't one.
-func gatewayTimeout(opts map[string]any) time.Duration {
+// reckons it: the user's gatewayTimeoutMs, or with none the package's own
+// magpie.options one (declared), a whole number clamped to 100–30000 ms, or
+// one second when neither is one.
+func gatewayTimeout(opts, declared map[string]any) time.Duration {
+	ms, ok := wholeMs(opts["gatewayTimeoutMs"])
+	if !ok {
+		ms, ok = wholeMs(declared["gatewayTimeoutMs"])
+	}
+	if !ok {
+		return time.Second
+	}
+	return time.Duration(min(30000, max(100, ms))) * time.Millisecond
+}
+
+// wholeMs is v as a whole number, as JavaScript's Number.isInteger takes it.
+func wholeMs(v any) (float64, bool) {
 	var ms float64
-	switch v := opts["gatewayTimeoutMs"].(type) {
+	switch v := v.(type) {
 	case float64:
 		ms = v
 	case int:
@@ -199,16 +374,16 @@ func gatewayTimeout(opts map[string]any) time.Duration {
 	case json.Number:
 		f, err := v.Float64()
 		if err != nil {
-			return time.Second
+			return 0, false
 		}
 		ms = f
 	default:
-		return time.Second
+		return 0, false
 	}
-	if math.IsNaN(ms) || ms != math.Trunc(ms) {
-		return time.Second
+	if math.IsNaN(ms) || math.IsInf(ms, 0) || ms != math.Trunc(ms) {
+		return 0, false
 	}
-	return time.Duration(min(30000, max(100, ms))) * time.Millisecond
+	return ms, true
 }
 
 // gatewayBudget is the hook chain's budget, as host.js's gatewayBudget
@@ -239,50 +414,71 @@ var hasGateway atomic.Pointer[gatewaySeen]
 // before the response. Close releases its private state and cancels active I/O.
 type GatewayRun struct {
 	Body json.RawMessage
+	// Quiet: no hook of the run has an onResponse, so the reply is never
+	// sent to the host and the caller needn't keep it. Finish only closes
+	// the run.
+	Quiet bool
 
-	h        *host
-	id       string
-	token    string
+	// begun is Body as the run began with it, which is valid JSON
+	begun []byte
+	h     *host
+	id    string
+	token string
+	// wait bounds Finish's RPC: the hooks' budget as the request found it,
+	// which is the one the host that began the run goes by.
+	wait     time.Duration
 	mu       sync.Mutex
 	closed   bool
 	finished bool
 }
 
 // GatewayBegin bounds startup and the entire request-hook chain. Failure or an
-// absent hook returns nil so the gateway can keep the original request.
+// absent hook returns nil so the gateway can keep the original request. A long
+// body is written to the host from where it is, by then maybe after this has
+// given up on the answer: nothing may change its bytes any more. The same holds
+// for the request given to Finish.
 func GatewayBegin(ctx context.Context, body []byte, info GatewayContext) *GatewayRun {
 	if !HasGateway() {
 		return nil
 	}
-	// The whole run is bounded by the hooks' budget and a second; starting
-	// the host within it by the eleven seconds it always had. With the
-	// default budget (at most 10s) the two are one deadline, as before.
-	total, cancel := context.WithTimeout(ctx, gatewayWait())
-	defer cancel()
-	start, cancelStart := context.WithTimeout(total, gatewayStart)
+	// Starting the host (or waiting for one starting) is bounded by the
+	// eleven seconds it always had, and the hooks' RPC then by their budget
+	// and a second. The RPC's wait starts once the host has started: the
+	// host's chain counts its budget from when it has the request, so a
+	// wait that counted the start too gave up while the chain still had
+	// time, and a first request after a slow start lost every hook's
+	// change, the ones done in time too (#7379).
+	start, cancelStart := context.WithTimeout(ctx, gatewayStart)
 	defer cancelStart()
 	checkList()
 	// Provider discovery may already be starting the shared host. Wait within
 	// the same hook budget rather than skipping recall on the first request.
-	if hostMu.LockCtx(start) != nil {
-		return nil
-	}
-	if start.Err() != nil {
-		hostMu.Unlock()
-		return nil
-	}
-	h, err := getLocked(start)
-	hostMu.Unlock()
-	if err != nil || start.Err() != nil {
-		return nil
-	}
 	var out struct {
 		ID        string          `json:"id"`
 		Token     string          `json:"token"`
 		Unchanged bool            `json:"unchanged"`
+		Quiet     bool            `json:"quiet"`
 		Body      json.RawMessage `json:"body"`
 	}
-	err = h.call(total, "gatewayRequest", map[string]any{"operation": "begin", "body": json.RawMessage(body), "context": info}, &out)
+	var params *paramsBuf
+	if info.Valid && shareable(body) {
+		params = newParams(0)
+		params.share("body", body)
+	} else if params = newParams(len(body)); !params.raw("body", body) {
+		return nil
+	}
+	line, err := params.with(map[string]any{"operation": "begin", "context": info})
+	if err != nil {
+		return nil
+	}
+	var h *host
+	var wait time.Duration
+	err = onHost(func() (*host, error) { return gatewayHost(start) }, func(got *host) error {
+		h, wait = got, gatewayWait()
+		total, cancel := context.WithTimeout(ctx, wait)
+		defer cancel()
+		return h.call(total, "gatewayRequest", line, &out)
+	})
 	if err != nil || out.ID == "" || out.Token == "" {
 		return nil
 	}
@@ -291,7 +487,7 @@ func GatewayBegin(ctx context.Context, body []byte, info GatewayContext) *Gatewa
 		// run's identity only (#5699): the body is the caller's own bytes, as
 		// with no hook at all, and a request too big for one line of the
 		// host's no longer kills the host every plugin shares
-		return &GatewayRun{Body: body, h: h, id: out.ID, token: out.Token}
+		return &GatewayRun{Body: body, begun: body, Quiet: out.Quiet, h: h, id: out.ID, token: out.Token, wait: wait}
 	}
 	if len(out.Body) == 0 || out.Body[0] != '{' || !json.Valid(out.Body) {
 		return nil
@@ -299,7 +495,12 @@ func GatewayBegin(ctx context.Context, body []byte, info GatewayContext) *Gatewa
 	// the run ends when its owner finishes or closes it, never when the
 	// client goes: Codex hangs up on response.completed, and the reply it
 	// got is still the exchange to observe
-	return &GatewayRun{Body: out.Body, h: h, id: out.ID, token: out.Token}
+	return &GatewayRun{Body: out.Body, begun: out.Body, Quiet: out.Quiet, h: h, id: out.ID, token: out.Token, wait: wait}
+}
+
+// isOwn reports that body is the very bytes the run began with.
+func (r *GatewayRun) isOwn(body []byte) bool {
+	return len(body) != 0 && len(body) == len(r.begun) && &body[0] == &r.begun[0]
 }
 
 // Finish schedules a bounded completion notification without waiting for it.
@@ -316,15 +517,46 @@ func (r *GatewayRun) Finish(ctx context.Context, reply json.RawMessage, success 
 	}
 	r.finished, r.closed = true, true
 	r.mu.Unlock()
-	if !json.Valid(reply) {
-		reply = json.RawMessage("null")
+	// not looked up again: a reply ends seconds after its request began,
+	// and each looked at every plugin once more for this alone
+	wait := r.wait
+	if r.Quiet {
+		// no hook reads the reply: the run is only closed, without the
+		// reply and request compacted into a line the host would parse
+		// for nothing
+		go func() {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
+			defer cancel()
+			_ = r.h.call(ctx, "gatewayRequest", map[string]any{"operation": "close", "id": r.id, "token": r.token}, nil)
+		}()
+		return
+	}
+	// the reply is compacted into the call's params here, which is the copy
+	// the call needs of the caller's bytes, and so is the request, unless it
+	// is the run's own and goes as it is
+	var asked json.RawMessage
+	if len(request) != 0 {
+		asked = request[0]
+	}
+	size := len(reply)
+	own := r.isOwn(asked) && shareable(asked)
+	if !own {
+		size += len(asked)
+	}
+	b := newParams(size)
+	if len(reply) == 0 || !b.raw("reply", reply) {
+		b.raw("reply", []byte("null"))
 		success = false
 	}
-	params := map[string]any{"operation": "finish", "id": r.id, "token": r.token, "reply": append(json.RawMessage(nil), reply...), "success": success}
-	if len(request) != 0 && json.Valid(request[0]) {
-		params["request"] = append(json.RawMessage(nil), request[0]...)
+	if own {
+		b.share("request", asked)
+	} else if len(asked) != 0 {
+		b.raw("request", asked)
 	}
-	wait := gatewayWait()
+	params, err := b.with(map[string]any{"operation": "finish", "id": r.id, "token": r.token, "success": success})
+	if err != nil {
+		return
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
 		defer cancel()
@@ -364,27 +596,41 @@ type SignInEvent struct {
 
 // GatewaySignIn hands ev to every request hook's onSignIn, without waiting
 // for them: the host is started if it isn't, within the request hooks'
-// eleven seconds, and the hooks have their budget. Nothing is done for a
-// user with no hooks.
+// eleven seconds, and the hooks then have their budget, as in GatewayBegin.
+// Nothing is done for a user with no hooks.
 func GatewaySignIn(ctx context.Context, ev SignInEvent) {
 	if !HasGateway() {
 		return
 	}
 	total := gatewayWait()
 	go func() {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), total)
-		defer cancel()
+		ctx := context.WithoutCancel(ctx)
 		start, cancelStart := context.WithTimeout(ctx, gatewayStart)
 		defer cancelStart()
 		checkList()
-		if hostMu.LockCtx(start) != nil {
-			return
-		}
-		h, err := getLocked(start)
-		hostMu.Unlock()
-		if err != nil {
-			return
-		}
-		_ = h.call(ctx, "gatewayRequest", map[string]any{"operation": "signIn", "event": ev}, nil)
+		_ = onHost(func() (*host, error) { return gatewayHost(start) }, func(h *host) error {
+			// the hooks' budget starts once the host has started (#7379)
+			ctx, cancel := context.WithTimeout(ctx, total)
+			defer cancel()
+			return h.call(ctx, "gatewayRequest", map[string]any{"operation": "signIn", "event": ev}, nil)
+		})
 	}()
+}
+
+// gatewayHost is the host a gateway hook goes to, started (or waited for,
+// when provider discovery is starting it) within start.
+func gatewayHost(start context.Context) (*host, error) {
+	if err := hostMu.LockCtx(start); err != nil {
+		return nil, err
+	}
+	if err := start.Err(); err != nil {
+		hostMu.Unlock()
+		return nil, err
+	}
+	h, err := getLocked(start)
+	hostMu.Unlock()
+	if err == nil {
+		err = start.Err()
+	}
+	return h, err
 }

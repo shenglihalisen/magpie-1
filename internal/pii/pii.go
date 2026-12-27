@@ -1,4 +1,4 @@
-// Package pii runs Settings → Privacy's local model, which finds what the
+// Package pii runs Settings → Privacy & Security's local model, which finds what the
 // masking rules can't (internal/redact's Model): a name or an address in
 // free text, a password with nothing around it to say so.
 //
@@ -41,6 +41,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/pii/guard"
 	"github.com/yetone/magpie/internal/redact"
 )
@@ -138,9 +139,9 @@ func Installed() bool {
 
 // ErrNotInstalled is what a request gets when the model is on in the
 // settings and isn't on disk (magpie's cache was cleared).
-var ErrNotInstalled = errors.New("the local masking model isn't downloaded; download it again in Settings › Privacy, or turn it off")
+var ErrNotInstalled = errors.New("the local masking model isn't downloaded; download it again in Settings › Privacy & Security, or turn it off")
 
-// Status is what Settings → Privacy shows of the model.
+// Status is what Settings → Privacy & Security shows of the model.
 type Status struct {
 	Model          string `json:"model"`
 	Name           string `json:"name,omitempty"`
@@ -219,10 +220,11 @@ func Remove() error {
 	dl.mu.Lock()
 	dl.err = ""
 	dl.mu.Unlock()
+	defer filememo.Again() // a request under way masks by the rules from here
 	return os.RemoveAll(dir())
 }
 
-// The local models Settings → Privacy offers, by the id the settings keep
+// The local models Settings → Privacy & Security offers, by the id the settings keep
 // (settings.RedactModelName).
 const (
 	PrivacyFilter = "privacy-filter"

@@ -82,9 +82,14 @@ function near1(a, b) {
 // a word's pieces: a run of Chinese or Japanese longer than two by its
 // two-character words, anything else whole
 const pieces = (w) => !CJK.test(w) || w.length <= 2 ? [w] : [...w].slice(0, -1).map((c, i) => c + w[i + 1]);
+// a Latin piece of three letters or fewer counts as a word of its own, as
+// a concept's short words do: "up" and "on" of "warm up on reset" were
+// found in "supported regions", and with warm-ups off, half the pieces
+// "near" made Claude's region hold a hit (#7605)
 const piecesIn = (ps, text) => {
   let toks = null;
-  return ps.filter((p) => text.includes(p) || (p.length > 3 && !CJK.test(p) && (toks ||= text.split(/[^\p{L}\p{N}]+/u)).some((x) => near1(p, x)))).length;
+  const tok = () => (toks ||= text.split(/[^\p{L}\p{N}]+/u));
+  return ps.filter((p) => CJK.test(p) ? text.includes(p) : p.length > 3 ? text.includes(p) || tok().some((x) => near1(p, x)) : tok().includes(p)).length;
 };
 // findQuery: what a place must say for the words. By default the words
 // themselves (every one in a place's text) or, by its name, a setting a
@@ -208,10 +213,11 @@ async function goTo(v) {
   return show(v);
 }
 // at a place on a page now shown: in sight when the click asked, and lit
-function landAt(n, go, v) {
+// unless it is a whole sheet (light false)
+function landAt(n, go, v, light = true) {
   if (!n) return;
   if (go) { n.scrollIntoView({ block: "center" }); arrived($("#view-" + v)); }
-  lightUp(n);
+  if (light) lightUp(n);
 }
 // a page's control drawn a moment after it is shown (a plugin page's tabs)
 async function drawn(sel) {
@@ -242,9 +248,42 @@ function places() {
     out.push({ page: v, key: v, name: t(pageName(v)), own: say(pageName(v)) + " " + v, open: () => goTo(v) });
   }
   if (pageOn("agents")) {
-    for (const a of state.agents || []) out.push({ page: "agents", key: "a:" + a.id, name: a.name, own: (a.name + " " + a.id).toLowerCase(), open: async (go) => {
-      if (await goTo("agents")) landAt($(`#agents .row.agent[data-id="${CSS.escape(a.id)}"]`), go, "agents");
-    } });
+    for (const a of state.agents || []) {
+      const row = `#agents .row.agent[data-id="${CSS.escape(a.id)}"]`, of = (a.name + " " + a.id).toLowerCase();
+      out.push({ page: "agents", key: "a:" + a.id, name: a.name, own: of, open: async (go) => {
+        if (await goTo("agents")) landAt($(row), go, "agents");
+      } });
+      // what magpie's own words set on an agent (Codex's sign-in), by its
+      // name and its choices': "始终 magpie" found nothing (yrmkejun on
+      // X). Open lights the row's control and opens its choices. A
+      // connected agent's are in its row opened (connectPanel), which Open
+      // opens; one that can connect and isn't shows none.
+      const conn = connectable(a);
+      if (a.cliMissing || (conn && !a.wired)) continue;
+      for (const f of a.fields || []) {
+        if (!ownWords(f) || !f.options?.length) continue;
+        out.push({ page: "agents", key: "a:" + a.id + ":" + f.key, name: t(f.label), sub: a.name, own: say(f.label, ...f.options.map((o) => o.label)), of, open: async (go) => {
+          if (!await goTo("agents")) return;
+          if (conn && agentExpanded !== a.id) {
+            (await drawn(`${row} > .ag-link`))?.click();
+            if (!await drawn(`${row} > .ag-exp`)) return;
+          }
+          // the list is drawn again as the page comes in: the square that
+          // is still there a moment later
+          const sel = `${row} .field[data-key="${CSS.escape(f.key)}"]`;
+          let b = await drawn(sel);
+          for (let i = 0; i < 10 && b; i++) {
+            await new Promise((r) => setTimeout(r, 100));
+            const m = $(sel);
+            if (m === b) break;
+            b = m;
+          }
+          if (!b || view !== "agents") return;
+          landAt(b, go, "agents");
+          if (!b.classList.contains("open")) b.click();
+        } });
+      }
+    }
     out.push({ page: "agents", key: "profiles", name: t("Profiles"), own: say("Profiles"), open: async (go) => { if (await goTo("agents")) landAt($("#view-agents .profiles"), go, "agents"); } });
   }
   const tabs = (v, list, sel) => {
@@ -257,8 +296,14 @@ function places() {
       landAt($(sel(id)), go, v);
     } });
   };
-  tabs("library", LIB_TABS, (id) => `#view-library .lib-tabs .opt[data-seg="${id}"]`);
+  // only the Library's tabs it shows: one for no agent here, or hidden
+  // in its Sections, has nothing to open (ManTouMT, #9384)
+  const libShown = magpie.call("library", "tabs");
+  const libIds = Array.isArray(libShown) ? new Set(libShown.map(([id]) => id)) : null;
+  tabs("library", libIds ? LIB_TABS.filter(([id]) => libIds.has(id)) : LIB_TABS, (id) => `#view-library .lib-tabs .opt[data-seg="${id}"]`);
   tabs("usage", USE_TABS, (id) => `#usageTab .opt[data-seg="${id}"]`);
+  // the agents on other computers (remoteagents.js), not in the panel
+  if (mode !== "panel") tabs("agents", [["others", "Other computers"]], (id) => `#view-agents .ra-head .opt[data-seg="${id}"]`);
   if (pageOn("providers")) {
     for (const p of providers?.providers || []) {
       const name = p.name || p.id;
@@ -280,7 +325,9 @@ function places() {
           if (m === n) break;
           n = m;
         }
-        if (view === "providers") landAt(n, go, "providers");
+        // a field is lit; the editor opened for the provider's name is
+        // left as Providers opens it, never tinted green (enocxzlw on X)
+        if (view === "providers") landAt(n, go, "providers", !n?.matches(".editor"));
       };
       const of = (name + " " + p.id).toLowerCase();
       out.push({ page: "providers", key: "p:" + p.id, name, own: of, open: open(null) });
@@ -337,7 +384,7 @@ function elseFind(fq, dry) {
       const r = el("div", "row pref find-row");
       r.dataset.key = x.key;
       const who = el("div", "who");
-      who.append(el("div", "name", x.name));
+      who.append(el("div", x.key === v ? "name page-name" : "name", x.name));
       if (x.sub) who.append(el("div", "sub", x.sub));
       const go = el("button", "text", t("Open"));
       go.type = "button";

@@ -82,7 +82,7 @@ func avibe(home string) *Agent {
 			if c == nil {
 				return nil
 			}
-			if avibeMoved(src.BaseURL) {
+			if avibeMoved(src.BaseURL) || sealedStale(avibeStash(dir)+sealedKey, "avibe") {
 				return avibeWire(c, dir, src, true)
 			}
 			avibeKeep(dir, src.ID)
@@ -108,7 +108,7 @@ func avibe(home string) *Agent {
 				if v == "" && !there {
 					return nil
 				}
-				if v != "" && there && strings.TrimSuffix(src.BaseURL, "/") == gatewayV1() {
+				if v != "" && there && strings.TrimSuffix(src.BaseURL, "/") == gatewayV1() && !sealedStale(avibeStash(dir)+sealedKey, "avibe") {
 					avibeKeep(dir, src.ID)
 					return nil
 				}
@@ -120,7 +120,7 @@ func avibe(home string) *Agent {
 					if err := c.confirmed("delete_source", map[string]any{"source_id": src.ID}); err != nil {
 						return err
 					}
-					forget(avibeStash(dir))
+					forget(avibeStash(dir), avibeStash(dir)+sealedKey)
 					return nil
 				}
 				return avibeWire(c, dir, src, there)
@@ -134,8 +134,9 @@ func avibe(home string) *Agent {
 
 // avibeWire adds magpie's source to the Avibe c serves, in place of src
 // when there is one: its key is sealed in the Model Hub and goes with the
-// gateway's address, so a source on an old address is made again rather
-// than patched.
+// gateway's address, so a source on an old address, or with a key magpie
+// gives no longer (a key asked here turned on or off, sealedStale), is
+// made again rather than patched.
 func avibeWire(c *avibeClient, dir string, src avibeSource, there bool) error {
 	if there {
 		if err := c.confirmed("delete_source", map[string]any{"source_id": src.ID}); err != nil {
@@ -147,13 +148,12 @@ func avibeWire(c *avibeClient, dir string, src avibeSource, there bool) error {
 		return err
 	}
 	stash(map[string]string{avibeStash(dir): id})
+	sealedNote(avibeStash(dir)+sealedKey, "avibe")
 	return nil
 }
 
 // avibeStashed is the id of the source magpie added to the Avibe at dir.
 func avibeStashed(dir string) string {
-	stashMu.Lock()
-	defer stashMu.Unlock()
 	return stashShared()[avibeStash(dir)]
 }
 
@@ -289,7 +289,7 @@ func avibeAt(dir string) *avibeClient {
 		if json.Unmarshal(b, &d) != nil || d.Transport != "tcp" || d.Host != "127.0.0.1" || d.Port <= 0 || d.Port > 65535 || d.Token == "" {
 			return nil
 		}
-		return &avibeClient{http: &http.Client{}, base: fmt.Sprintf("http://127.0.0.1:%d", d.Port), token: d.Token}
+		return &avibeClient{http: &http.Client{Transport: liveTransport(nil)}, base: fmt.Sprintf("http://127.0.0.1:%d", d.Port), token: d.Token}
 	}
 	sock := filepath.Join(dir, "state", "dispatch.sock")
 	if fi, err := os.Stat(sock); err != nil || fi.Mode()&os.ModeSocket == 0 {
@@ -299,7 +299,7 @@ func avibeAt(dir string) *avibeClient {
 		var d net.Dialer
 		return d.DialContext(ctx, "unix", sock)
 	}}
-	return &avibeClient{http: &http.Client{Transport: tr}, base: "http://localhost"}
+	return &avibeClient{http: &http.Client{Transport: liveTransport(tr)}, base: "http://localhost"}
 }
 
 // avibeError is a refusal from Avibe's Model Hub.

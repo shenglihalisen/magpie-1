@@ -1,5 +1,5 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
-// Which agents' session history magpie reads is set in Settings › Privacy,
+// Which agents' session history magpie reads is set in Settings › Privacy & Security,
 // and the Sessions page it is about didn't lead there once its first ask was
 // answered (the scattered settings audit after netube99 on X). Its head now
 // has a Settings › that opens Privacy at those rows, lit, with Back to
@@ -16,6 +16,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { recordNavigationErrors } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const at = (min) => new Date(Date.now() - min * 60e3).toISOString();
@@ -51,7 +52,7 @@ const fits = (page) => page.evaluate(() => document.documentElement.scrollWidth 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
   for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) {
     for (const width of [1100, 420]) {
-      test(`${engine} ${lang} ${width}: Sessions leads to Settings › Privacy's session history`, async (t) => {
+      test(`${engine} ${lang} ${width}: Sessions leads to Settings › Privacy & Security's session history`, async (t) => {
         const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
         t.after(() => browser.close());
         const open = async (gateway, platform = "Linux x86_64") => {
@@ -60,7 +61,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           page.setDefaultTimeout(6000);
           page.setDefaultNavigationTimeout(60000);
           page.errors = [];
-          page.on("pageerror", (e) => { if (engine === "webkit" && /due to access control checks/.test(e.message)) return; page.errors.push(e.message); });
+          recordNavigationErrors(page, engine, page.errors);
           await page.route("**/*", serve(lang, gateway));
           await page.goto("http://magpie.test/?view=sessions");
           await page.locator(".sm-head .sm-trash-btn").waitFor();

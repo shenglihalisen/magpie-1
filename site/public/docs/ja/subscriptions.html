@@ -101,7 +101,7 @@
      "name": "Claude や ChatGPT のアカウントを複数使い、上限に達したら切り替えられますか？",
      "acceptedAnswer": {
       "@type": "Answer",
-      "text": "はい。magpie で各アカウントを追加し、プロバイダの行でチェックを入れます。デフォルトの Smart ルーティングはクォータに余裕のあるアカウントを使い、使い切ったりレート制限されたりすると次へ移ります。magpie accounts で各アカウントの残りを確認できます。"
+      "text": "はい。magpie で各アカウントを追加し、プロバイダの行でチェックを入れます。デフォルトの枠優先ルーティングはクォータに余裕のあるアカウントを使い、使い切ったりレート制限されたりすると次へ移ります。magpie accounts で各アカウントの残りを確認できます。"
      }
     },
     {
@@ -220,7 +220,7 @@
       <li><b>Claude。</b> Claude サブスクリプションでのリクエストは、コンピューターにインストールされた Claude Code を通じて送られるので、Claude Code はインストールしたままにしてください。</li>
       <li><b>Copilot。</b> Copilot はコードを表示するので、GitHub のページで入力します。独自ドメインの GitHub Enterprise の場合：<code>magpie accounts add copilot --host &lt;name&gt;.ghe.com</code>。</li>
       <li><b>Gemini。</b> これは Gemini CLI の Google サインインです。Google が応じるのは、専用の Google Cloud プロジェクトを持つ Code Assist Standard または Enterprise のアカウントだけです。プロジェクトは <code>magpie accounts project gemini &lt;email&gt; &lt;project&gt;</code> で指定します。</li>
-      <li><b>Antigravity。</b> <span class="ui">プラグイン</span>ページから <span class="ui">Antigravity (local agy CLI)</span> を入れてください（<code>magpie plugin add @magpie-community/opencode-agy-cli-auth</code>）。インストールしてサインインした agy CLI を動かすので、Google には agy 自身のリクエストとして届きます。magpie で Antigravity に直接サインインする方法は終了しました。その使い方をした Google アカウントは停止されます。旧 Antigravity プラグインを入れている場合はそのまま使え、プロバイダページにリスクが表示されます。新しくインストールすることはできません。</li>
+      <li><b>Antigravity。</b> <span class="ui">プラグイン</span>ページから <span class="ui">Antigravity (agy TUI)</span> を入れて、Google でサインインしてください（<code>magpie accounts add antigravity</code> で両方まとめてできます）。インストールした agy CLI を agy 自身の画面で動かすので、Google には agy 自身のリクエストとして届きます。magpie で Antigravity に直接サインインする方法は終了しました。その使い方をした Google アカウントは停止されます。旧 Antigravity プラグインを入れている場合はそのまま使え、プロバイダページにリスクが表示されます。新しくインストールすることはできません。</li>
     </ul>
     <p>その他のサブスクリプションは、magpie の <span class="ui">Plugins</span> ページからプラグインとして追加します。<a href="/docs/ja/plugins">プラグイン</a>を参照してください。</p>
 
@@ -246,7 +246,7 @@
     <h2 id="accounts"><a class="anchor" href="#accounts">複数のアカウントとフェイルオーバー</a></h2>
     <ul>
       <li><b>アカウントを追加する。</b> Claude や ChatGPT のタイルをもう一度クリックするか、<code>magpie accounts add</code> をもう一度実行します。各アカウントはプロバイダの下に並びます。</li>
-      <li><b>リクエストを分散する。</b> プロバイダの行を開き、使うアカウントすべてにチェックを入れます。<span class="ui">Routing</span> で分散方法を決めます：デフォルトの <span class="ui">Smart</span> は、クォータに余裕があり、利用枠が最も早く更新されるアカウントに送ります。他に <span class="ui">In order</span>、<span class="ui">Until used up</span>、<span class="ui">In turn</span>、<span class="ui">Least used first</span>、<span class="ui">Use before expiry</span>、<span class="ui">By weight</span>（Max アカウントを 5、Pro を 1 など）、<span class="ui">Speed first</span> があります。</li>
+      <li><b>リクエストを分散する。</b> プロバイダの行を開き、使うアカウントすべてにチェックを入れます。<span class="ui">Routing</span> で分散方法を決めます：デフォルトの <span class="ui">枠優先</span> は、クォータに余裕があり、利用枠が最も早く更新されるアカウントに送ります。他に <span class="ui">順番</span>、<span class="ui">使い切ってから次へ</span>、<span class="ui">交互</span>、<span class="ui">使用量が最少のものを優先</span>、<span class="ui">期限前に使い切る</span>、<span class="ui">重み付け</span>（Max アカウントを 5、Pro を 1 など）、<span class="ui">速度優先</span> があります。</li>
       <li><b>使い切ったらフォールバック。</b> プロバイダの <span class="ui">Fallback</span> には、クォータ切れ、レート制限、障害のときに使うモデルを並べます。</li>
       <li><b>2 つのサブスクリプションで同じモデル。</b> Claude サブスクリプションの Claude Opus と Copilot の Claude Opus は、自動で 1 つのグループ <code>auto/&lt;model&gt;</code> になります。それを選べば両方を使えます。</li>
       <li><b>残りを確認する。</b> <code>magpie accounts</code> は各アカウントと、利用枠をどれだけ使ったかを一覧します。</li>
@@ -268,7 +268,7 @@
     <h3>サブスクリプションを他のエージェントで使うのに API キーは必要ですか？</h3>
     <p>いいえ。magpie はベンダー自身のページでサインインし、エージェントにはゲートウェイのキーが渡されます。サインイン情報は magpie の中に残ります。</p>
     <h3>Claude や ChatGPT のアカウントを複数使い、上限に達したら切り替えられますか？</h3>
-    <p>はい。magpie で各アカウントを追加し、プロバイダの行でチェックを入れます。デフォルトの Smart ルーティングはクォータに余裕のあるアカウントを使い、使い切ったりレート制限されたりすると次へ移ります。<code>magpie accounts</code> で各アカウントの残りを確認できます。</p>
+    <p>はい。magpie で各アカウントを追加し、プロバイダの行でチェックを入れます。デフォルトの枠優先ルーティングはクォータに余裕のあるアカウントを使い、使い切ったりレート制限されたりすると次へ移ります。<code>magpie accounts</code> で各アカウントの残りを確認できます。</p>
     <h3>リクエストは magpie のサーバーを通りますか？</h3>
     <p>いいえ。ゲートウェイはあなたのコンピューターで動きます。プロンプト、応答、キー、アカウントは、あなたが使うプロバイダにだけ送られます。その経路に magpie 自身のサーバーはありません。</p>
     <h3>各エージェントでサブスクリプションにサインインする必要がありますか？</h3>

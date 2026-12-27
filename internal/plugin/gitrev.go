@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -25,18 +26,31 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/proc"
 )
 
-var hexSHA = lazyre.New(`^[0-9a-f]{7,40}$`)
+// hexSHA is a commit, whole or abbreviated: 40 hex digits for a SHA-1
+// repository, 64 for a SHA-256 one (git init --object-format=sha256),
+// which GitHub's API and git ls-remote name in full too (#9159).
+var hexSHA = lazyre.New(`^[0-9a-f]{7,64}$`)
+
+// GitPin is the commit a git spec fixes (#<commit>), in lower case; ""
+// for a branch, tag or the default branch. Only 7 to 64 hex digits
+// count: a tag that looks like a version is not a commit.
+func GitPin(spec string) string {
+	_, ref, _ := strings.Cut(spec, "#")
+	ref = strings.ToLower(ref)
+	if !hexSHA.MatchString(ref) {
+		return ""
+	}
+	return ref
+}
 
 // refFixed is whether a git spec names the exact commit to install
 // (#<commit>): nothing is resolved for one, so no cache is fetched for it
 // either — the commit is in bun's clone of the repository already, and
 // the install keeps the pin whatever the clone's refs say.
-func refFixed(spec string) bool {
-	_, ref, _ := strings.Cut(spec, "#")
-	return hexSHA.MatchString(strings.ToLower(ref))
-}
+func refFixed(spec string) bool { return GitPin(spec) != "" }
 
 // gitURLs is the URLs the repository a git spec names is cloned from, the
 // spec's own first, then a shorthand's https one (github:owner/repo,
@@ -108,6 +122,17 @@ func cloneOrigin(dir string) string {
 	return first
 }
 
+// gitCommand is git asking a repository's host, through plugin downloads'
+// proxy, with every question asked on a terminal turned off. ctx ends (a
+// timeout), and what git started ends with it (ProbeContext): the
+// git-remote-https, the ssh or the user's credential helper that hadn't
+// answered was left running for good when git alone was killed.
+func gitCommand(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := proc.ProbeContext(ctx, "git", args...)
+	cmd.Env = append(dlEnv(), "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o BatchMode=yes")
+	return cmd
+}
+
 // fetchEach is how long a fetch into bun's cache is waited for.
 const fetchEach = time.Minute
 
@@ -143,21 +168,25 @@ func refreshGitCache(ctx context.Context, spec string) error {
 		if WithoutUser(u) != u || !slices.ContainsFunc(urls, func(want string) bool { return sameRepo(want, u) }) {
 			continue
 		}
-		fctx, cancel := context.WithTimeout(ctx, fetchEach)
-		cmd := command(fctx, "git", "-C", dir, "fetch", "--quiet", "origin", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*")
-		cmd.Env = append(dlEnv(), "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o BatchMode=yes")
-		out, err := cmd.CombinedOutput()
-		cancel()
-		if err != nil {
-			errs = append(errs, fmt.Errorf("fetching %s into Bun's cache: %v: %s", u, err, lastLines(string(out), 4)))
+		if err := askHost(ctx, spec, Name(spec), func() error {
+			fctx, cancel := context.WithTimeout(ctx, fetchEach)
+			defer cancel()
+			cmd := gitCommand(fctx, "-C", dir, "fetch", "--quiet", "origin", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				return fmt.Errorf("fetching %s into Bun's cache: %w: %s", u, cutBy(fctx, err), lastLines(string(out), 4))
+			}
+			return nil
+		}); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
 // GitCommit is the commit bun installed of the git plugin spec, as bun
-// recorded it (7 hex digits for a GitHub one, 40 for one fetched with
-// git); "" for one that isn't git, or isn't installed.
+// recorded it (7 hex digits for a GitHub one, the whole commit, 40 or 64
+// digits, for one fetched with git); "" for one that isn't git, or isn't
+// installed.
 func GitCommit(spec string) string {
 	if !IsGit(spec) {
 		return ""
@@ -166,20 +195,30 @@ func GitCommit(spec string) string {
 	if name == spec {
 		return ""
 	}
-	// what bun wrote beside the package it installed: owner-repo-<sha>
-	// for GitHub's, <sha> for one it cloned
-	if b, err := os.ReadFile(filepath.Join(Target(spec), ".bun-tag")); err == nil {
-		tag := strings.TrimSpace(string(b))
-		if c := tag[strings.LastIndex(tag, "-")+1:]; hexSHA.MatchString(c) {
-			return c
-		}
+	if c := tagCommit(Target(spec)); c != "" {
+		return c
 	}
 	// else bun.lock's: "<name>": ["<name>@<resolved>#<sha>", …]
 	if b, err := os.ReadFile(filepath.Join(Dir(), "bun.lock")); err == nil {
-		re := regexp.MustCompile(`"` + regexp.QuoteMeta(name) + `":\s*\["` + regexp.QuoteMeta(name) + `@[^"#]*#([0-9a-f]{7,40})"`)
+		re := regexp.MustCompile(`"` + regexp.QuoteMeta(name) + `":\s*\["` + regexp.QuoteMeta(name) + `@[^"#]*#([0-9a-f]{7,64})"`)
 		if m := re.FindSubmatch(b); m != nil {
 			return string(m[1])
 		}
+	}
+	return ""
+}
+
+// tagCommit is the commit bun wrote beside the git package it installed at
+// dir: owner-repo-<sha> for GitHub's, <sha> for one it cloned; "" when it
+// wrote none.
+func tagCommit(dir string) string {
+	b, err := os.ReadFile(filepath.Join(dir, ".bun-tag"))
+	if err != nil {
+		return ""
+	}
+	tag := strings.TrimSpace(string(b))
+	if c := tag[strings.LastIndex(tag, "-")+1:]; hexSHA.MatchString(c) {
+		return c
 	}
 	return ""
 }
@@ -232,7 +271,7 @@ var errNoHead = errors.New("its version range is bun's to resolve")
 
 // remoteHead is the commit the git spec's branch or tag is at now; a spec
 // pinned to a commit is that commit, asked of nobody. Tests stub it.
-var remoteHead = func(ctx context.Context, spec string) (string, error) {
+var remoteHead = func(ctx context.Context, spec string) (head string, err error) {
 	gh, remote, ref := gitSource(spec)
 	if hexSHA.MatchString(strings.ToLower(ref)) {
 		return strings.ToLower(ref), nil
@@ -240,15 +279,33 @@ var remoteHead = func(ctx context.Context, spec string) (string, error) {
 	if strings.HasPrefix(ref, "semver:") {
 		return "", errNoHead
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	if gh != "" {
-		return githubHead(ctx, gh, ref)
-	}
-	if remote == "" {
+	if gh == "" && remote == "" {
 		return "", fmt.Errorf("no repository in %s", spec)
 	}
-	return lsRemote(ctx, remote, ref)
+	err = askHost(ctx, spec, Name(spec), func() (err error) {
+		ctx, cancel := context.WithTimeout(ctx, headEach)
+		defer cancel()
+		if gh != "" {
+			head, err = githubHead(ctx, gh, ref)
+		} else {
+			head, err = lsRemote(ctx, remote, ref)
+		}
+		return err
+	})
+	return head, err
+}
+
+// headEach is how long a repository is waited for to name its commit (a
+// var for tests).
+var headEach = 20 * time.Second
+
+// cutBy is err, why a command under ctx failed, as ctx's own when that
+// ended it: the command only says it was killed.
+func cutBy(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 // githubHead asks GitHub for the commit ref (the default branch when "")
@@ -283,11 +340,9 @@ func lsRemote(ctx context.Context, remote, ref string) (string, error) {
 	} else {
 		args = append(args, "refs/heads/"+ref, "refs/tags/"+ref, "refs/tags/"+ref+"^{}")
 	}
-	cmd := command(ctx, "git", args...)
-	cmd.Env = append(dlEnv(), "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o BatchMode=yes")
-	out, err := cmd.Output()
+	out, err := proc.OutputOf(gitCommand(ctx, args...))
 	if err != nil {
-		return "", fmt.Errorf("git ls-remote %s: %w", remote, err)
+		return "", fmt.Errorf("git ls-remote %s: %w", remote, cutBy(ctx, err))
 	}
 	refs := map[string]string{}
 	for _, l := range strings.Split(string(out), "\n") {
@@ -363,7 +418,7 @@ func GitHeads(ctx context.Context) map[string]string {
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, npmAtOnce)
 	for _, e := range Load().Plugins {
-		if !IsGit(e.Spec) {
+		if !IsGit(e.Spec) || GitPin(e.Spec) != "" {
 			continue
 		}
 		wg.Add(1)

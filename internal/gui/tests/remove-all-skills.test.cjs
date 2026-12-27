@@ -30,6 +30,7 @@ function server(lang, posts) {
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return route.fulfill({ json: { agents: [], profiles: [], settings: { lang, theme: "light" } } });
     if (url.pathname === "/api/library") return route.fulfill({ json: lib(skills) });
+    if (url.pathname === "/api/library/market/translate") return route.fulfill({ json: { texts: [] } });
     if (url.pathname.startsWith("/api/library/") && req.method() === "POST" && !url.pathname.endsWith("/reveal")) {
       const body = req.postDataJSON();
       posts.push({ path: url.pathname, body });
@@ -54,7 +55,7 @@ const press = async (page, loc) => {
   const b = await loc.boundingBox();
   await page.mouse.click(b.x + b.width / 2, b.y + b.height / 2);
 };
-// the skills' rows, not the router's under them
+// the skills' rows (the library's part; the router's are in a part of its own)
 const rows = (page) => page.locator("#view-library .lib-list:not(.lib-hublist) .lib-row").count();
 
 const words = {
@@ -73,7 +74,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     });
     const open = async (lang, posts) => {
       const ctx = await browser.newContext({ viewport: { width: 860, height: 700 } });
-      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "library"); } catch {} });
       const page = await ctx.newPage();
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000);

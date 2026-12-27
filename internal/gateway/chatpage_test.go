@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -23,9 +24,9 @@ import (
 
 // The page is DeepSeek's release, as published: its zip is the one
 // whose sha256 the release has, its one API origin is magpie's own path,
-// and magpie.js is loaded before its script.
+// and magpie.js (served as chatPageScript) is loaded before its script.
 func TestChatPageIsTheRelease(t *testing.T) {
-	sum := sha256.Sum256(chatDemoZip)
+	sum := sha256.Sum256(chatDemoRelease(t))
 	if hex.EncodeToString(sum[:]) != chatDemoSHA256 {
 		t.Fatal("the embedded chat-demo zip isn't v0.1.1's")
 	}
@@ -41,9 +42,52 @@ func TestChatPageIsTheRelease(t *testing.T) {
 		t.Fatal("the release's MIT license isn't served with it")
 	}
 	index := string(files["index.html"])
-	js, page := strings.Index(index, `src="magpie.js"`), strings.Index(index, `src="`+chatDemoMain+`"`)
+	js, page := strings.Index(index, `src="`+chatPageScript+`"`), strings.Index(index, `src="`+chatDemoMain+`"`)
 	if js < 0 || page < 0 || js > page {
 		t.Fatalf("magpie.js isn't loaded before the page's script: %s", index)
+	}
+	if !bytes.Equal(files[chatPageScript], chatPageJS) {
+		t.Fatalf("%s isn't magpie.js", chatPageScript)
+	}
+}
+
+// No path the page is served at names magpie: EasyPrivacy blocks any URL
+// with /magpie.js in it (a generic rule, for another vendor's tracker),
+// and uBlock Origin took the page's model picker and the model under each
+// reply with it (toastiety on Discord). Every file index.html loads is
+// served, under a name without magpie in it.
+func TestChatPageNamesNoMagpie(t *testing.T) {
+	files, err := chatPageFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name := range files {
+		if strings.Contains(strings.ToLower(ChatPagePath+"/"+name), "magpie") {
+			t.Errorf("the page serves %s/%s, which a rule like EasyPrivacy's /magpie.js blocks", ChatPagePath, name)
+		}
+	}
+	h, _, _ := keyPageGateway(t)
+	remote := "192.168.1.9:5000"
+	index := keyPageReq{method: "GET", path: ChatPagePath + "/", from: remote}.do(h)
+	if index.Code != 200 {
+		t.Fatal(index.Code, index.Body.String())
+	}
+	refs := regexp.MustCompile(`(?:src|href)="([^"]+)"`).FindAllStringSubmatch(index.Body.String(), -1)
+	if len(refs) < 3 {
+		t.Fatalf("index.html loads %d files: %s", len(refs), index.Body.String())
+	}
+	for _, m := range refs {
+		u, err := url.Parse(m[1])
+		if err != nil || u.IsAbs() || strings.HasPrefix(u.Path, "/") {
+			t.Errorf("index.html loads %q, not one of the page's own files", m[1])
+			continue
+		}
+		if strings.Contains(strings.ToLower(u.Path), "magpie") {
+			t.Errorf("index.html loads %s, which a rule like EasyPrivacy's /magpie.js blocks", u.Path)
+		}
+		if w := (keyPageReq{method: "GET", path: ChatPagePath + "/" + u.Path, from: remote}).do(h); w.Code != 200 {
+			t.Errorf("index.html loads %s, served %d", u.Path, w.Code)
+		}
 	}
 }
 
@@ -131,6 +175,232 @@ func TestChatPageHeadClass(t *testing.T) {
 	if !strings.Contains(string(chatPageJS), `.appName-ac14ac{line-height:28px}`) {
 		t.Error("magpie.js doesn't give .appName-ac14ac a 28px line")
 	}
+	if !strings.Contains(string(chatPageJS), `.appName-ac14ac::before{`) || !strings.Contains(string(chatPageJS), `favicon.svg`) {
+		t.Error("magpie.js doesn't show magpie's icon before .appName-ac14ac")
+	}
+	if !strings.Contains(string(chatPageJS), `#magpie-model .mm-item span{flex:1;line-height:20px;`) {
+		t.Error("magpie.js doesn't give #magpie-model .mm-item span a 20px line-height for descenders")
+	}
+	if idx := string(files["index.html"]); !strings.Contains(idx, `<link rel="icon" href="favicon.svg" type="image/svg+xml">`) {
+		t.Errorf("index.html doesn't link favicon.svg: %s", idx)
+	}
+	if !bytes.Equal(files[chatPageIconFile], chatPageIcon) || !bytes.Contains(chatPageIcon, []byte("<svg")) {
+		t.Error("favicon.svg isn't served with magpie's bird SVG")
+	}
+}
+
+// A reply says which model wrote it (toastiety on Discord: "how do I
+// know what model it's using?"). message_start names the model that
+// answers; the page keeps it on the reply, saved with the conversation,
+// and the reply's actions end with a .magpie-by for it, which magpie.js
+// names from the model list. A reply that holds only the page's own
+// deepseek-flash, one from before, shows none.
+// chat-page-model.test.cjs checks it in both engines.
+func TestChatPageRepliesSayTheirModel(t *testing.T) {
+	files, err := chatPageFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	main := string(files[chatDemoMain])
+	for _, want := range []string{
+		`case"message_start":return{...i,model:t.message.model||i.model,`,
+		`n.model&&"deepseek-flash"!==n.model?(0,a.jsx)("span",{className:"magpie-by","data-model":n.model,title:n.model}):null]})`,
+	} {
+		if strings.Count(main, want) != 1 {
+			t.Errorf("the page's script has %d of %s", strings.Count(main, want), want)
+		}
+	}
+	js := string(chatPageJS)
+	for _, want := range []string{`".magpie-by{`, `getAttribute("data-model")`, `var text = nameOf(id);`} {
+		if !strings.Contains(js, want) {
+			t.Errorf("magpie.js doesn't have %s", want)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	turn := &chatTurn{w: rec, model: "anth/claude-sonnet-4-5"}
+	turn.start()
+	line, _, _ := strings.Cut(strings.TrimPrefix(rec.Body.String(), "event: message_start\ndata: "), "\n")
+	var ev struct {
+		Message struct {
+			Model string `json:"model"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(line), &ev); err != nil || ev.Message.Model != "anth/claude-sonnet-4-5" {
+		t.Errorf("message_start %q names %q (%v)", rec.Body.String(), ev.Message.Model, err)
+	}
+}
+
+// The picker's list says which provider serves each model, since two may
+// list one of the same name (big fish on Discord: 多个提供商的模型名相同的话
+// 完全无法区分): not where the name shown says it, and a routing group is
+// one. A caller the gateway is shared with is told the provider's id, which
+// it has from /v1/models, never the owner's name for it.
+func TestChatPageModelsSayTheirProvider(t *testing.T) {
+	s, _ := easeled(t)
+	for _, p := range []provider.Provider{
+		{ID: "relaya", Name: "Boss's Relay", Key: "k", Chat: "http://127.0.0.1:1", Models: []string{"gpt-6.3-astra"}},
+		{ID: "relayb", Name: "Relay B", Key: "k", Chat: "http://127.0.0.1:1", Models: []string{"gpt-6.3-astra", "glm-5.3"}},
+	} {
+		if err := provider.Save(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := provider.SetModelName("relayb/glm-5.3", "GLM of Relay B"); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.SaveGroup(provider.Group{ID: "fast", Name: "Fast", Members: []string{"relaya/gpt-6.3-astra", "relayb/gpt-6.3-astra"}}); err != nil {
+		t.Fatal(err)
+	}
+	_, secrets := newCaller(t, "a friend")
+	h := lanGuard(s.Handler())
+	type row struct {
+		Name  string `json:"display_name"`
+		By    string `json:"by"`
+		Group bool   `json:"group"`
+	}
+	list := func(key, from string) (map[string]row, string) {
+		req := httptest.NewRequest("GET", ChatPagePath+"/models", nil)
+		req.RemoteAddr, req.Host = from, "127.0.0.1:3425"
+		req.Header.Set("Authorization", "Bearer "+key)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var l struct {
+			Data []struct {
+				ID string `json:"id"`
+				row
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &l); err != nil || rec.Code != 200 {
+			t.Fatalf("the list answers %d %s (%v)", rec.Code, rec.Body, err)
+		}
+		rows := map[string]row{}
+		for _, m := range l.Data {
+			rows[m.ID] = m.row
+		}
+		return rows, rec.Body.String()
+	}
+	same := func(who string, got map[string]row, want map[string]row) {
+		t.Helper()
+		for id, w := range want {
+			if g, ok := got[id]; !ok || g.By != w.By || g.Group != w.Group {
+				t.Errorf("%s: %s is told as %+v (listed %v), want by %q, group %v", who, id, g, ok, w.By, w.Group)
+			}
+		}
+	}
+	own, _ := list("magpie-deepseek-chat", "127.0.0.1:5000")
+	same("the owner", own, map[string]row{
+		"relaya/gpt-6.3-astra": {By: "Boss's Relay"},
+		"relayb/gpt-6.3-astra": {By: "Relay B"},
+		"relayb/glm-5.3":       {}, // its name says it
+		"group/fast":           {Group: true},
+	})
+	if a, b := own["relaya/gpt-6.3-astra"].Name, own["relayb/gpt-6.3-astra"].Name; a != b {
+		t.Fatalf("the two models are named %q and %q, not alike", a, b)
+	}
+	lent, body := list(secrets[0], "127.0.0.1:5000")
+	same("a key's holder", lent, map[string]row{
+		"relaya/gpt-6.3-astra": {By: "relaya"},
+		"relayb/gpt-6.3-astra": {By: "relayb"},
+		"group/fast":           {Group: true},
+	})
+	if strings.Contains(body, "Boss") {
+		t.Errorf("a key's holder is told the owner's name for a provider: %s", body)
+	}
+
+	// model ids as names say the provider themselves
+	st := settings.Load()
+	st.IDNames = true
+	if err := settings.Save(st); err != nil {
+		t.Fatal(err)
+	}
+	ids, _ := list("magpie-deepseek-chat", "127.0.0.1:5000")
+	same("ids as names", ids, map[string]row{
+		"relaya/gpt-6.3-astra": {},
+		"relayb/gpt-6.3-astra": {},
+		"group/fast":           {Group: true},
+	})
+}
+
+// big fish on Discord, after v0.1.7244: with another magpie added here as
+// a Remote, its models of one name (its deepseek/… and provider1/…) all
+// said "remote magpie" in the chat page's picker, with no telling which is
+// which. Each says the provider there too (by, the Remote's name in via),
+// upstream-providers off or on, the Remote's groups say group, and a list
+// from before magpie_by says the start of the id. A key's holder is told
+// the ids alone, which their list names already.
+func TestChatPageSaysTheRemotesProvider(t *testing.T) {
+	fresh(t)
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"object":"list","data":[`+
+			`{"id":"deepseek/deepseek-v4.1-flash","object":"model","owned_by":"deepseek","magpie_by":"DeepSeek of Boss","native_endpoints":["/v1/chat/completions"]},`+
+			`{"id":"provider1/deepseek-v4.1-flash","object":"model","owned_by":"provider1","magpie_by":"Provider One","native_endpoints":["/v1/chat/completions"]},`+
+			`{"id":"old/deepseek-v4.1-flash","object":"model","owned_by":"old","native_endpoints":["/v1/chat/completions"]},`+
+			`{"id":"group/fast","object":"model","owned_by":"home","magpie_by":"routing group"}]}`)
+	}))
+	t.Cleanup(remote.Close)
+	if _, err := provider.Add(provider.Provider{ID: "home", Name: "Boss's magpie", Key: "magpie", Preset: provider.RemoteMagpiePreset, Chat: remote.URL}); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := provider.Find("home")
+	if _, err := p.Fetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	_, secrets := newCaller(t, "a friend")
+	h := lanGuard(New().Handler())
+	type row struct {
+		By    string `json:"by"`
+		Via   string `json:"via"`
+		Group bool   `json:"group"`
+	}
+	check := func(who, key string, want map[string]row) {
+		t.Helper()
+		req := httptest.NewRequest("GET", ChatPagePath+"/models", nil)
+		req.RemoteAddr, req.Host = "127.0.0.1:5000", "127.0.0.1:3425"
+		req.Header.Set("Authorization", "Bearer "+key)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var l struct {
+			Data []struct {
+				ID string `json:"id"`
+				row
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &l); err != nil || rec.Code != 200 {
+			t.Fatalf("the list answers %d %s (%v)", rec.Code, rec.Body, err)
+		}
+		got := map[string]row{}
+		for _, m := range l.Data {
+			got[m.ID] = m.row
+		}
+		for id, w := range want {
+			if g, ok := got[id]; !ok || g != w {
+				t.Errorf("%s: %s is told as %+v (listed %v), want %+v", who, id, g, ok, w)
+			}
+		}
+		if who == "a key's holder" && strings.Contains(rec.Body.String(), "Boss") {
+			t.Errorf("a key's holder is told the owner's name for a provider: %s", rec.Body)
+		}
+	}
+	own := map[string]row{
+		"home/deepseek/deepseek-v4.1-flash":  {By: "DeepSeek of Boss", Via: "Boss's magpie"},
+		"home/provider1/deepseek-v4.1-flash": {By: "Provider One", Via: "Boss's magpie"},
+		"home/old/deepseek-v4.1-flash":       {By: "old", Via: "Boss's magpie"},
+		"home/group/fast":                    {Group: true, Via: "Boss's magpie"},
+	}
+	check("the owner", "magpie-deepseek-chat", own)
+	check("a key's holder", secrets[0], map[string]row{
+		"home/deepseek/deepseek-v4.1-flash":  {By: "deepseek", Via: "home"},
+		"home/provider1/deepseek-v4.1-flash": {By: "provider1", Via: "home"},
+		"home/group/fast":                    {Group: true, Via: "home"},
+	})
+	p, _ = provider.Find("home")
+	p.UpstreamProviders = true
+	if err := provider.Save(*p); err != nil {
+		t.Fatal(err)
+	}
+	check("upstream-providers=on", "magpie-deepseek-chat", own)
 }
 
 // On this computer magpie.js hides Settings › Data's API key cell
@@ -178,7 +448,7 @@ func TestChatPageOpensWithoutAKey(t *testing.T) {
 	if w.Code != http.StatusFound || w.Header().Get("Location") != ChatPagePath+"/" {
 		t.Fatal("bare path", w.Code, w.Header())
 	}
-	for _, p := range []string{"/", "/" + chatDemoMain, "/magpie.js", "/LICENSE"} {
+	for _, p := range []string{"/", "/" + chatDemoMain, "/" + chatPageScript, "/LICENSE"} {
 		w := keyPageReq{method: "GET", path: ChatPagePath + p, from: remote}.do(h)
 		if w.Code != 200 {
 			t.Fatalf("%s: %d %s", p, w.Code, w.Body.String())

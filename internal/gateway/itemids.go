@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"strings"
+
 	"github.com/tidwall/gjson"
 )
 
@@ -15,31 +17,40 @@ import (
 // instead of translating it). An upstream whose ids already agree goes
 // through as it came.
 type idTidy struct {
-	buf []byte
+	buf stageBuf
 	ids map[int64]idOf // output_index → the item's id and type, as added
 }
 
 type idOf struct{ id, typ string }
 
 func (t *idTidy) write(b []byte) []byte {
-	t.buf = append(t.buf, b...)
-	out, rest := tidyEvents(t.buf, t.event)
-	t.buf = rest
-	return out
+	t.buf.add(b)
+	return tidyEvents(&t.buf, t.event)
 }
 
 func (t *idTidy) flush() []byte {
-	b := t.buf
-	t.buf = nil
+	b := t.buf.take()
 	return b
 }
 
 func (t *idTidy) event(ev []byte) []byte {
 	data := eventData(ev)
+	var h eventHead
+	if h.read(data) && !h.more {
+		// a delta, most of a reply's events, names its item in item_id
+		if typ := h.typed(); strings.HasSuffix(typ, ".delta") {
+			was, ok := t.ids[h.get(h.out).Int()]
+			if !ok || !h.out.there() || h.get(h.id).String() == was.id {
+				return ev
+			}
+		}
+	}
 	if len(data) == 0 || !gjson.ValidBytes(data) {
 		return ev
 	}
-	e := gjson.ParseBytes(data)
+	// read in place: what is kept past the event is cloned (an id named
+	// in each event was a copy of every event, the whole reply again)
+	e := gjson.Parse(bytesStr(data))
 	at := e.Get("output_index")
 	switch typ := e.Get("type").String(); {
 	case typ == "response.output_item.added":
@@ -47,7 +58,7 @@ func (t *idTidy) event(ev []byte) []byte {
 			if t.ids == nil {
 				t.ids = map[int64]idOf{}
 			}
-			t.ids[at.Int()] = idOf{id, e.Get("item.type").String()}
+			t.ids[at.Int()] = idOf{strings.Clone(id), strings.Clone(e.Get("item.type").String())}
 		}
 		return ev
 	case typ == "response.completed" || typ == "response.incomplete" || typ == "response.failed":

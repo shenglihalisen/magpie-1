@@ -9,6 +9,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -45,11 +46,14 @@ func Version() string {
 func File(name string) ([]byte, error) { return files.ReadFile("ext/" + name) }
 
 // Write puts the extension in dir, pointed at the gateway at gatewayURL
-// (http://127.0.0.1:3425), replacing what an older magpie wrote there.
+// (http://127.0.0.1:3425) and taken there with key ("" for none: a
+// gateway that asks no key of this computer's callers), replacing what an
+// older magpie wrote there.
 // A file is written only when it changed, so a browser that has the folder
-// loaded sees no change it has to reload for.
-func Write(dir, gatewayURL string) error {
-	cfg, err := config(gatewayURL, "")
+// loaded sees no change it has to reload for. config.js holds the key, so
+// it is the user's alone to read, the browser being theirs too.
+func Write(dir, gatewayURL, key string) error {
+	cfg, err := config(gatewayURL, key)
 	if err != nil {
 		return err
 	}
@@ -58,11 +62,22 @@ func Write(dir, gatewayURL string) error {
 	}
 	return each(cfg, func(name string, b []byte) error {
 		to := filepath.Join(dir, filepath.FromSlash(name))
+		mode := os.FileMode(0o644)
+		if name == configFile {
+			mode = 0o600
+		}
 		if old, err := os.ReadFile(to); err == nil && bytes.Equal(old, b) {
+			if st, err := os.Stat(to); err == nil && name == configFile && st.Mode().Perm()&0o077 != 0 {
+				_ = os.Chmod(to, mode) // one an older magpie wrote
+			}
 			return nil
 		}
 		tmp := to + ".tmp"
-		if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		// one a write cut short left would keep its mode
+		if err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if err := os.WriteFile(tmp, b, mode); err != nil {
 			return err
 		}
 		return os.Rename(tmp, to)
@@ -97,9 +112,13 @@ func Zip(gatewayURL, key string) ([]byte, error) {
 // Folder is the name of the extension's folder.
 const Folder = "Magpie Browser Extension"
 
+// configFile is the extension's file that says which gateway it talks to,
+// and the key it is taken there with.
+const configFile = "config.js"
+
 // config is the extension's config.js for the gateway at gatewayURL
 // (http://127.0.0.1:3425) and key ("" for none, a gateway on this
-// computer's loopback).
+// computer's loopback that asks none).
 func config(gatewayURL, key string) ([]byte, error) {
 	ws := "ws" + strings.TrimPrefix(strings.TrimRight(gatewayURL, "/"), "http")
 	if !strings.HasPrefix(ws, "ws://") && !strings.HasPrefix(ws, "wss://") {
@@ -119,7 +138,7 @@ func each(cfg []byte, put func(name string, b []byte) error) error {
 			return err
 		}
 		name := strings.TrimPrefix(p, "ext/")
-		if name == "config.js" {
+		if name == configFile {
 			b = cfg
 		}
 		return put(name, b)
@@ -143,11 +162,11 @@ func OldDir() string { return filepath.Join(settings.Dir(), "browser-extension")
 // Refresh writes this magpie's extension over every folder an older one
 // was written to, so a browser that reloads it gets this version. A folder
 // never written stays unwritten. It says whether any folder has it.
-func Refresh(gatewayURL string) bool {
+func Refresh(gatewayURL, key string) bool {
 	written := false
 	for _, dir := range []string{Dir(), OldDir()} {
 		if _, err := os.Stat(filepath.Join(dir, "manifest.json")); err == nil {
-			written = Write(dir, gatewayURL) == nil || written
+			written = Write(dir, gatewayURL, key) == nil || written
 		}
 	}
 	return written

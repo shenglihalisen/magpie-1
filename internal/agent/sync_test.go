@@ -199,8 +199,8 @@ func TestMaxTokensWithinContextWindow(t *testing.T) {
 		// dsh reserves a listed maxTokens out of its window before
 		// compacting, and none for a model listed without one, which then
 		// asks the route's defaultMaxTokens (dshRouteMaxTokens)
-		if strings.Contains(string(dshRoute), "maxTokens: ") || !strings.Contains(string(dshRoute), "defaultMaxTokens: 32768") {
-			t.Errorf("dsh: want no maxTokens and the route's defaultMaxTokens for %d/%d in %s", window, want, dshRoute)
+		if strings.Contains(string(dshRoute), "maxTokens: ") || !strings.Contains(string(dshRoute), "defaultMaxTokens: "+n) {
+			t.Errorf("dsh: want no maxTokens and defaultMaxTokens: %s for %d/%d in %s", n, window, want, dshRoute)
 		}
 		snowTold := n
 		if !strings.Contains(limit, "context") {
@@ -303,7 +303,9 @@ func TestSyncCatalogAgesCodexCache(t *testing.T) {
 		t.Errorf("stale cache: %+v", c)
 	}
 
-	fresh := `{"fetched_at":"2026-09-25T10:00:00Z","etag":` + string(must(json.Marshal(codexcat.WithTag(`W/"v1"`, provider.CodexListTag())))) + `,"models":[]}`
+	// with the model the tag names in it: the tag of a list without it is
+	// another, which a sync goes by once it builds the catalog again
+	fresh := `{"fetched_at":"2026-09-25T10:00:00Z","etag":` + string(must(json.Marshal(codexcat.WithTag(`W/"v1"`, provider.CodexListTag())))) + `,"models":[{"slug":"gpt-5.5"}]}`
 	writeFile(t, cache, fresh)
 	SyncCatalog()
 	if got := readFile(cache); got != fresh {

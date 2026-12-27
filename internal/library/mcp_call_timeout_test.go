@@ -40,6 +40,7 @@ func TestCallTimeoutKeys(t *testing.T) {
 		{&mcpFile{Format: fmtCline}, "timeout", 900},
 		{&mcpFile{Format: fmtKimi}, "toolTimeoutMs", 900000},
 		{&mcpFile{Format: fmtKiro}, "timeout", 900000},
+		{&mcpFile{Format: fmtAnte}, "timeout", 900000},
 		{&mcpFile{Format: fmtGrok}, "tool_timeout_sec", 900},
 		{&mcpFile{Format: fmtOpenClaw}, "requestTimeoutMs", 900000},
 		{&mcpFile{Format: fmtPiNative}, "timeout", 900},
@@ -50,6 +51,8 @@ func TestCallTimeoutKeys(t *testing.T) {
 		{&mcpFile{Format: fmtDsh}, "toolCallTimeoutMs", 900000},
 		// Zed holds a context server to ten minutes at most
 		{&mcpFile{Format: fmtZed}, "timeout", 600},
+		// and DeepTutor too, whose model refuses more and empties the file
+		{&mcpFile{Format: fmtDeepTutor}, "tool_timeout", 600},
 	} {
 		if v, ok := valueOf(c.f.encode(s), c.key); !ok || v != c.v {
 			t.Errorf("format %d: %s = %v (%v), want %d", c.f.Format, c.key, v, ok, c.v)

@@ -46,6 +46,19 @@ async function reach(page, locator) {
   const v = await page.locator("#" + id).boundingBox();
   await page.mouse.move(v.x + v.width / 2, v.y + v.height / 2);
   let stalls = 0;
+  const position = () => locator.evaluateAll((es) => {
+    const e = es.length === 1 ? es[0] : null, view = e?.closest(".view");
+    if (!view) return null;
+    const b = e.getBoundingClientRect(), v = view.getBoundingClientRect();
+    const sticky = [...view.querySelectorAll("*")].filter((n) => {
+      const r = n.getBoundingClientRect();
+      return getComputedStyle(n).position === "sticky" && r.top <= v.top + 1 && r.bottom > v.top;
+    });
+    const top = Math.max(v.top, ...sticky.map((n) => n.getBoundingClientRect().bottom));
+    const x = b.left + b.width / 2, y = b.top + b.height / 2;
+    const inside = b.top >= top && b.bottom <= v.bottom, hit = document.elementFromPoint(x, y);
+    return { clear: inside && !!hit && (e === hit || e.contains(hit)), down: y > v.top + v.height / 2 };
+  });
   // 20px a wheel: 120 of them reached only 2,400px down, and once Settings'
   // lines wrapped whole (arculongus on Discord) Allowances' last account
   // was further than that at 420px. The view's end stops it sooner.
@@ -55,17 +68,15 @@ async function reach(page, locator) {
     // draws again in between (Routing's account rows, a row whose numbers
     // moved) hands it the element just replaced, out of the page, a box of
     // zeros at the window's top that reads as in sight (#2658)
-    const at = await locator.evaluateAll((es) => {
-      const e = es.length === 1 ? es[0] : null, view = e?.closest(".view");
-      if (!view) return null;
-      const b = e.getBoundingClientRect(), v = view.getBoundingClientRect();
-      const x = b.left + b.width / 2, y = b.top + b.height / 2;
-      const inside = b.top >= v.top && b.bottom <= v.bottom, hit = document.elementFromPoint(x, y);
-      return { clear: inside && !!hit && (e === hit || e.contains(hit)), down: y > v.top + v.height / 2 };
-    });
+    let at = await position();
     // drawn again between two looks, or not drawn yet: look again
     if (!at) { await page.waitForTimeout(40); continue; }
-    if (at.clear) { await page.waitForTimeout(300); return; }
+    if (at.clear) {
+      await page.waitForTimeout(300);
+      at = await position();
+      if (at?.clear) return;
+      if (!at) { await page.waitForTimeout(40); continue; }
+    }
     // landed, or the view is at its end and the wheel moves nothing: three
     // of those in turn and the control can't be brought clear
     stalls = (await wheeled(page, id, at.down ? 20 : -20)) ? 0 : stalls + 1;
@@ -76,14 +87,17 @@ async function reach(page, locator) {
 
 // viewOf: the id of the view the control is in ("" for none), read once
 // it is in the page: an element just drawn again over is out of it, and in
-// no view (#2658)
-async function viewOf(page, locator) {
+// no view (#2658). With inView it also looks again while the control is in
+// the page but in no view: wheelTo needs a view, and once read a row in
+// none and asked for the view "#" (privacy-model, #5292). reach takes ""
+// as a control outside every view, as in a dialog, and returns.
+async function viewOf(page, locator, inView = false) {
   for (let i = 0; i < 50; i++) {
     const id = await locator.evaluateAll((es) => es.length === 1 ? es[0].closest(".view")?.id || "" : null);
-    if (id != null) return id;
+    if (id || (id === "" && !inView)) return id;
     await page.waitForTimeout(40);
   }
-  throw new Error("control not in the page: " + locator);
+  throw new Error((inView ? "control not in a view: " : "control not in the page: ") + locator);
 }
 
 // wheeled sends one wheel over the view and waits for its scroll to land;
@@ -116,7 +130,7 @@ async function wheeled(page, id, dy) {
 // control is looked at again (#2370).
 async function wheelTo(page, locator, y) {
   await locator.waitFor({ state: "visible" });
-  const id = await viewOf(page, locator);
+  const id = await viewOf(page, locator, true);
   const v = await page.locator("#" + id).boundingBox();
   await page.mouse.move(v.x + v.width / 2, v.y + v.height / 2);
   for (let i = 0; i < 80; i++) {
@@ -126,6 +140,19 @@ async function wheelTo(page, locator, y) {
     if (!(await wheeled(page, id, 50))) break;
   }
   await reach(page, locator);
+}
+
+// press clicks a control where a reader would: wheeled into sight first, in
+// an editor (inEditor) or on a page (reach). The app undoes Playwright's own
+// scroll before a click. In an editor that is while a typed field has the
+// focus, from 400ms after the last press on: a quick machine's click got in
+// before that, and a busy one's was put back at every try till it timed out
+// (mcp-oauth-app's Save and sign in, WebKit, 390px).
+async function press(page, locator) {
+  await locator.waitFor({ state: "visible" });
+  if (await locator.evaluate((e) => !!e.closest("#modal .ebody"))) await inEditor(page, locator);
+  else await reach(page, locator);
+  await locator.click();
 }
 
 async function click(page, locator) {
@@ -260,6 +287,21 @@ async function settled(page) {
   await page.waitForFunction(() => !document.getAnimations().some((a) => a.playState === "running" && Number.isFinite(a.effect?.getComputedTiming().endTime)));
 }
 
+// scrollStill waits for a view's scroll to stop: ten frames with no
+// change, or about five seconds. WebKit on Linux works a wheel off over
+// several frames, and wheels sent meanwhile add up, so a box read before
+// then is where the page was on its way, not where it lands (#9272).
+async function scrollStill(view) {
+  await view.evaluate((v) => new Promise((done) => {
+    let last = v.scrollTop, still = 0, n = 0;
+    const look = () => {
+      if (v.scrollTop !== last) { last = v.scrollTop; still = 0; } else still++;
+      if (still >= 10 || ++n > 300) done(); else requestAnimationFrame(look);
+    };
+    requestAnimationFrame(look);
+  }));
+}
+
 // pickItem presses an item of an open picker where the reader sees it.
 // A model picker is drawn again when its first read of /api/model-speeds
 // answers (readSpeeds, once a minute and after every load), so an item
@@ -387,7 +429,7 @@ async function closeRequest(page) {
 // on a phone's tab bar where it is past the fifth, More and then its row in
 // More's menu (phonetabs.js).
 async function openPage(page, view) {
-  const tab = page.locator(`#nav [data-view="${view}"]`);
+  const tab = page.locator(`#nav button[data-view="${view}"]`);
   if (await tab.isVisible()) await tab.click();
   else {
     await page.locator("#nav .nav-more").click();
@@ -397,15 +439,68 @@ async function openPage(page, view) {
   await page.locator(`#view-${view}`).waitFor();
 }
 
-// WebKit reports a fixture's /api read that a navigation or reload cut off
-// as an access-control page error. Which reads are still out when it does
-// depends on timing (autobackup and datafolder, passkeys, update?lang=…),
-// so any /api read is let off, in WebKit only.
-function recordNavigationErrors(page, engine, errors) {
-  page.on("pageerror", (e) => {
-    if (engine === "webkit" && /\/magpie\.test\/api\/\S* due to access control checks\.?$/.test(e.message)) return;
-    errors.push(e.message);
-  });
+// recordNavigationErrors lists a page's errors, for a test that reloads its
+// page or goes to another. The reads WebKit refuses as the page goes aren't
+// among them, here or in a listener of a test's own (page-going.cjs).
+function recordNavigationErrors(page, engine, errors, onError = (e) => errors.push(e.message)) {
+  page.on("pageerror", onError);
 }
 
-module.exports = { openPage, openRequest, closeRequest, provPrefsProviders, openProvPrefs, inEditor, settled, inView, reach, wheelTo, click, openPart, openLibTab, watchSettingsReads, settingsDrawn, agentRow, openAgentSettings, pickItem, recordNavigationErrors };
+// saidWhole: what a change to agent id said: the status line's own words,
+// and past a short line the rest, kept in the agent's Details and opened
+// from the status line's Details (agentnote.js; keshen754041 on X).
+async function saidWhole(page, id) {
+  await page.waitForFunction(() => document.querySelector("#status")?.textContent.trim());
+  const line = await page.evaluate(() => [...document.querySelector("#status").childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join("").trim());
+  const more = page.locator("#status .status-act");
+  if (!(await more.count())) return line;
+  await more.click();
+  const note = page.locator(`.row.agent[data-id="${id}"] .ag-said p`);
+  await note.first().waitFor();
+  return line + " " + (await note.allTextContents()).join(" ");
+}
+
+// The status timer clears the text but leaves the title behind.
+async function expectStatus(page, want, { timeout, trim = false, posts } = {}) {
+  try {
+    await page.waitForFunction(({ want, trim }) => {
+      const text = document.querySelector("#status")?.textContent;
+      return (trim ? text?.trim() : text) === want;
+    }, { want, trim }, { timeout });
+  } catch (error) {
+    if (error.name !== "TimeoutError") throw error;
+    const status = await page.evaluate(() => {
+      const line = document.querySelector("#status");
+      return line && { text: line.textContent, title: line.title };
+    });
+    throw new Error(`Waiting for #status ${JSON.stringify({ want, status, posts })}`, { cause: error });
+  }
+}
+
+// leftStill opens the box a chip on a group member's row is edited in, with
+// the page wheeled to its end, and leaves it with the list laid out while it
+// is emptied, as WebKit now and then does: how far that moved the page. A
+// press on Save leaves the box too, and missed Save when it moved.
+async function leftStill(page, chip) {
+  const size = page.viewportSize();
+  await page.setViewportSize({ width: size.width, height: 480 });
+  await reach(page, chip);
+  const id = await viewOf(page, chip);
+  while (await wheeled(page, id, 400));
+  const moved = await chip.evaluate((b) => {
+    const v = b.closest(".view"), list = b.closest(".fbrow").parentElement;
+    b.click();
+    const box = document.activeElement, end = v.scrollTop;
+    if (box.tagName !== "INPUT") return "no box";
+    if (end + v.clientHeight < v.scrollHeight - 2) return "not at the page's end";
+    let pulled = 0;
+    list.replaceChildren = function (...a) { Element.prototype.replaceChildren.apply(this, a); pulled = end - v.scrollTop; };
+    box.blur();
+    delete list.replaceChildren;
+    return pulled > 0 ? end - v.scrollTop : "emptying the list didn't pull the page";
+  });
+  await page.setViewportSize(size);
+  return moved;
+}
+
+module.exports = { press, saidWhole, openPage, openRequest, closeRequest, provPrefsProviders, openProvPrefs, inEditor, settled, scrollStill, inView, reach, wheelTo, click, openPart, openLibTab, watchSettingsReads, settingsDrawn, agentRow, openAgentSettings, pickItem, recordNavigationErrors, expectStatus, leftStill };

@@ -293,6 +293,68 @@ test("library: each kind's list has its own listed items alone, the most used or
   assert.equal(p1.more, false);
 });
 
+test("library: Most popular is the most new users and likes this week, Most liked the most likes", async () => {
+  const s = setup();
+  const now = Date.now();
+  const DAY = 864e5;
+  const old = await share(s, "rules", { title: "Old" });
+  const rising = await share(s, "rules", { title: "Rising" });
+  const loved = await share(s, "rules", { title: "Loved" });
+  // Old was shared a month ago: three users began twenty days ago and
+  // still report it, so it is the most used, but none of them is new
+  for (const sid of [old.id, rising.id, loved.id]) s.env.SHARES_DB.raw.prepare("UPDATE lib_shares SET created = ? WHERE id = ?").run(now - 30 * DAY, sid);
+  const report = (d, items, t) => api(req("POST", "/api/library/report", { body: { id: DEV(d), items } }), s.env, s.ctx, t);
+  for (const d of [1, 2, 3]) {
+    assert.equal((await report(d, [old.id], now - 20 * DAY)).status, 200);
+    assert.equal((await report(d, [old.id], now)).status, 200);
+  }
+  // Rising has one user and one like, both this week
+  assert.equal((await report(4, [rising.id], now)).status, 200);
+  const like = (d, item, t, web = true) => api(req("POST", "/api/library/like", { body: { id: DEV(d), item, on: true, web } }), s.env, s.ctx, t);
+  assert.equal((await like(5, rising.id, now - DAY)).status, 200);
+  // Loved has three likes, all from before this week
+  for (const d of [6, 7, 8]) assert.equal((await like(d, loved.id, now - 10 * DAY)).status, 200);
+  const list = async (q) => {
+    store.clear();
+    const r = await api(req("GET", "/api/library/rules" + q), s.env, s.ctx, now);
+    assert.equal(r.status, 200);
+    return (await r.json()).items;
+  };
+  assert.deepEqual((await list("?sort=top")).map((x) => x.title), ["Old", "Rising", "Loved"]);
+  assert.deepEqual((await list("?sort=hot")).map((x) => x.title), ["Rising", "Old", "Loved"]);
+  assert.deepEqual((await list("?sort=liked")).map((x) => x.title), ["Loved", "Rising", "Old"]);
+  // hot is only an order: the items say what they always have
+  assert.ok((await list("?sort=hot")).every((x) => !("hot" in x)));
+  // a sort it doesn't know is top
+  assert.deepEqual((await list("?sort=nope")).map((x) => x.title), ["Old", "Rising", "Loved"]);
+  // a like from the app is a use too, and both are this week's
+  assert.equal((await like(9, loved.id, now, false)).status, 200);
+  const row = s.env.SHARES_DB.raw.prepare("SELECT day, first FROM lib_uses WHERE device = ? AND sid = ?").get(DEV(9), loved.id);
+  assert.equal(row.first, row.day);
+  // rows from before the days were kept have none: they are new only
+  // for an item shared this week
+  s.env.SHARES_DB.raw.prepare("UPDATE lib_uses SET first = NULL").run();
+  s.env.SHARES_DB.raw.prepare("UPDATE lib_likes SET day = NULL").run();
+  assert.deepEqual((await list("?sort=hot")).map((x) => x.title), ["Old", "Loved", "Rising"]);
+  s.env.SHARES_DB.raw.prepare("UPDATE lib_shares SET created = ? WHERE id = ?").run(now - DAY, loved.id);
+  assert.deepEqual((await list("?sort=hot")).map((x) => x.title), ["Loved", "Old", "Rising"]);
+});
+
+test("library: tables made before Most popular get its columns, and keep their rows", async () => {
+  const s = setup();
+  const raw = s.env.SHARES_DB.raw;
+  raw.exec("CREATE TABLE lib_uses (device TEXT NOT NULL, sid TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY (device, sid))");
+  raw.exec("CREATE TABLE lib_likes (device TEXT NOT NULL, sid TEXT NOT NULL, PRIMARY KEY (device, sid))");
+  raw.prepare("INSERT INTO lib_likes (device, sid) VALUES (?, ?)").run(DEV(1), "aaaaaaaaaaaa");
+  const a = await share(s, "instructions", { title: "After" });
+  const cols = (t) => raw.prepare(`PRAGMA table_info(${t})`).all().map((r) => r.name);
+  assert.ok(cols("lib_uses").includes("first"));
+  assert.ok(cols("lib_likes").includes("day"));
+  assert.equal(raw.prepare("SELECT COUNT(*) AS n FROM lib_likes").get().n, 1);
+  const r = await api(req("GET", "/api/library/instructions?sort=hot"), s.env, s.ctx);
+  assert.deepEqual((await r.json()).items.map((x) => x.id), [a.id]);
+});
+
 test("library: the list is kept at the edge, apart for each kind; the version check never is", async () => {
   const s = setup();
   await share(s, "rules", { title: "First" });
@@ -418,13 +480,16 @@ test("library: a rule's page shows its name, files and text, escaped, with Open 
   assert.ok(html.includes('<dt>Name</dt><dd><span class="m">testing</span></dd>'));
   assert.ok(html.includes('<dt>Only for files</dt><dd><span class="m">src/&lt;x&gt;/**</span></dd>'));
   // the text is the body as written, to read and to copy
-  assert.equal(unesc(html.match(/<pre id="text">([\s\S]*?)<\/pre>/)[1]), body);
+  assert.equal(unesc(html.match(/<pre id="text" hidden>([\s\S]*?)<\/pre>/)[1]), body);
   assert.ok(html.includes(`id="copy" type="button" data-done="Copied">Copy</button>`));
   assert.ok(html.includes(`<p class="counts"><span>0 using it</span><button class="like" id="like" type="button" aria-pressed="false" aria-label="Like" data-g="${got.id}"><svg`));
   assert.match(csp, /connect-src 'self'/);
   assert.ok(html.includes('fetch("/api/library/like"'));
   assert.ok(html.includes("navigator.clipboard.writeText"));
-  assert.match(html, /<meta property="og:description" content="A rule for magpie: # Rule &lt;script&gt;/);
+  assert.match(html, /<meta property="og:description" content="A rule for magpie: Rule &lt;script&gt;/);
+  // ...and drawn as markdown, its HTML words and its link no link
+  const md = html.match(/<div class="md">([\s\S]*?)<\/div><pre id="text"/)[1];
+  assert.equal(md, '<h2>Rule</h2><p>&lt;script&gt;alert(1)&lt;/script&gt; a link <span class="md-url">https://evil.example</span> &amp; &quot;quotes&quot;</p>');
   assert.match(html, new RegExp(`<meta property="og:url" content="https://usemagpie.ai/r/${got.id}">`));
   assert.match(html, /og:image" content="https:\/\/usemagpie.ai\/img\/og.png"/);
   assert.match(html, /mailto:yetoneful@gmail.com\?subject=Report%20shared%20rule%3A%20/);
@@ -444,7 +509,7 @@ test("library: instructions' page speaks the browser's language; an unlisted one
   assert.ok(html.includes(`href="magpie://instructions?id=${got.id}"`));
   assert.ok(html.includes("<dt>Name</dt><dd>Work</dd>"));
   assert.equal(html.includes("Only for files"), false);
-  assert.equal(unesc(html.match(/<pre id="text">([\s\S]*?)<\/pre>/)[1]), INSTR.instructions.text);
+  assert.equal(unesc(html.match(/<pre id="text" hidden>([\s\S]*?)<\/pre>/)[1]), INSTR.instructions.text);
   assert.match(html, /Instructions for magpie: Answer in short words\. Never guess\./);
   const zh = await (await page(req("GET", `/i/${got.id}`, { lang: "zh-CN,zh;q=0.9,en;q=0.8" }), s.env)).text();
   assert.match(zh, /在 magpie 中打开/);
@@ -572,4 +637,80 @@ test("library: the worker routes the pages and the API, and leaves PostHog's /r/
   }
   assert.equal(relayed.length, 6);
   assert.ok(relayed.every((u) => u.startsWith("https://us")));
+});
+
+test("library: shared instructions keep sub-rules in order, validate and scan them, migrate old tables, and show them on /i/<id>", async () => {
+  const s = setup();
+  // Simulate a D1 database created before the subs column existed.
+  const raw = s.env.SHARES_DB.raw;
+  raw.exec("CREATE TABLE lib_shares (id TEXT PRIMARY KEY, kind TEXT NOT NULL, token TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, author TEXT NOT NULL, public INTEGER NOT NULL, name TEXT NOT NULL, paths TEXT NOT NULL, text TEXT NOT NULL, excerpt TEXT NOT NULL, chars INTEGER NOT NULL, version INTEGER NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL)");
+  raw.prepare("INSERT INTO lib_shares VALUES ('legacyabcdef', 'instructions', 'tok', 'Legacy', '', '', 1, 'Legacy', '[]', 'Main only.', 'Main only.', 10, 1, 1, 1)").run();
+
+  const subs = [
+    { name: "guides/testing.md", text: "Run `go test -race`.\nKeep <Tag> literal.", locked: true },
+    { name: "style.md", text: "Prefer short names. QUARTZ_SUB" },
+    { name: "notes.md", text: "" },
+  ];
+  const got = await share(s, "instructions", {
+    title: "Team Pack",
+    item: withText({ name: "Team Pack", text: "# Team\nSee [testing](guides/testing.md).", subs }),
+  });
+  const cols = raw.prepare("PRAGMA table_info(lib_shares)").all().map((r) => r.name);
+  assert.ok(cols.includes("subs"));
+  // Legacy row still reads without subs.
+  const leg = await (await get(s, "instructions", "legacyabcdef")).json();
+  assert.deepEqual(leg.item, { magpie: "instructions", version: 1, instructions: { name: "Legacy", text: "Main only." } });
+  // New row keeps sub-rules in order and strips unknown keys like locked.
+  const one = await (await get(s, "instructions", got.id)).json();
+  assert.deepEqual(one.item, {
+    magpie: "instructions",
+    version: 1,
+    instructions: {
+      name: "Team Pack",
+      text: "# Team\nSee [testing](guides/testing.md).",
+      subs: [
+        { name: "guides/testing.md", text: "Run `go test -race`.\nKeep <Tag> literal." },
+        { name: "style.md", text: "Prefer short names. QUARTZ_SUB" },
+        { name: "notes.md", text: "" },
+      ],
+    },
+  });
+  // Search finds text inside a sub-rule.
+  store.clear();
+  const found = await (await api(req("GET", "/api/library/instructions?q=quartz_sub"), s.env, s.ctx)).json();
+  assert.deepEqual(found.items.map((x) => x.id), [got.id]);
+  // HTML page renders sub-rule names and markdown safely.
+  const html = await (await page(req("GET", `/i/${got.id}`), s.env)).text();
+  assert.ok(html.includes("guides/testing.md"), "sub-rule name in page");
+  assert.ok(html.includes("style.md"), "second sub-rule name in page");
+  assert.ok(html.includes("Keep &lt;Tag&gt; literal."), "sub-rule body escaped");
+  // PUT updates sub-rules.
+  const up = await api(req("PUT", `/api/library/instructions/${got.id}`, {
+    token: got.token,
+    body: meta("instructions", {
+      title: "Team Pack",
+      item: withText({ name: "Team Pack", text: "# Team v2", subs: [{ name: "style.md", text: "Updated." }] }),
+    }),
+  }), s.env, s.ctx);
+  assert.equal(up.status, 200);
+  const after = await (await get(s, "instructions", got.id)).json();
+  assert.deepEqual(after.item.instructions.subs, [{ name: "style.md", text: "Updated." }]);
+
+  // Validation rejects bad names, duplicates, secrets in sub-rules, and oversized combined text.
+  let n = 1;
+  const bad = async (item, re) => {
+    const r = await api(req("POST", "/api/library/instructions", { body: meta("instructions", { item }), ip: `198.51.100.${50 + n++}` }), s.env, s.ctx);
+    assert.equal(r.status, 400);
+    assert.match((await r.json()).error, re);
+  };
+  await bad(withText({ subs: "nope" }), /sub-rules/);
+  await bad(withText({ subs: [{ name: "../escape.md", text: "x" }] }), /sub-rule/);
+  await bad(withText({ subs: [{ name: ".hidden.md", text: "x" }] }), /sub-rule/);
+  await bad(withText({ subs: [{ name: "AGENTS.md", text: "x" }] }), /main rule/);
+  await bad(withText({ subs: [{ name: "a/b/c/d.md", text: "x" }] }), /folders/);
+  await bad(withText({ subs: [{ name: "CON.md", text: "x" }] }), /sub-rule/);
+  await bad(withText({ subs: [{ name: "a.md", text: "1" }, { name: "A.md", text: "2" }] }), /duplicate/);
+  await bad(withText({ subs: [{ name: "a.md", text: 42 }] }), /text/);
+  await bad(withText({ subs: [{ name: "a.md", text: "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwx" }] }), /looks like a key or token/);
+  await bad(withText({ text: "a".repeat(MAX_TEXT - 5), subs: [{ name: "a.md", text: "b".repeat(10) }] }), /at most 100000/);
 });

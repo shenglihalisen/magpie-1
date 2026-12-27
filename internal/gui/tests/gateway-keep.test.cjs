@@ -1,6 +1,6 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
 // How long, and how much of the disk, the gateway conversations magpie
-// records are kept (wangdepan on X): two rows under Settings › Privacy's
+// records are kept (wangdepan on X): two rows under Settings › Privacy & Security's
 // Advanced, folded while both are the defaults (7 days, 256 MiB). Each is
 // one of magpie's menus, days with Forever and size with No limit; a pick
 // saves only its own key, a value set some other way (magpie settings
@@ -12,7 +12,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
-const { watchSettingsReads, settingsDrawn } = require("./reader.cjs");
+const { watchSettingsReads, settingsDrawn, recordNavigationErrors } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const at = (min) => new Date(Date.now() - min * 60e3).toISOString();
@@ -70,7 +70,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           page.setDefaultTimeout(6000);
           page.setDefaultNavigationTimeout(60000);
           page.errors = [];
-          page.on("pageerror", (e) => { if (engine === "webkit" && /due to access control checks/.test(e.message)) return; page.errors.push(e.message); });
+          recordNavigationErrors(page, engine, page.errors);
           await page.route("**/*", serve(lang, settings, saved));
           await watchSettingsReads(page);
           await page.goto("http://magpie.test/?view=" + view);

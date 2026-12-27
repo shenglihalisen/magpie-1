@@ -12,7 +12,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
-const { watchSettingsReads, settingsDrawn } = require("./reader.cjs");
+const { watchSettingsReads, settingsDrawn, reach } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const vendors = [
@@ -76,9 +76,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const list = page.locator("#searchList");
       const units = list.locator(".search-unit");
       await units.first().waitFor();
-      for (let i = 0; ; i++) {
-        try { await units.last().locator(".row.search-keys").scrollIntoViewIfNeeded({ timeout: 1000 }); break; } catch (e) { if (i >= 4) throw e; }
-      }
+      // wheeled into sight as a reader does: magpie puts back a scroll the
+      // reader didn't make (scrollIntoViewIfNeeded's), and at 420px a
+      // put-back that came after the boxes below were read moved Exa under
+      // the press (#9598)
+      await reach(page, units.last().locator(".row.search-keys"));
       const names = () => list.locator(".row.search-api .name").allInnerTexts();
       assert.deepEqual(await names(), ["1. Tavily", "2. Exa", "3. Brave Search"]);
       // Brave's keys' row is in its unit, dragged with it
@@ -110,20 +112,21 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.mouse.down();
       for (let i = 1; i <= 12; i++) await page.mouse.move(from.x + 10, from.y + from.height / 2 + (to.y + 4 - from.y - from.height / 2) * i / 12);
       await page.mouse.up();
+      // The list can redraw before the route records the new order
+      await saved();
       await page.waitForFunction(() => document.querySelector("#searchList .row.search-api .name")?.textContent === "1. Brave Search");
       assert.deepEqual(posted.at(-1), { arrange: ["brave", "tavily", "exa"] });
       assert.deepEqual(await names(), ["1. Brave Search", "2. Tavily", "3. Exa"]);
       assert.equal(posted.length, 1, "letting go sent the order once, and clicked nothing");
-      await saved();
 
       // Alt+↓ on the first row, Brave, moves it a place
       await saving();
       await units.nth(0).focus();
       await page.keyboard.press("Alt+ArrowDown");
+      await saved();
       await page.waitForFunction(() => document.querySelector("#searchList .row.search-api .name")?.textContent === "1. Tavily");
       assert.deepEqual(posted.at(-1), { arrange: ["tavily", "brave", "exa"] });
       assert.deepEqual(await names(), ["1. Tavily", "2. Brave Search", "3. Exa"]);
-      await saved();
       // the keyboard stays on the row moved
       await page.waitForFunction(() => document.activeElement?.matches?.(".search-unit[data-vendor=brave]") && document.activeElement.isConnected);
 

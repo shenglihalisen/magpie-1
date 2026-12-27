@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tidwall/gjson"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -180,10 +181,14 @@ func TestForeignReasoningWords(t *testing.T) {
 		`{"error":{"message":"The encrypted content for item rs_1 could not be verified.","code":"invalid_encrypted_content"}}`,
 		"Grok (SuperGrok): Could not decrypt the provided encrypted_content.",
 		`{"error":{"message":"invalid encrypted summary","type":"invalid_request_error","param":null,"code":"validation_error"}}`,
+		`{"error":{"message":"invalid encrypted reasoning","type":"invalid_request_error","param":null,"code":"validation_error"}}`,
+		`{"error":{"message":"encrypted reasoning was created for a different account or provider","type":"invalid_request_error","param":null,"code":"validation_error"}}`,
 		azureOtherResource,
 		azureOtherResourceMasked,
 		relayCompaction,
 		"Could not decode the compaction blob. Ensure it is unmodified from the compact response.",
+		mistralSealRefusal,
+		"Mistral: input: Value error, Reasoning items with encrypted_content are not supported; replay reasoning as plaintext content.",
 	} {
 		if !foreignReasoning.MatchString(m) {
 			t.Errorf("not matched: %s", m)
@@ -458,6 +463,42 @@ func TestForeignSealAzureSummary(t *testing.T) {
 	}
 	if got := az.sent(); len(got) != 1 || len(got[0]) != 0 {
 		t.Fatalf("next turn sent %q, want one request without the seal", got)
+	}
+}
+
+// A relay in front of Mistral (a host other than api.mistral.ai, so not
+// shaped as Mistral's own, mistralPlainReasoning) hands back Mistral's
+// refusal of reasoning with encrypted_content (jtbbtnt54249 on X): it's
+// asked again without the seal, and the conversation's later turns leave
+// it out up front.
+func TestForeignSealMistralRelay(t *testing.T) {
+	fresh(t)
+	refusedSeals.Lock()
+	refusedSeals.m = map[string]sealsRefused{}
+	refusedSeals.Unlock()
+	f := &fake{t: t, reply: responsesSSE("from mistral"), refuse: mistralSealRefuser}
+	up := httptest.NewServer(f)
+	t.Cleanup(up.Close)
+	if err := provider.Save(provider.Provider{ID: "relay", Name: "Relay", Key: "k", Models: []string{"mistral-medium-latest"}, Responses: up.URL + "/v1"}); err != nil {
+		t.Fatal(err)
+	}
+	s := New()
+	turn := func() (int, string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"relay/mistral-medium-latest","stream":true,"input":[`+codexSealedTurn+`]}`))
+		req.Header.Set("session_id", "thread-mistral")
+		s.Handler().ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+	if code, body := turn(); code != 200 || !strings.Contains(body, "from mistral") || f.calls != 2 {
+		t.Fatalf("first: %d after %d calls: %s", code, f.calls, body)
+	}
+	if strings.Contains(gjson.GetBytes(f.got, "input").Raw, "encrypted_content") {
+		t.Fatalf("asked again with a seal: %s", f.got)
+	}
+	if code, body := turn(); code != 200 || !strings.Contains(body, "from mistral") || f.calls != 3 {
+		t.Fatalf("next turn: %d after %d calls, want one: %s", code, f.calls, body)
 	}
 }
 
@@ -836,6 +877,9 @@ func TestForeignSealedItemsAfterAColdSwitch(t *testing.T) {
 				if on.model == "group/g" {
 					refusalGroup(t, "codex/gpt-5.5")
 				}
+				// the conversation's clock goes back two hours below: the
+				// routing was chosen before it began, not since
+				provider.ForgetReorders()
 				s := New()
 
 				// acct-1's safety filter refuses the first turn, so acct-2

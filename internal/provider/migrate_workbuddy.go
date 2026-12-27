@@ -16,7 +16,7 @@ func init() {
 	for _, w := range []*wbSite{wbCN, wbAI} {
 		movers[w.id] = &mover{
 			pkg:    "@magpie-community/opencode-workbuddy-auth",
-			min:    "0.2.54", // 0.2.54: a browser sign-in that can't finish says why instead of waiting on "this finishes by itself": checks to copilot.tencent.com that get no answer end it after 3 in a row, naming the host and the proxy, and 5 minutes of WorkBuddy answering "not yet" says its page never finished this sign-in (Bjing on Discord); the reasons for earlier mins are in this line's git history
+			min:    "0.2.90", // 0.2.90: an account refused once right after its sign-in was renewed is kept, and a read or a request that goes through takes its mark off (plugins#2156); 0.2.89: a refresh refused in words that don't end the sign-in is tried again instead of signing the account out (plugins#2156); 0.2.88: a usage read magpie makes by itself asks for the credits alone, the model lists at most every 30 minutes (plugins#2156); 0.2.87: kimi-k3.2-flash's 5-hour free window is on the usage card (plugins#2953); earlier mins in git history
 			agents: []string{w.id},
 			out: func() ([]Moving, error) {
 				var out []Moving

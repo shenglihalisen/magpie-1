@@ -8,12 +8,14 @@
 // back up. While picking (Select) the fold is open, for every server picked
 // to be in sight. Every language, Chromium and WebKit, at 1100 and 420 wide
 // with nothing running off to the side. No backend: the API is faked here.
+// The MCP tab opens on its servers' part (the Library's tabs are in parts).
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
 const { strings } = require("./strings.cjs");
+const { recordNavigationErrors } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const HOME = "/Users/tester";
@@ -89,11 +91,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const st = { off: new Set(["bravo", "echo", "golf"]) };
         const errors = [];
         const ctx = await browser.newContext({ viewport: { width, height: 560 }, reducedMotion: "reduce" });
-        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "mcp"); } catch {} });
+        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "mcp"); localStorage.setItem("magpie.mcpPart", "servers"); } catch {} });
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
         page.setDefaultNavigationTimeout(60000);
-        page.on("pageerror", (e) => errors.push(e.message));
+        recordNavigationErrors(page, engine, errors);
         await page.route("**/*", server(lang, st));
         await page.goto("http://magpie.test/");
         await page.locator('button[data-view="library"]').click();

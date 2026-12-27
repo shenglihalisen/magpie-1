@@ -2,6 +2,7 @@ package routes
 
 import (
 	"cmp"
+	"math"
 	"slices"
 	"sort"
 	"sync"
@@ -148,10 +149,10 @@ func identity(n int) []int {
 // end on their own days (zhaocai_83020 on Discord). Then, of prepaid
 // wallets (Seat.Left), the one with more left (#3950). Those alike stay in their order, keeping the
 // vendor's prompt cache warm. Past that, whichever has the most left, and
-// one all but used up only when nothing else can take it, one that goes
-// on on its credits first of those (spentBefore). Only the windows
-// that count the model do: Opus's own weekly allowance being used up leaves
-// Sonnet alone.
+// one all but used up only when nothing else can take it: of those, one
+// under 100% first, then one that goes on on its credits (spentBefore).
+// Only the windows that count the model do: Opus's own weekly allowance
+// being used up leaves Sonnet alone.
 //
 // One not known that tells what it has left as it answers goes first,
 // once: else, kept after those known, it would never answer and never be
@@ -230,14 +231,37 @@ func leadFirst(seats []Seat, order []int) []int {
 	return append(lead, rest...)
 }
 
-// spentBefore orders two seats all but used up: one that goes on on its
-// credits first (a Codex account holding them answers past its allowance;
-// one with nothing left is refused), then the one with the most left.
+// spentBefore orders two seats all but used up (spentFirst), then the one
+// with the most left.
 func spentBefore(a, b Seat) bool {
-	if a.Credits != b.Credits {
-		return a.Credits
+	if c := spentFirst(a, b); c != 0 {
+		return c < 0
 	}
 	return a.Used < b.Used
+}
+
+// spentFirst compares two seats all but used up by what they go on with.
+// One still under 100% first: what it has left of its allowance costs
+// nothing more, and the vendor's refusal moves the request on. Then one
+// at 100% that goes on on its credits, which it spends on every request
+// (a Codex account holding them answers past its allowance), and last one
+// at 100% with nothing left, which is refused (#8141). Of those under
+// 100%, one that would go on on its credits first, and one the user set
+// to spend its credits before another account (Seat.First) is with
+// those, at 100% too. 0 when alike.
+func spentFirst(a, b Seat) int {
+	rank := func(s Seat) int {
+		switch {
+		case s.First, s.Used < 100 && s.Credits:
+			return 0
+		case s.Used < 100:
+			return 1
+		case s.Credits:
+			return 2
+		}
+		return 3
+	}
+	return cmp.Compare(rank(a), rank(b))
 }
 
 // Ordered tries a pool in its order: the first until it can't answer.
@@ -285,6 +309,7 @@ func Drained(key string) {
 // it on the first not used up, in the listed order. Asking again with
 // nothing changed gives the same order, so a preview moves nothing.
 var Drain = Strategy{Exact: true, Order: func(pool string, seats []Seat) []int {
+	pool, peek := peeked(pool)
 	spent := func(s Seat) bool {
 		// one on its trial credits still answers: it isn't used up
 		return s.Spent || !s.First && !s.Trial && s.Known && s.Used >= provider.SpentShareOf(provider.Drain)
@@ -303,7 +328,9 @@ var Drain = Strategy{Exact: true, Order: func(pool string, seats []Seat) []int {
 			}
 		}
 	}
-	drains.m[pool] = drainAt{key: seats[at].Key}
+	if !peek {
+		drains.m[pool] = drainAt{key: seats[at].Key}
+	}
 	return append(identity(len(seats))[at:], identity(at)...)
 }}
 
@@ -333,6 +360,7 @@ var PaceDrain = Strategy{ByUse: true, Exact: true, Order: func(pool string, seat
 		return s.Spent || !s.First && !s.Trial && s.Known && s.Used >= provider.SpentShareOf(provider.PaceDrain)
 	}
 	paced := Pace.Order(pool, seats)
+	pool, peek := peeked(pool)
 	drains.Lock()
 	defer drains.Unlock()
 	on := drains.m[pool]
@@ -357,7 +385,9 @@ var PaceDrain = Strategy{ByUse: true, Exact: true, Order: func(pool string, seat
 			at = paced[0]
 		}
 	}
-	drains.m[pool] = drainAt{key: seats[at].Key}
+	if !peek {
+		drains.m[pool] = drainAt{key: seats[at].Key}
+	}
 	out := make([]int, 0, len(seats))
 	// one learning goes first, once, while the pool stays on its pick
 	for _, i := range paced {
@@ -376,9 +406,12 @@ var PaceDrain = Strategy{ByUse: true, Exact: true, Order: func(pool string, seat
 
 // Rotate starts each request one further along the pool.
 var Rotate = Strategy{Order: func(pool string, seats []Seat) []int {
+	pool, peek := peeked(pool)
 	turns.Lock()
 	n := turns.m[pool] % len(seats)
-	turns.m[pool]++
+	if !peek {
+		turns.m[pool]++
+	}
 	turns.Unlock()
 	return append(identity(len(seats))[n:], identity(n)...)
 }}
@@ -386,14 +419,15 @@ var Rotate = Strategy{Order: func(pool string, seats []Seat) []int {
 // LeastUsed puts a subscription, or a key that reads its own windows, by the
 // share of its allowance used, as the vendor says; then, and for other
 // keys, by what magpie sent it lately; prepaid wallets, which have no
-// share, by what they have left first (Seat.Left). Of those all but used up, one that
-// goes on on its credits goes first (spentBefore). A seat that tells no
-// share — a pay-as-you-go key, a wallet, an account whose use wasn't read
-// — has Used read 0, and by that 0 alone it went first, burning paid
-// balance while subscription quota sat idle (#4535): it goes after those
-// whose share was told and has room, and before those running low or
-// spent, as Smart and Pace keep the unknown. One not known that tells
-// what it has left as it answers goes first, once, as in Smart and Pace.
+// share, by what they have left first (Seat.Left). Of those all but used
+// up, one under 100% goes first, then one that goes on on its credits
+// (spentFirst). A seat that tells no share — a pay-as-you-go key, a wallet,
+// an account whose use wasn't read — has Used read 0, and by that 0 alone
+// it went first, burning paid balance while subscription quota sat idle
+// (#4535): it goes after those whose share was told and has room, and
+// before those running low or spent, as Smart and Pace keep the unknown.
+// One not known that tells what it has left as it answers goes first, once,
+// as in Smart and Pace.
 // The share used is taken less what lapses soon unspent (Seat.Lapsing):
 // WorkBuddy's account with half of a year-long pack used but check-in
 // credits ending tomorrow ranks by what it can really lose, not by the
@@ -445,8 +479,10 @@ var LeastUsed = Strategy{ByUse: true, Order: func(_ string, seats []Seat) []int 
 		if pa, pb := place(sa), place(sb); pa != pb {
 			return pa < pb
 		}
-		if ta, tb := tier(sa.Used), tier(sb.Used); ta == 2 && tb == 2 && sa.Credits != sb.Credits {
-			return sa.Credits
+		if ta, tb := tier(sa.Used), tier(sb.Used); ta == 2 && tb == 2 {
+			if c := spentFirst(sa, sb); c != 0 {
+				return c < 0
+			}
 		}
 		// credits about to lapse unspent cost nothing to spend: an account
 		// with some (Seat.Lapsing) goes before those without, the soonest
@@ -478,18 +514,17 @@ var LeastUsed = Strategy{ByUse: true, Order: func(_ string, seats []Seat) []int 
 // the five hours, which it would be sent into before its allowance was
 // read again — waits until the others can't answer (a week at 90% alone
 // doesn't: what it has left is lost at its reset, Seat.WeekLow), one all
-// but used up
-// until nothing else can; each tier by the share used, one all but used up
-// that goes on on its credits first (spentBefore). Among the rest, one
-// not known that tells what it has left as it answers goes first while it
-// isn't, as in Smart, else it would never be known; then the pace, those
-// alike within a tenth by what a wallet has left (Seat.Left), then by what
-// magpie sent them lately, then in their
-// order, keeping the vendor's prompt cache warm. An account not known
-// counts as a whole week ahead of it; a key has no week, unless it reads
-// its own windows (a sub2api key's limits). A Codex account that spends a
-// reset about to run out by itself goes by the hours until then when that
-// is sooner (Allowance.Pace, #717).
+// but used up until nothing else can; each tier by the share used, of those
+// all but used up one under 100% first, then one that goes on on its
+// credits (spentFirst). Among the rest, one not known that tells what it
+// has left as it answers goes first while it isn't, as in Smart, else it
+// would never be known; then the pace, those alike within a tenth by what a
+// wallet has left (Seat.Left), then by what magpie sent them lately, then
+// in their order, keeping the vendor's prompt cache warm. An account not
+// known counts as a whole week ahead of it; a key has no week, unless it
+// reads its own windows (a sub2api key's limits). A Codex account that
+// spends a reset about to run out by itself goes by the hours until then
+// when that is sooner (Allowance.Pace, #717).
 var Pace = Strategy{ByUse: true, Order: func(_ string, seats []Seat) []int {
 	// the bands of pace alike within a tenth, the highest first: drawn
 	// before sorting, from each band's highest down, so that sorting by
@@ -522,8 +557,8 @@ var Pace = Strategy{ByUse: true, Order: func(_ string, seats []Seat) []int {
 		sa, sb := seats[idx[a]], seats[idx[b]]
 		if ta, tb := seatTier(sa), seatTier(sb); ta != tb {
 			return ta < tb
-		} else if ta == 2 && sa.Credits != sb.Credits {
-			return sa.Credits
+		} else if c := spentFirst(sa, sb); ta == 2 && c != 0 {
+			return c < 0
 		} else if ta > 0 {
 			if sa.Used != sb.Used {
 				return sa.Used < sb.Used
@@ -550,10 +585,19 @@ var Pace = Strategy{ByUse: true, Order: func(_ string, seats []Seat) []int {
 var Weighted = Strategy{Order: func(pool string, seats []Seat) []int {
 	keys, weights, rests := make([]string, len(seats)), make([]int, len(seats)), make([]bool, len(seats))
 	for i, s := range seats {
-		keys[i], weights[i], rests[i] = s.Key, max(s.Weight, 1), s.Resting
+		keys[i], weights[i], rests[i] = s.Key, tenths(s.Weight), s.Resting
 	}
 	return First(Round(pool, keys, weights, rests), len(seats))
 }}
+
+// tenths is a seat's weight as Round counts it: in tenths, 10 for one with
+// none. Every seat of a pool is counted the same way.
+func tenths(w float64) int {
+	if w <= 0 {
+		return 10
+	}
+	return max(int(math.Round(w*10)), 1)
+}
 
 // First is the order of n with best first and the others after it in their
 // order; best below 1 leaves it as it is.
@@ -602,8 +646,9 @@ var FreeFirst = Strategy{ByFree: true, Order: func(_ string, seats []Seat) []int
 // or its account's plan is a free one (FreePlan). The order is:
 //
 //   - the free seats with quota left, by when it is lost first, to the
-//     hour (Expires: the soonest of its windows' renewals and of its
-//     credits' lapse); one that tells neither after those that do, those
+//     hour (Expires: the soonest of its windows' renewals, a five-hour
+//     cap of a longer window left out, and of its credits' lapse); one
+//     that tells neither after those that do, those
 //     alike in their listed order;
 //   - the paid seats with quota left, as Smart orders them;
 //   - the used up, free or paid (a known window all but used up, or
@@ -687,17 +732,14 @@ func soonerLost(a, b Seat) int {
 	return x.Compare(y)
 }
 
-// Expires is when the soonest of what a seat has left is lost: the first
-// of its windows' renewals (Soon) and its credits' lapse (Lapse), zero
-// when it tells neither.
+// Expires is when the soonest of what a seat has left is lost: at its
+// windows' renewal (Lost) or its credits' lapse (Lapse), zero when it
+// tells neither. The Routing page's time is this one too.
 func Expires(s Seat) time.Time {
-	var t time.Time
-	for _, x := range append(slices.Clip(s.Soon), s.Lapse) {
-		if !x.IsZero() && (t.IsZero() || x.Before(t)) {
-			t = x
-		}
+	if s.Lost.IsZero() || !s.Lapse.IsZero() && s.Lapse.Before(s.Lost) {
+		return s.Lapse
 	}
-	return t
+	return s.Lost
 }
 
 // Cheapest sends a request where its model costs least at the request's

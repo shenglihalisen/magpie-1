@@ -4,6 +4,7 @@ package gui
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
@@ -46,6 +47,12 @@ var trayIcon []byte // black glyph, tinted by the macOS menu bar
 //go:embed trayflap/*.png
 var trayFlap embed.FS
 
+// trayLoop is the bird's wingbeat, looped while requests are in flight
+// (traybusy.go; build/icon/gen.go tray-loop).
+//
+//go:embed trayloop/*.png
+var trayLoop embed.FS
+
 // winTrayIcon is the tile for Windows' tray, at each size it asks for
 // (build/icon/gen.go win-ico): filling its square as the icons beside it
 // do, where the Mac's tile with its clear margin looked a size smaller.
@@ -85,6 +92,15 @@ type host struct {
 	// flapping is set while the tray bird plays its flap, so a second
 	// click in it doesn't start another over it
 	flapping atomic.Bool
+	// birdActive is set while the bird is held to show requests in flight
+	// (traybusy.go, under Reduce Motion), birdBeat while it beats, to the
+	// frame shown, which a flap ends on and the menu bar's cards draw;
+	// birdMu orders setting them, busyMu starting and stopping what follows
+	// them (busyStop closed stops it, busyDone closed once it has)
+	birdActive         atomic.Bool
+	birdBeat           atomic.Pointer[[]byte]
+	birdMu, busyMu     sync.Mutex
+	busyStop, busyDone chan struct{}
 
 	panelHeight int          // the panel's, in points
 	panelPage   int          // what its page last asked for, in CSS pixels
@@ -128,6 +144,10 @@ type host struct {
 	mainMake    pendingMain
 	makingPanel bool
 	remoteMake  pendingRemote
+	// mainOpens counts openMain's calls, so a panel made by a click shows
+	// once its page has come only if the window wasn't opened meanwhile
+	// (togglePanelNow); on the main thread
+	mainOpens int
 	// panelUsedOnce writes panelUsed once a run (usedPanel)
 	panelUsedOnce sync.Once
 	// the main window placed as it was last left (placeMain), and so shown
@@ -136,6 +156,8 @@ type host struct {
 	// the quick panel's shortcut bound now, "" for none (panelkey_app.go)
 	keyMu    sync.Mutex
 	panelKey string
+
+	sky skydiveHost // the window Skydive is asked in (skydive_darwin.go)
 }
 
 // whenReady runs fn once the main window can be shown safely.
@@ -313,6 +335,7 @@ func (h *host) zoomWindows() {
 	if page == 0 {
 		page = panelStart
 	}
+	h.zoomSkydive()
 	w, ht := panelFrame(page, z, h.panelRoom())
 	h.glides.Add(1)
 	h.panelHeight = ht
@@ -325,6 +348,16 @@ func (h *host) zoomWindows() {
 		return
 	}
 	h.panel.SetSize(w, ht)
+}
+
+// appAssets serves the app's page to its own windows (ownWindow), and
+// nothing of it to a page from elsewhere (appPageOnly).
+func appAssets(page http.Handler) application.AssetOptions {
+	key := rand.Text()
+	return application.AssetOptions{
+		Handler:    ownWindow(windowPage(key, page)),
+		Middleware: func(next http.Handler) http.Handler { return appPageOnly(key, next) },
+	}
 }
 
 // windowsOptions are the app's Windows options. Portable, WebView2 keeps
@@ -406,6 +439,11 @@ func Run(version string, showMain bool, link string) error {
 	// a restart magpie made by itself: back as it was, taking no focus
 	// (quiet_restart.go)
 	quiet, minimised := takeQuietRestart()
+	// a plain open with Show window when magpie opens Off: the tray icon
+	// alone, as at login
+	if plainOpenInTray(showMain, PlainOpen, quiet, settings.Shared()) {
+		showMain = false
+	}
 	quietShow.Store(quiet && showMain)
 	quietMinimised.Store(quiet && showMain && minimised)
 	// before the first webview, which opens WebKit's data where programName says
@@ -438,6 +476,7 @@ func Run(version string, showMain bool, link string) error {
 	ownPage := handler == nil
 	var gw *gateway.Server
 	if ownPage {
+		rotateWallpaperDir()
 		gw = startBackend()
 		go rewireAgentsOnStart()
 		handler = Handler(h, gw)
@@ -460,7 +499,7 @@ func Run(version string, showMain bool, link string) error {
 		Name:           "magpie",
 		Description:    "one place to pick every agent's model",
 		Icon:           appIconFor(),
-		Assets:         application.AssetOptions{Handler: ownWindow(handler)},
+		Assets:         appAssets(handler),
 		Mac:            application.MacOptions{ActivationPolicy: policy},
 		Windows:        windowsOptions(),
 		Linux:          linuxOptions(),
@@ -487,6 +526,7 @@ func Run(version string, showMain bool, link string) error {
 				return
 			}
 			finishAgentRoutesOnQuit()
+			saveSessionsOnQuit()
 			updates.install(false)
 		},
 		// Wails exits on some webview errors; say why before it does.
@@ -525,6 +565,7 @@ func Run(version string, showMain bool, link string) error {
 	if Started != nil {
 		h.app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) { Started() })
 	}
+	h.installArtifactDesktopHost()
 
 	onDock = func(s settings.Settings) { h.dock(s, h.MainShown()) }
 	dockOnFullscreen()
@@ -538,10 +579,11 @@ func Run(version string, showMain bool, link string) error {
 		e.Cancel()
 	})
 
-	// The Mac's panel is made the first time it is opened (panelWin): made
-	// here, its page and WebContent process (~67 MB) sat hidden for as long
-	// as magpie ran, for a user who never opens it too. Elsewhere it is made
-	// now, as the made-again path hasn't been run in a real window there.
+	// The panel is made the first time it is opened (panelWin) on the Mac
+	// and Windows: made here, its page and WebContent process (~67 MB) or
+	// WebView2 renderer (~37 MB) sat hidden for as long as magpie ran, for a
+	// user who never opens it too. On Linux it is made now, as the
+	// made-again path hasn't been run in a real window there.
 	if !panelOnFirstOpen(runtime.GOOS) {
 		h.panel = h.makePanel()
 	} else {
@@ -562,7 +604,7 @@ func Run(version string, showMain bool, link string) error {
 	labels := trayMenuLabels(trayLang(settings.Shared().Lang, systemLang), version, "", pausedNow())
 	menu := h.app.NewMenu()
 	items := layTrayMenu(menu, labels)
-	open, pause, ver, restart, quit := items.open, items.pause, items.version, items.restart, items.quit
+	open, pause, restart, quit := items.open, items.pause, items.restart, items.quit
 	open.OnClick(func(*application.Context) { h.ShowMain("") })
 	// the gateway paused, or resumed, without quitting (gatewaypause.go);
 	// what couldn't be done opens the window on Settings, which says it
@@ -593,6 +635,12 @@ func Run(version string, showMain bool, link string) error {
 			}()
 			return
 		}
+		// on Before updating, what changed comes first, in the window
+		// (updateask.go)
+		if waiting, _ := updates.waitingFor(); trayAsksFirst(updates.json(), waiting, settings.Shared().WhatsNewWhen()) {
+			go h.AskUpdate()
+			return
+		}
 		now := func() bool {
 			if restartToUpdate(false, h.MainShown(), "") {
 				leave(h.app.Quit)
@@ -608,12 +656,7 @@ func Run(version string, showMain bool, link string) error {
 		if waiting, b := updates.waitingFor(); waiting && ready != "" {
 			l.restart = trayRestartNow(trayLang(settings.Shared().Lang, systemLang), b)
 		}
-		open.SetLabel(l.open)
-		pause.SetLabel(l.pause)
-		ver.SetLabel(l.version)
-		restart.SetLabel(l.restart)
-		quit.SetLabel(l.quit)
-		menu.Update()
+		labelTray(items, l)
 		if appQuit != nil {
 			appQuit.SetLabel(l.quit)
 		}
@@ -716,7 +759,12 @@ func Run(version string, showMain bool, link string) error {
 		}
 	}
 	h.watchTrayUsage()
+	// the bird shows requests in flight (traybusy.go), and follows
+	// Settings' choice of it at once
+	onTrayBusy = func() { go h.followTrayBusy() }
+	onTrayBusy()
 	h.startPanelKey(before)
+	h.startSkydive(before)
 	// Omarchy's bar shows magpie once: as its widget (Settings → Bar
 	// icon) or as the tray's item, not both
 	onBarIcon = h.setTrayInBar
@@ -849,6 +897,9 @@ func Run(version string, showMain bool, link string) error {
 	// GTK 3 with no font DPI set would lay every page out at a negative
 	// width (#1371); give it one before the first webview is made.
 	fontDPI()
+	// GTK, and so the pages' prefers-color-scheme, prefers the desktop's
+	// dark or light as the settings portal says (GNOME, KDE).
+	followDesktopScheme()
 	// the page to a browser too, where Settings says (apppage.go)
 	if ownPage {
 		startAppPage(h, gw)
@@ -905,12 +956,13 @@ func instanceID() string {
 }
 
 // flap plays trayFlap on the tray icon, a frame every 30ms as they were
-// drawn — the .9s of the header logo's flap — and ends on the still bird.
+// drawn — the .9s of the header logo's flap — and ends on the bird at
+// rest: still, or beating or held while requests are in flight
+// (restFrame).
 func (h *host) flap() {
 	if !h.flapping.CompareAndSwap(false, true) {
 		return
 	}
-	defer h.flapping.Store(false)
 	names, _ := fs.Glob(trayFlap, "trayflap/*.png")
 	for _, n := range names {
 		b, err := trayFlap.ReadFile(n)
@@ -920,11 +972,19 @@ func (h *host) flap() {
 		h.setBird(b)
 		time.Sleep(30 * time.Millisecond)
 	}
-	h.setBird(trayIcon)
+	// let go first, then read the pose: one changed meanwhile either saw
+	// the flap over and set itself, or is read here
+	h.flapping.Store(false)
+	h.birdMu.Lock()
+	defer h.birdMu.Unlock()
+	h.setBird(h.restFrame())
 }
 
 // setBird sets a frame of the bird: in the menu bar's image while it shows
-// the usage cards (trayImageFrame), else as the tray's icon.
+// the usage cards, else as the tray's icon. The Mac sets both itself
+// (trayImageFrame), each frame decoded once; Wails' SetTemplateIcon, which
+// decodes the PNG into a new image every time, is for the other systems
+// and before the Mac's item is up.
 func (h *host) setBird(b []byte) {
 	if !trayImageFrame(b) {
 		h.tray.SetTemplateIcon(b)
@@ -1012,6 +1072,24 @@ const uninstallView = "settings&tab=about&uninstall=1"
 // a restart to update comes back where it was asked for.
 var OpenView string
 
+// PlainOpen: magpie was opened with no arguments, as the Finder, the Dock,
+// the Start menu, a desktop entry or another app's updater opens it, not
+// by `magpie gui` (magpie's own restart with its window up), at login
+// (`magpie tray`) or for a view. Such an open shows the window unless
+// Show window when magpie opens is Off (plainOpenInTray).
+var PlainOpen bool
+
+// plainOpenInTray says whether this start, asked to show the window,
+// shows the tray icon alone instead: a plain open with Settings › General
+// › Advanced › Show window when magpie opens Off (settings.OpenInTray;
+// Alex on Discord, whose updater opens magpie again after each update).
+// A restart magpie made by itself (quiet) comes back as it was, and an
+// open for a tab or Uninstall shows it. Asked after runningAlready, so
+// opening magpie again while it runs still shows the running one's window.
+func plainOpenInTray(showMain, plain, quiet bool, s settings.Settings) bool {
+	return showMain && plain && !quiet && s.OpenInTray && OpenView == "" && !OpenUninstall
+}
+
 // Started is called once the app has started, by when Wails handles SIGINT
 // and SIGTERM itself (it starts listening as it runs, before the app is
 // said to have started); until then a signal is magpie's to handle.
@@ -1033,6 +1111,7 @@ func (h *host) leaveMenuBar() {
 		forgetTrayHiddenLater()
 		hideWebview(h.panel)
 		hideWebview(h.main)
+		h.leaveSkydive()
 		setDock(false, false)
 		// and its shortcut, for the new version to bind
 		go h.dropPanelKey()
@@ -1064,8 +1143,16 @@ func (h *host) togglePanelNow() {
 		return // being made or loaded, it is shown once its page has come
 	}
 	if _, again := h.panelWin(); again {
-		// made again, with its page to come: shown once it can be
-		h.whenLoaded(h.panel, h.togglePanel)
+		// made again, with its page to come: shown once it can be, unless
+		// the window was opened meanwhile: a double-click on Windows' icon
+		// (trayDoubleClicks), whose first click made the panel, opens the
+		// window, which the panel would then have covered
+		opens := h.mainOpens
+		h.whenLoaded(h.panel, func() {
+			if h.mainOpens == opens {
+				h.togglePanel()
+			}
+		})
 		return
 	}
 	if h.panel == nil {
@@ -1109,6 +1196,7 @@ func (h *host) togglePanelNow() {
 	h.tray.ToggleWindow()
 	if h.panel.IsVisible() {
 		h.tellPanelSide()
+		h.usedPanel() // made ahead from the next start on (panelAhead)
 	}
 }
 
@@ -1177,6 +1265,24 @@ func (h *host) hidePanel() {
 
 // trayMenuItems are the tray menu's lines, as layTrayMenu lays them out.
 type trayMenuItems struct{ open, pause, version, restart, quit *application.MenuItem }
+
+// labelTray puts l's words on the tray menu's items, each through its own
+// SetLabel, which changes the line the tray shows on every system. Never
+// with Menu.Update after it: on Windows and Linux that builds a menu of its
+// own for the items (a popup HMENU, a GMenu) and points each item at it,
+// while the tray keeps showing the one it built at SetMenu (a Win32 popup,
+// a dbusmenu). The first relabel still reached the tray, as it was set
+// before the Update; every one after went to the menu nobody shows, so
+// after a pause and a resume the item still said Resume Gateway, and Pause
+// Gateway never came back (ZacLille on X, Windows). The Mac's Update
+// rebuilt the tray's own NSMenu, so it alone was spared.
+func labelTray(it trayMenuItems, l trayLabels) {
+	it.open.SetLabel(l.open)
+	it.pause.SetLabel(l.pause)
+	it.version.SetLabel(l.version)
+	it.restart.SetLabel(l.restart)
+	it.quit.SetLabel(l.quit)
+}
 
 // layTrayMenu lays out the tray menu in l's words: open, pause, then the
 // version with its restart, then quit. Quit is a group of its own: right

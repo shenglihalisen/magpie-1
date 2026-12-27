@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -78,16 +79,17 @@ type callFile struct {
 	// readSize is the size of the file being read (prepareCalls), for
 	// growCalls
 	readSize int64
-	// bigFrame: read from a frame of more than framePatches (loadCalls)
-	bigFrame bool
-	Size     int64
-	Mod      int64  // unix nanoseconds
-	Off      int64  // after the last whole line read
-	Head     digest // of the prefix, to tell one replaced from one grown
-	HeadSize int
-	Path     string
-	Calls    []Call
-	Agent    string
+	// oldFrames: read from a frame an older magpie wrote, of more than
+	// framePatches or in gob, from a shard of its own (loadCalls)
+	oldFrames bool
+	Size      int64
+	Mod       int64  // unix nanoseconds
+	Off       int64  // after the last whole line read
+	Head      digest // of the prefix, to tell one replaced from one grown
+	HeadSize  int
+	Path      string
+	Calls     []Call
+	Agent     string
 	// where the line being handled begins and ends, and where the last reply's did
 	At, End, AsstEnd int64
 	Strs             map[string]string
@@ -268,43 +270,179 @@ func callsFor(since time.Time, session, agent string) []Call {
 		}
 		return files[i].path < files[j].path
 	})
-	seen := map[string]bool{}
 	capacity := 0
-	callsMu.Lock()
-	for _, f := range files {
-		if since.IsZero() || !f.mod.Before(modOf(since)) {
+	var keep []bool
+	if !since.IsZero() {
+		keep = make([]bool, len(files))
+		sinceNano := since.UnixNano()
+		changedSince := since.Add(-lateLineLeast) // see lateLine
+		mu.Lock()
+		for i, f := range files {
+			if st := cache[f.path]; st != nil && st.Size == f.size && st.Mod == f.mod.UnixNano() && !st.Last.IsZero() && !st.Last.Before(since) {
+				keep[i] = true
+			}
+		}
+		mu.Unlock()
+		for i := range files {
+			if t := lateLineOf(&files[i]); !t.IsZero() && !t.Before(since) {
+				keep[i] = true
+			}
+		}
+		callsMu.Lock()
+		for i, f := range files {
+			mayHave := false
+			if m, ok := callMeta[f.path]; ok {
+				if m.size == f.size && m.mod == f.mod.UnixNano() {
+					mayHave = m.latest != 0 && m.latest >= sinceNano
+				} else {
+					mayHave = true // file changed since last call read
+				}
+			} else {
+				mayHave = keep[i] || !f.changedTime().Before(changedSince)
+			}
+			keep[i] = mayHave
+			if mayHave {
+				capacity += callCounts[f.path]
+			}
+		}
+		callsMu.Unlock()
+	} else {
+		callsMu.Lock()
+		for _, f := range files {
 			capacity += callCounts[f.path]
 		}
+		callsMu.Unlock()
 	}
-	callsMu.Unlock()
 	if session != "" {
 		capacity = 0
 	}
 	out := make([]Call, 0, capacity)
+	seen := newMsgCalls()
 	cindy := cindyRoots()
-	for _, f := range files {
-		if !since.IsZero() && f.mod.Before(modOf(since)) {
+	for i, f := range files {
+		if !since.IsZero() && !keep[i] {
 			continue
 		}
-		st := readCalls(f)
 		ran := cindyRan(cindy, f.agent, f.path)
-		for _, c := range st.Calls {
+		// a file read before and unchanged since that the cache no longer
+		// holds is read from its shard straight into out, and kept as
+		// before: an open Usage page's look over all of a long history
+		// read each of its ~11k files into calls of its own, with an
+		// index of its messages, and kept it in place of another
+		// (callCache holds 64), every few seconds
+		from := len(out)
+		read, ok := out, false
+		if session == "" {
+			read, ok = scanKeptCalls(f, out)
+		}
+		if !ok {
+			read = append(out, readCalls(f).Calls...)
+		}
+		out = read[:from]
+		for _, c := range read[from:] {
 			if ran {
 				c.Agent = "cindy"
 			}
-			if c.Msg != "" {
-				if seen[c.Msg] {
-					continue
-				}
-				seen[c.Msg] = true
+			if c.Msg != "" && seen.seen(&c) {
+				continue
 			}
 			if (since.IsZero() || !c.Time.Before(since)) && (session == "" || c.Session == session) {
 				out = append(out, c)
 			}
 		}
+		clear(read[len(out):]) // the strings of calls left out
 	}
 	sortCalls(out)
 	return out
+}
+
+// scanKeptCalls appends f's calls to out from its shard when the cache
+// does not hold f, f is unchanged since its calls were last read, and the
+// shard is this magpie's, as readCalls would have read them; ok is false
+// otherwise, and out is as it was.
+func scanKeptCalls(f file, out []Call) (_ []Call, ok bool) {
+	lock := callLock(f.path)
+	lock.Lock()
+	defer lock.Unlock()
+	callsMu.Lock()
+	_, held := callCache[f.path]
+	m, read := callMeta[f.path]
+	callsMu.Unlock()
+	if held || !read || m.size != f.size || m.mod != f.mod.UnixNano() {
+		return out, false
+	}
+	st, old := decodeCallFrames(f, false, out[len(out):], false)
+	if st == nil || old || st.Size != f.size || st.Mod != f.mod.UnixNano() {
+		if st != nil {
+			clear(st.Calls)
+		}
+		return out, false
+	}
+	if len(st.Calls) > 0 && cap(out) > len(out) && &out[:len(out)+1][len(out)] == &st.Calls[0] {
+		return out[:len(out)+len(st.Calls)], true
+	}
+	return append(out, st.Calls...), true
+}
+
+// msgCalls are the calls seen, by their Claude message id, with the
+// request ids each one's calls had. A call is one of them as claudeCall
+// tells within a file: a copy in a resumed session is one call, and two
+// requests that share a message id are two (ManTouMT, #9382). A call
+// without a request id is the message's one call, unless its calls had
+// two request ids and none was without; one with is the call of the same
+// id, or of none when the message had only that.
+//
+// first holds each message's first request id and more the others, for
+// the few messages that have more: a slot of first is a key and an id,
+// where one holding both and a slice was 56 bytes, and a Month page's
+// first read keeps one for every call of the month (~76MB of its peak on
+// a test Mac's history).
+type msgCalls struct {
+	first map[string]string
+	more  map[string][]string
+}
+
+func newMsgCalls() msgCalls {
+	return msgCalls{first: map[string]string{}, more: map[string][]string{}}
+}
+
+// lookup is c's message's first request id and its others, and whether
+// s holds the message.
+func (s msgCalls) lookup(c *Call) (first string, more []string, ok bool) {
+	if first, ok = s.first[c.Msg]; ok && len(s.more) > 0 {
+		more = s.more[c.Msg]
+	}
+	return first, more, ok
+}
+
+func (s msgCalls) has(c *Call) bool {
+	first, more, ok := s.lookup(c)
+	switch {
+	case !ok:
+		return false
+	case c.RequestID == "":
+		return len(more) == 0 || first == "" || slices.Contains(more, "")
+	}
+	return first == c.RequestID || slices.Contains(more, c.RequestID) || len(more) == 0 && first == ""
+}
+
+// seen says whether c is one of s, and adds it when it is not. A copy
+// without a request id that is followed by one with takes its id, as
+// claudeCall's does.
+func (s msgCalls) seen(c *Call) bool {
+	first, more, ok := s.lookup(c)
+	if !s.has(c) {
+		if ok {
+			s.more[c.Msg] = append(more, c.RequestID)
+		} else {
+			s.first[c.Msg] = c.RequestID
+		}
+		return false
+	}
+	if c.RequestID != "" && len(more) == 0 && first == "" {
+		s.first[c.Msg] = c.RequestID
+	}
+	return true
 }
 
 // callFiles are the session files that hold calls: Claude Code's, Cowork's
@@ -351,9 +489,10 @@ func callSourcesWith(codex []file) []file { return callSourcesInto(nil, codex) }
 func callSourcesInto(out []file, codex []file) []file {
 	lists := append(callFileLists(codex), openCodeCallFiles(), zcodeCallFiles(), dshCallFiles(),
 		minimaxCallFiles(), kimiCallFiles(), wslFiles("kimi"), piCallFiles(), codebuddyCallFiles(), workbuddyAIFiles(),
-		agyCallFiles(),                               // #2097
-		antigravityCallFiles(),                       // #2190
-		wslFiles("antigravity"), wslCallFiles("agy"), // @guyng35955 on X
+		agyCallFiles(),         // #2097
+		antigravityCallFiles(), // #2190
+		// @guyng35955 on X, and uk.jent on Discord: OpenCode's
+		wslFiles("antigravity"), wslCallFiles("agy", "opencode"),
 		devinCallFiles(),                      // aohan0905 on X
 		droidFiles(),                          // _meouwu on X: its settings' totals (calls_droid.go)
 		workbuddyCallFiles(), grokCallFiles(), // #4423
@@ -471,6 +610,7 @@ func (st *callFile) cloneState() *callFile {
 	}
 	if st.Pi != nil {
 		p := *st.Pi
+		p.gateway = nil // read again for the next read (piCarry)
 		c.Pi = &p
 	}
 	if st.Dsh != nil {
@@ -497,16 +637,16 @@ func (st *callFile) cloneState() *callFile {
 // begun to answer. Its head is enough.
 func cxAnswerItem(b []byte) bool {
 	h := b[:min(len(b), 1024)]
-	if typeAfter(h, cxType) != "response_item" {
+	if string(typeAfterBytes(h, cxType)) != "response_item" {
 		return false
 	}
-	switch typeAfter(h, cxPayload) {
+	switch string(typeAfterBytes(h, cxPayload)) {
 	// magpie_reasoning: a reasoning item of magpie's, written so as Codex let
 	// magpie go (PortCodexRolloutsLeft)
 	case "reasoning", "magpie_reasoning", "function_call", "custom_tool_call", "web_search_call", "local_shell_call", "tool_search_call", "image_generation_call":
 		return true
 	case "message":
-		return typeAfter(h, cxRole) == "assistant"
+		return string(typeAfterBytes(h, cxRole)) == "assistant"
 	}
 	return false
 }
@@ -521,7 +661,7 @@ func callHead(st *callFile, b []byte) bool {
 		codexCallLine(st, b)
 		return false
 	}
-	compacted := typeAfter(b[:min(len(b), 1024)], cxType) == "compacted"
+	compacted := string(typeAfterBytes(b[:min(len(b), 1024)], cxType)) == "compacted"
 	m := cxMarksOf(b)
 	if !compacted && m&cxInput != 0 {
 		codexCallLine(st, b)
@@ -608,27 +748,23 @@ func cxMarksOf(b []byte) (m cxMarks) {
 }
 
 // sessionOfPath is the session a Claude Code file belongs to by its name:
-// <id>.jsonl, <id>/subagents/<agent>.jsonl, or a workflow's
-// <id>/subagents/workflows/<run>/<agent>.jsonl.
+// <id>.jsonl, or a subagent's file at any depth in <id>/subagents/, as a
+// workflow's <id>/subagents/workflows/<run>/<agent>.jsonl.
 func sessionOfPath(p string) string {
-	d := filepath.Dir(p)
-	if w := filepath.Dir(d); filepath.Base(w) == "workflows" && filepath.Base(filepath.Dir(w)) == "subagents" {
-		return filepath.Base(filepath.Dir(filepath.Dir(w)))
-	}
-	if filepath.Base(d) == "subagents" {
-		return filepath.Base(filepath.Dir(d))
+	if sid, ok := ccSubagentSession(p); ok {
+		return sid
 	}
 	return strings.TrimSuffix(filepath.Base(p), ".jsonl")
 }
 
 // SubagentOf is the subagent a Claude Code file is the conversation of, by
-// its name: <agent> of <id>/subagents/agent-<agent>.jsonl or a workflow's
-// <id>/subagents/workflows/<run>/agent-<agent>.jsonl — the agentId its
-// lines carry, and the x-claude-code-agent-id Claude Code sends the
-// gateway for it. "" for a session's own file, and any other agent's.
+// its name: <agent> of <id>/subagents/agent-<agent>.jsonl, at any depth in
+// subagents/ (a workflow's <id>/subagents/workflows/<run>/agent-<agent>.jsonl)
+// — the agentId its lines carry, and the x-claude-code-agent-id Claude Code
+// sends the gateway for it. "" for a session's own file, and any other
+// agent's.
 func SubagentOf(p string) string {
-	d := filepath.Dir(p)
-	if filepath.Base(d) != "subagents" && (filepath.Base(filepath.Dir(d)) != "workflows" || filepath.Base(filepath.Dir(filepath.Dir(d))) != "subagents") {
+	if _, ok := ccSubagentSession(p); !ok {
 		return ""
 	}
 	name := strings.TrimSuffix(filepath.Base(p), ".jsonl")
@@ -823,7 +959,193 @@ func ccReplyHead(b []byte) bool {
 // content is found without gjson.GetBytes's copy of it: a first start's
 // read of a 21 GB history made 82 MB of those lines and 27 MB of copies
 // of their content, which nothing kept (#2278).
+func scanClaudeCall(b []byte, l *ccCall) bool {
+	i := skipCCSpace(b, 0)
+	if i >= len(b) || b[i] != '{' {
+		return false
+	}
+	i = skipCCSpace(b, i+1)
+	if i < len(b) && b[i] == '}' {
+		return skipCCSpace(b, i+1) == len(b)
+	}
+	seenMsg := false
+	for {
+		key, next, ok := scanPlainJSONKey(b, i)
+		if !ok {
+			return false
+		}
+		i = skipCCSpace(b, next)
+		if i >= len(b) || b[i] != ':' {
+			return false
+		}
+		i = skipCCSpace(b, i+1)
+		switch string(key) {
+		case "uuid":
+			i, ok = parseStrictJSONString(b, i, false, &l.UUID)
+		case "type":
+			i, ok = parseStrictJSONString(b, i, false, &l.Type)
+		case "timestamp":
+			i, ok = parseStrictJSONString(b, i, false, &l.Time)
+		case "sessionId":
+			i, ok = parseStrictJSONString(b, i, true, (*string)(&l.SessionID))
+		case "requestId":
+			i, ok = parseStrictJSONString(b, i, true, (*string)(&l.RequestID))
+		case "cwd":
+			i, ok = parseStrictJSONString(b, i, true, (*string)(&l.Cwd))
+		case "entrypoint":
+			i, ok = parseStrictJSONString(b, i, true, (*string)(&l.Entrypoint))
+		case "error":
+			i, ok = parseStrictJSONString(b, i, true, (*string)(&l.Error))
+		case "effort":
+			i, ok = parseStrictJSONString(b, i, true, (*string)(&l.Effort))
+		case "perTurnEffort":
+			i, ok = parseStrictJSONString(b, i, true, (*string)(&l.PerTurn))
+		case "isApiErrorMessage":
+			switch {
+			case i+4 <= len(b) && string(b[i:i+4]) == "true":
+				l.APIError = true
+				i += 4
+			case i+5 <= len(b) && string(b[i:i+5]) == "false":
+				l.APIError = false
+				i += 5
+			case i+4 <= len(b) && string(b[i:i+4]) == "null":
+				i += 4
+			default:
+				return false
+			}
+		case "message":
+			if seenMsg || i >= len(b) {
+				return false
+			}
+			seenMsg = true
+			if b[i] == 'n' {
+				if i+4 > len(b) || string(b[i:i+4]) != "null" {
+					return false
+				}
+				i += 4
+				break
+			}
+			if b[i] != '{' {
+				return false
+			}
+			i = skipCCSpace(b, i+1)
+			if i < len(b) && b[i] == '}' {
+				i++
+				break
+			}
+			seenUsage := false
+			for {
+				mk, mn, mok := scanPlainJSONKey(b, i)
+				if !mok {
+					return false
+				}
+				i = skipCCSpace(b, mn)
+				if i >= len(b) || b[i] != ':' {
+					return false
+				}
+				i = skipCCSpace(b, i+1)
+				switch string(mk) {
+				case "id":
+					i, mok = parseStrictJSONString(b, i, false, &l.Message.ID)
+				case "model":
+					i, mok = parseStrictJSONString(b, i, false, &l.Message.Model)
+				case "content":
+					i, mok = skipCCValue(b, i)
+				case "usage":
+					if seenUsage || i >= len(b) {
+						return false
+					}
+					seenUsage = true
+					if b[i] == 'n' {
+						if i+4 > len(b) || string(b[i:i+4]) != "null" {
+							return false
+						}
+						i += 4
+						l.Message.Usage = nil
+						break
+					}
+					if b[i] != '{' {
+						return false
+					}
+					uEnd, uok := skipCCValue(b, i)
+					if !uok {
+						return false
+					}
+					uf, cr, pok := ccUsageParse(b[i:uEnd], true)
+					if !pok {
+						return false
+					}
+					l.Message.Usage = &struct {
+						Input      int              `json:"input_tokens"`
+						Output     int              `json:"output_tokens"`
+						CacheRead  int              `json:"cache_read_input_tokens"`
+						CacheWrite int              `json:"cache_creation_input_tokens"`
+						Creation   *ccCacheCreation `json:"cache_creation"`
+						Credits    ccNum            `json:"credits"`
+					}{
+						Input:      uf.Input,
+						Output:     uf.Output,
+						CacheRead:  uf.CacheRead,
+						CacheWrite: uf.CacheWrite,
+						Creation:   uf.Creation,
+						Credits:    cr,
+					}
+					i = uEnd
+				default:
+					if eqFoldASCIIStr(mk, "id") || eqFoldASCIIStr(mk, "model") || eqFoldASCIIStr(mk, "usage") || eqFoldASCIIStr(mk, "content") {
+						return false
+					}
+					i, mok = skipStrictJSONVal(b, i, 2)
+				}
+				if !mok {
+					return false
+				}
+				i = skipCCSpace(b, i)
+				if i >= len(b) {
+					return false
+				}
+				if b[i] == ',' {
+					i = skipCCSpace(b, i+1)
+					continue
+				}
+				if b[i] == '}' {
+					i++
+					break
+				}
+				return false
+			}
+		default:
+			if eqFoldASCIIStr(key, "uuid") || eqFoldASCIIStr(key, "type") || eqFoldASCIIStr(key, "timestamp") ||
+				eqFoldASCIIStr(key, "sessionId") || eqFoldASCIIStr(key, "requestId") || eqFoldASCIIStr(key, "cwd") ||
+				eqFoldASCIIStr(key, "entrypoint") || eqFoldASCIIStr(key, "isApiErrorMessage") || eqFoldASCIIStr(key, "error") ||
+				eqFoldASCIIStr(key, "effort") || eqFoldASCIIStr(key, "perTurnEffort") || eqFoldASCIIStr(key, "message") {
+				return false
+			}
+			i, ok = skipStrictJSONVal(b, i, 1)
+		}
+		if !ok {
+			return false
+		}
+		i = skipCCSpace(b, i)
+		if i >= len(b) {
+			return false
+		}
+		if b[i] == ',' {
+			i = skipCCSpace(b, i+1)
+			continue
+		}
+		if b[i] == '}' {
+			return skipCCSpace(b, i+1) == len(b)
+		}
+		return false
+	}
+}
+
 func ccDecode(b []byte, l *ccCall) error {
+	if scanClaudeCall(b, l) {
+		return nil
+	}
+	*l = ccCall{}
 	_, err := ccDecodeLess(b, l)
 	return err
 }
@@ -909,7 +1231,7 @@ func claudeCall(st *callFile, b []byte, l *ccCall) {
 	defer st.Claude.finish(m)
 	// Materialized rows already carry the last known usage beyond the recent
 	// replay window. Reuse the original row lookup when that history expires.
-	if m.Call < 0 && l.Message.ID != "" && len(st.Claude.Messages[m.key]) == 1 {
+	if m.Call < 0 && l.Message.ID != "" && st.Claude.Messages[m.key] == m && m.branch == nil {
 		if i, ok := st.Msgs[l.Message.ID]; ok {
 			old := st.Calls[i]
 			if m.Request == "" || old.RequestID == "" || m.Request == old.RequestID {
@@ -934,12 +1256,9 @@ func claudeCall(st *callFile, b []byte, l *ccCall) {
 			blockID = fmt.Sprintf("content:%x", sha256.Sum256(content.Message.Content))
 		}
 	}
-	newBlock := !m.Blocks[blockID]
-	if blockID != "" {
-		if m.Blocks == nil {
-			m.Blocks = map[string]bool{}
-		}
-		m.Blocks[blockID] = true
+	newBlock := !slices.Contains(m.Blocks, blockID)
+	if newBlock {
+		m.Blocks = append(m.Blocks, blockID)
 	}
 	// it was asked when the last user line or, with none since, the last reply ended
 	asked, seen := st.LastUser, false
@@ -1114,7 +1433,7 @@ func codexCallLine(st *callFile, b []byte) {
 		return
 	}
 	// what the model is given: the prompt, a tool's output
-	compacted := typeAfter(b[:min(len(b), 1024)], cxType) == "compacted"
+	compacted := string(typeAfterBytes(b[:min(len(b), 1024)], cxType)) == "compacted"
 	if compacted {
 		st.codexChanged(r.Usage.compacted(tsAt(b, false), r.Model, cxCompactionIn(b)))
 		return
@@ -1346,7 +1665,12 @@ func (st *callFile) codexCompact(i int) {
 	}
 }
 
-func hashHead(head string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(head))) }
+func hashHead(head string) string {
+	sum := sha256.Sum256([]byte(head))
+	var b [2 * sha256.Size]byte
+	hex.Encode(b[:], sum[:])
+	return string(b[:])
+}
 func sameHead(head string, hash digest, size int) bool {
 	return size >= 0 && len(head) >= size && headDigest(head[:size]) == hash
 }
@@ -1392,25 +1716,19 @@ type CallSource struct {
 	Path, Key, Agent string
 	Size             int64
 	Modified         time.Time
+	// Changed is NTFS ChangeTime when Windows left Modified behind it,
+	// else zero (meaning Modified stands).
+	Changed time.Time
+	// Latest is the latest timestamp already parsed from this file at
+	// (Size, Modified) in sessions' cache, or zero if unknown. With no
+	// parses in memory it is known for the files whose last line is a second
+	// or more after Modified, those Modified alone would hide.
+	Latest time.Time
 	// WSL is the distro the file is in, "" for this computer's
 	WSL string
 }
 
 func CallSources() []CallSource { return callSourcesOf(callSources()) }
-
-// CallSourcesAndCodexIdentities is CallSources and CodexIdentities from one
-// walk of the Codex folders. The Requests page asks for both on every
-// rebuild, and the walk lstat()s each rollout: twice over 12k rollouts was
-// ~150ms of each rebuild.
-func CallSourcesAndCodexIdentities() ([]CallSource, map[string]CodexIdentity) {
-	codex := codexFiles()
-	// the listing is let go once its sources are taken: made new on each
-	// Requests and effort ask, it was ~100 MB of a minute of polls (#2278)
-	fs := callSourcesInto(listingBuf(), codex)
-	sources := callSourcesOf(fs)
-	putListingBuf(fs)
-	return sources, codexIdentitiesOf(codex)
-}
 
 // listingBufs are listings a read takes and lets go of before it ends,
 // kept on a shelf: a sync.Pool, emptied by the collections a poll makes
@@ -1433,11 +1751,53 @@ func callSourcesOf(fs []file) []CallSource {
 	pruneCalls(fs)
 	dropRelisted(fs)      // a kept call read from a live file again counts there only
 	kept := keptSources() // the calls of files no longer there (kept_calls.go)
-	out := make([]CallSource, 0, len(fs)+len(kept))
-	for _, f := range fs {
-		out = append(out, CallSource{f.path, f.key, f.agent, f.size, f.mod.Time(), f.m().wsl})
-	}
+	out := make([]CallSource, len(fs), len(fs)+len(kept))
+	fillCallSources(out, fs)
 	return append(out, kept...)
+}
+
+// fillCallSources makes out the sources of fs, one for one.
+func fillCallSources(out []CallSource, fs []file) {
+	for i, f := range fs {
+		var changed time.Time
+		if f.changedDelta != 0 {
+			changed = f.changedTime()
+		}
+		out[i] = CallSource{
+			Path:     f.path,
+			Key:      f.key,
+			Agent:    f.agent,
+			Size:     f.size,
+			Modified: f.mod.Time(),
+			Changed:  changed,
+			WSL:      f.m().wsl,
+		}
+	}
+	// Populate Latest from in-memory parses matching (Size, Modified), and
+	// from what is noted of files with a line after their ModTime, so
+	// callers pruning by since never skip a file whose ModTime lagged behind
+	// its parsed events. Locks are taken separately, never nested.
+	mu.Lock()
+	for i, f := range fs {
+		if st := cache[f.path]; st != nil && st.Size == f.size && st.Mod == f.mod.UnixNano() && !st.Last.IsZero() {
+			out[i].Latest = st.Last
+		}
+	}
+	mu.Unlock()
+	for i := range fs {
+		if out[i].Latest.IsZero() {
+			out[i].Latest = lateLineOf(&fs[i])
+		}
+	}
+	callsMu.Lock()
+	for i, f := range fs {
+		if m, ok := callMeta[f.path]; ok && m.size == f.size && m.mod == f.mod.UnixNano() && m.latest != 0 {
+			if t := time.Unix(0, m.latest); t.After(out[i].Latest) {
+				out[i].Latest = t
+			}
+		}
+	}
+	callsMu.Unlock()
 }
 
 // ReadCallSource returns immutable calls for one source. Independent files can
@@ -1449,26 +1809,32 @@ func ReadCallSource(s CallSource) []Call {
 	if isKeptPath(s.Path) {
 		return readKeptSource(s)
 	}
-	st := readCalls(file{path: s.Path, key: s.Key, agent: s.Agent, size: s.Size, mod: modOf(s.Modified)})
+	st := readCallsFor(file{path: s.Path, key: s.Key, agent: s.Agent, size: s.Size, mod: modOf(s.Modified)}, true)
 	// Requests retains its own compact snapshot. Keeping the expanded parser's
 	// calls as well doubles residency, especially for long active sessions. The
 	// append-frame shard still carries the continuation for the next read.
+	letGoCalls(s.Path, st)
+	return cindyCalls(cindyRoots(), s.Agent, s.Path, st.Calls)
+}
+
+// letGoCalls takes a file's calls, as st read them, out of the row cache,
+// keeping only the continuation the next read goes on from.
+func letGoCalls(path string, st *callFile) {
 	callsMu.Lock()
+	defer callsMu.Unlock()
 	keepCallContinuation(st)
 	// Index eviction can replace the cached snapshot with a shallow copy.
 	// Release its rows too, but never evict a newer parse from another reader.
-	cached := callCache[s.Path]
+	cached := callCache[path]
 	if cached != nil && cached.Size == st.Size && cached.Mod == st.Mod && cached.Off == st.Off && cached.ContentHash == st.ContentHash {
-		delete(callCache, s.Path)
+		delete(callCache, path)
 		for i, p := range callOrder {
-			if p == s.Path {
+			if p == path {
 				callOrder = append(callOrder[:i], callOrder[i+1:]...)
 				break
 			}
 		}
 	}
-	callsMu.Unlock()
-	return cindyCalls(cindyRoots(), s.Agent, s.Path, st.Calls)
 }
 
 // desktopEntrypoint is a Claude Code transcript's entrypoint when Claude

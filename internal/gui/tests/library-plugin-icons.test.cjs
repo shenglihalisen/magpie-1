@@ -2,6 +2,7 @@
 // an explicit Library picture wins and an ordinary server keeps its glyph
 // Actual DOM and image requests, including an MCP-only mutation response,
 // in both engines and all five languages, with every request intercepted
+// The MCP tab opens on its servers' part (the Library's tabs are in parts).
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -72,7 +73,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const st = { on: [], posts: [], images: [], external: [] }, errors = [];
       const context = await browser.newContext({ viewport: { width: 980, height: 900 }, reducedMotion: "reduce" });
       subtest.after(() => context.close());
-      await context.addInitScript(() => localStorage.setItem("magpie.libTab", "mcp"));
+      await context.addInitScript(() => { localStorage.setItem("magpie.libTab", "mcp"); localStorage.setItem("magpie.mcpPart", "servers"); });
       const page = await context.newPage();
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000);
@@ -90,7 +91,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         }, name);
         assert.equal(await item.locator(".lib-logo img").count(), 1, `${name}: the row lost its picture`);
         const image = item.locator(".lib-logo img");
-        assert.equal(await image.getAttribute("src"), src);
+        assert.equal(await image.evaluate((i) => i.src.slice(location.origin.length)), src);
         assert.equal(await image.evaluate((i) => i.naturalWidth), 1, `${name}: the picture did not load`);
       };
       await loaded("inherited", "/api/icons/" + cached);

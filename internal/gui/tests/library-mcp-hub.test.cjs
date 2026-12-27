@@ -24,7 +24,8 @@
 // Tools on demand is on; with every tool whole it isn't offered. In every
 // language, both engines, a wide window in the app
 // and a narrow one in a browser: no sideways scroll, and the switch beside
-// its text.
+// its text. The router is the MCP tab's first part, the one it opens on,
+// and the servers are a part of their own.
 // No backend: the API is faked here.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
@@ -32,6 +33,7 @@ const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
 const { strings } = require("./strings.cjs");
+const { recordNavigationErrors } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const HOME = "/Users/mg";
@@ -174,7 +176,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
         page.setDefaultNavigationTimeout(60000);
-        page.on("pageerror", (e) => errors.push(e.message));
+        recordNavigationErrors(page, engine, errors);
         await page.route("**/*", server(lang, st));
         await page.goto("http://magpie.test/");
         await page.locator('button[data-view="library"]').click();
@@ -190,13 +192,17 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await sw.getAttribute("role"), "switch");
         assert.equal(await sw.getAttribute("aria-checked"), "false");
         assert.equal(await v.locator(".lib-hub-why").count(), 0);
-        // at the top: over the servers and Add server, not among them
-        const above = await page.evaluate(() => {
-          const rows = [...document.querySelectorAll("#view-library .lib-server, #view-library .after-list")];
-          const hub = document.querySelector("#view-library .lib-hub");
-          return rows.length > 1 && rows.every((r) => hub.getBoundingClientRect().bottom <= r.getBoundingClientRect().top);
-        });
-        assert.ok(above, "the hub's row isn't above the servers");
+        // the tab's first part, the one it opens on: not among the
+        // servers and Add server, which are a part of their own
+        const seg = (k) => v.locator(`.lib-mcpparts .opt[data-seg="${k}"]`);
+        assert.deepEqual(await v.locator(".lib-mcpparts .opt").evaluateAll((os) => os.map((o) => o.dataset.seg)).then((x) => x.slice(0, 2)), ["router", "servers"]);
+        assert.equal(await seg("router").getAttribute("aria-pressed"), "true");
+        assert.equal(await v.locator(".lib-server, .after-list").count(), 0, "the servers are among the router's part");
+        await seg("servers").click();
+        await page.waitForFunction(() => document.querySelectorAll("#view-library .lib-server").length > 1 && document.querySelector("#view-library .after-list"));
+        assert.equal(await v.locator(".lib-hub").count(), 0, "the hub's row is among the servers");
+        await seg("router").click();
+        await hub.waitFor();
         assert.deepEqual(await sideways(page), [], "sideways scroll, off");
         { const c = await crowded(page); assert.ok(c.n > 2, "the body is measured"); assert.deepEqual(c.out, [], "cards apart, off"); }
 
@@ -433,8 +439,8 @@ test("router entry conflicts block the affected server chip", async (t) => {
             page.setDefaultTimeout(5000);
             page.setDefaultNavigationTimeout(60000);
             const pageErrors = [];
-            page.on("pageerror", (error) => pageErrors.push(error.message));
-            await page.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "mcp"); } catch {} });
+            recordNavigationErrors(page, engine, pageErrors);
+            await page.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "mcp"); localStorage.setItem("magpie.mcpPart", "servers"); } catch {} });
             await page.route("**/*", server(lang, st));
             await page.goto("http://magpie.test/");
             await page.locator('button[data-view="library"]').click();
@@ -489,8 +495,8 @@ test("Claude Science takes commands only", async (t) => {
             page.setDefaultTimeout(5000);
             page.setDefaultNavigationTimeout(60000);
             const errors = [];
-            page.on("pageerror", (e) => errors.push(e.message));
-            await page.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "mcp"); } catch {} });
+            recordNavigationErrors(page, engine, errors);
+            await page.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "mcp"); localStorage.setItem("magpie.mcpPart", "servers"); } catch {} });
             await page.route("**/*", server(lang, st));
             await page.goto("http://magpie.test/");
             await page.locator('button[data-view="library"]').click();
@@ -512,7 +518,8 @@ test("Claude Science takes commands only", async (t) => {
             assert.deepEqual(st.sent, []);
             assert.deepEqual(await sideways(page), [], "sideways scroll, off");
 
-            // the router on: named with why, kept in the sheet
+            // the router on, in its part: named with why, kept in the sheet
+            await v.locator('.lib-mcpparts .opt[data-seg="router"]').click();
             await v.locator(".lib-hub .lib-switch").click();
             await page.waitForFunction(() => document.querySelector("#view-library .lib-hub .lib-switch")?.getAttribute("aria-checked") === "true");
             const why = v.locator('.lib-hub-why[data-why="commands"]');

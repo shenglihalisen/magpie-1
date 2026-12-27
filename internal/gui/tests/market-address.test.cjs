@@ -6,6 +6,7 @@
 // the address says: the repository's name, an endpoint's URL. A search that
 // isn't an address is as it was. In English and Chinese. No backend: the API
 // is faked here.
+// The MCP tab opens on its Discover part (the Library's tabs are in parts).
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -51,7 +52,7 @@ function serve(lang, asked) {
 
 const words = {
   en: { add: "＋ Add it yourself…", byName: "None of these is at", none: "Nothing listed is at", nothing: "Nothing matches “zzz”.", cancel: "Cancel" },
-  zh: { add: "＋ 自己添加…", byName: "以下都不在", none: "没有列出位于", nothing: "没有与“zzz”匹配的结果。", cancel: "取消" },
+  zh: { add: "＋ 自己添加…", byName: "以下都不在", none: "没有列出位于", nothing: "没有与「zzz」匹配的结果。", cancel: "取消" },
 };
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
@@ -65,7 +66,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const errors = [], asked = [];
       page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", serve(lang, asked));
-      await page.addInitScript(() => { localStorage.setItem("magpie.libTab", "mcp"); });
+      await page.addInitScript(() => { localStorage.setItem("magpie.libTab", "mcp"); localStorage.setItem("magpie.mcpPart", "discover"); });
       t.after(() => browser.close());
       await page.goto("http://magpie.test/?view=library");
       const view = page.locator("#view-library");

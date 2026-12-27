@@ -2,7 +2,6 @@ package cli
 
 import (
 	"encoding/json"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/sessions"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 	stats "github.com/yetone/magpie/internal/usage"
 )
 
@@ -47,7 +47,7 @@ const sessionReadsUsage = "usage: magpie sessions read [on|off all|<agent>...]"
 const notAskedLine = "magpie reads no agent's session history until you allow it: magpie sessions read on all (or on <agent>…), or the Sessions page"
 
 // sessionReadsTo: `magpie sessions read` — which agents' session history
-// magpie may read, as the Sessions page's consent and Settings › Privacy
+// magpie may read, as the Sessions page's consent and Settings › Privacy & Security
 // set it; `read on|off all|<agent>…` changes it. "all" is every agent,
 // those found later too.
 func sessionReadsTo(w io.Writer, args []string) error {

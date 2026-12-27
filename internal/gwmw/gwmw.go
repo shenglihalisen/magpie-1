@@ -132,11 +132,20 @@ type Masker interface {
 // placeholder, what was done with it (Action: "" masked, "warn" sent as
 // written, "block" masked and the request to be held back), and as much
 // of it as may be kept where it may not (Head, its first character or a
-// key's prefix, and Len, how many it has).
+// key's prefix, and Len, how many it has). Image says it was found in the
+// text of an image the request carries, where masked means covered with
+// its placeholder drawn in the box (put back in the answer as in text); an
+// image whose text couldn't be read is a hit of its own, Action Unread
+// and Kind "IMAGE", sent as written with nothing found in it.
 type Hit struct {
 	Kind, By, Placeholder, Action, Head string
 	Len                                 int
+	Image                               bool
 }
+
+// Unread is a Hit's Action for an image sent as written because its text
+// couldn't be read: nothing in it was looked for.
+const Unread = "unread"
 
 // Blocks says hits have a value the user asked to hold a request back
 // for.
@@ -288,7 +297,7 @@ func ForgetRefreshForTest() {
 
 // ErrUnmasked is the error a request gets when masking is wanted and
 // nothing can mask it.
-var ErrUnmasked = fmt.Errorf("masking is on in magpie's Settings › Privacy, but the Masking built-in isn't serving it, so nothing was sent; turn it on in Plugins › Built-in")
+var ErrUnmasked = fmt.Errorf("masking is on in magpie's Settings › Privacy & Security, but the Masking built-in isn't serving it, so nothing was sent; turn it on in Plugins › Built-in")
 
 // Served is the masker that serves now. With none, one refresh is asked
 // (at most once a second, never from inside one) and it is looked for

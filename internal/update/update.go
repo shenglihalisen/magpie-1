@@ -21,6 +21,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -420,18 +421,24 @@ func Stage(ctx context.Context, rel *Release, bundle string) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	zip := filepath.Join(dir, AppAsset())
-	if err := download(ctx, a, zip); err != nil {
-		os.RemoveAll(dir)
-		return "", err
-	}
 	out := filepath.Join(dir, "unzip")
-	step(ctx, StepUnpack)
-	if b, err := proc.CommandContext(ctx, "ditto", "-x", "-k", zip, out).CombinedOutput(); err != nil {
-		os.RemoveAll(dir)
-		return "", fmt.Errorf("unzip: %v: %s", err, b)
+	// a patch from the app installed, when the release has one
+	// (patch.go); else the whole zip
+	if !patchedApp(ctx, rel, bundle, out) {
+		zip := filepath.Join(dir, AppAsset())
+		if err := download(ctx, a, zip); err != nil {
+			os.RemoveAll(dir)
+			return "", err
+		}
+		step(ctx, StepUnpack)
+		if b, err := proc.CommandContext(ctx, "ditto", "-x", "-k", zip, out).CombinedOutput(); err != nil {
+			os.RemoveAll(dir)
+			return "", fmt.Errorf("unzip: %v: %s", err, b)
+		}
+		// the zip stays until the app is installed (Install removes the
+		// folder): another magpie that uses this one may ask for it
+		// (upstream.go)
 	}
-	os.Remove(zip)
 	// the zip holds magpie.app, which leaves that name at once: a folder
 	// ending in .app beside the installed one is taken by LaunchServices
 	// for a second magpie, and Spotlight lists it after it is gone (#3965)
@@ -750,8 +757,11 @@ func openCommand(bundle string, window, quiet bool) string {
 	if quiet || !window {
 		g = "-g "
 	}
+	// gui, not a plain open: one with Show window when magpie opens Off
+	// shows the tray icon alone (gui.PlainOpen), and a restart with the
+	// window up brings it back
 	if window {
-		return fmt.Sprintf("open -n %s%q", g, bundle)
+		return fmt.Sprintf("open -n %s%q --args gui", g, bundle)
 	}
 	return fmt.Sprintf("open -n %s%q --args tray", g, bundle)
 }
@@ -785,17 +795,26 @@ func StageBinary(ctx context.Context, rel *Release) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return stageBinaryFor(ctx, a, exe)
+	return stageBinaryFrom(ctx, rel, BinaryAsset(), a, exe)
 }
 
+// stageBinaryFor downloads a for exe, whole.
 func stageBinaryFor(ctx context.Context, a Asset, exe string) (string, error) {
+	return stageBinaryFrom(ctx, nil, "", a, exe)
+}
+
+// stageBinaryFrom downloads a, rel's file name, for exe: made from exe and
+// a patch when rel has one from it (patch.go), else whole.
+func stageBinaryFrom(ctx context.Context, rel *Release, name string, a Asset, exe string) (string, error) {
 	tmp, err := binaryStage(exe)
 	if err != nil {
 		return "", err
 	}
-	if err := download(ctx, a, tmp); err != nil {
-		dropStage(tmp)
-		return "", err
+	if !patchedBinary(ctx, rel, name, exe, tmp) {
+		if err := download(ctx, a, tmp); err != nil {
+			dropStage(tmp)
+			return "", err
+		}
 	}
 	if err := os.Chmod(tmp, 0o755); err != nil {
 		os.Remove(tmp)
@@ -1413,6 +1432,10 @@ func download(ctx context.Context, a Asset, path string) error {
 	if a.SHA256 == "" {
 		return errors.New("the release lists no checksum for " + filepath.Base(path))
 	}
+	// a file another magpie pushed to this one (push.go), and nothing else
+	if p, ok := ctx.Value(pushedKey{}).(pushedFile); ok {
+		return takePushed(ctx, p, a, path)
+	}
 	// the attestation of the signed checksum, before the bytes are fetched
 	if err := attestedFile(ctx, a, filepath.Base(path)); err != nil {
 		return err
@@ -1422,9 +1445,14 @@ func download(ctx context.Context, a Asset, path string) error {
 	if err := clearFile(path); err != nil {
 		return err
 	}
+	// another magpie this one uses, when it has the file (upstream.go):
+	// its bytes are checked against the same signed checksum
+	if fromUpstream(ctx, a, path) {
+		return nil
+	}
 	var err error
-	// the tries go to a's own address, then, once it answered busy
-	// (which trying it again didn't get past on 2026-11-08) or for the
+	// the tries go to a's own address, then, once it answered busy,
+	// timed out, stalled or couldn't be resolved, or for the
 	// last tries after connections that broke, to the routes after it:
 	// github.com's address of a file the feed names elsewhere (GitHub,
 	// through the user's mirror when one is set), then GitHub's API
@@ -1457,6 +1485,11 @@ func download(ctx context.Context, a Asset, path string) error {
 		if viaAPI {
 			tctx = withAPIRoute(ctx)
 		}
+		// Probe only on the first automatic site attempt. Keep pinned
+		// sources, explicit mirrors and every subsequent retry as they are.
+		if try != 0 || !toGitHub || !toAPI {
+			on.GitHub = ""
+		}
 		if err = fetch(tctx, on, path); err == nil || ctx.Err() != nil || !Network(err) {
 			break
 		}
@@ -1467,7 +1500,7 @@ func download(ctx context.Context, a Asset, path string) error {
 		if toAPI {
 			left++
 		}
-		if left > 0 && (busyErr(err) || try >= len(retryWaits)-left) {
+		if left > 0 && (errors.Is(err, errFasterRoute) || leaveRoute(err) || try >= len(retryWaits)-left) {
 			if toGitHub {
 				toGitHub = false
 				before = append(before, fmt.Sprintf("%v (from %s)", err, hostOf(on.URL)))
@@ -1506,6 +1539,14 @@ func download(ctx context.Context, a Asset, path string) error {
 // removeFile is os.Remove; tests have it fail as a file another program
 // holds open does on Windows.
 var removeFile = os.Remove
+
+// leaveRoute skips repeated waits for an unreachable host. A connection
+// cut short (unexpected EOF) still gets its HTTP/1.1 retry at the same host.
+func leaveRoute(err error) bool {
+	var e net.Error
+	return busyErr(err) || errors.Is(err, errStalled) || errors.As(err, new(*net.DNSError)) ||
+		(errors.As(err, &e) && e.Timeout())
+}
 
 // clearFile removes what an earlier download left at path, nil when
 // nothing is there. One that can't go is an error that says why, never
@@ -1693,6 +1734,9 @@ func fetch(ctx context.Context, a Asset, path string) error {
 	// disk) is not, and isn't tried again
 	idle.Reset(stallAfter)
 	in := &readErr{r: res.Body, idle: idle}
+	if a.GitHub != "" && a.Size-have >= 4<<20 {
+		in.r = &slowBody{Reader: res.Body, ctx: tctx, idle: idle, url: a.GitHub, size: a.Size, done: have, start: time.Now()}
+	}
 	var body io.Reader = in
 	if report, ok := ctx.Value(progressKey{}).(func(done, total int64)); ok {
 		total := res.ContentLength

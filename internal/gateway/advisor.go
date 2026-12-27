@@ -3,7 +3,10 @@ package gateway
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
+
+	"github.com/tidwall/gjson"
 
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
@@ -25,9 +28,10 @@ import (
 // API knows no such tool): the turn is answered without one, as a model
 // that isn't on magpie would be. What Claude Code put in the conversation
 // for an advisor left out goes with it (withoutAdvisor). allowed says
-// whether the calling key may use one of p's models (keyAllows): the
-// advisor's model is the client's to name, and the vendor runs it on the
-// user's account, so a key held to some models is held here too.
+// whether one of p's models may be run (advisorAllowed): the advisor's
+// model is the client's to name, and the vendor runs it on the user's
+// account, so a key held to some models is held here too, and one the user
+// turned off is off here too.
 func advisorTools(r *http.Request, body []byte, p provider.Provider, upstream string, wires map[string]string, allowed func(model string) bool) []byte {
 	if !bodyHas(body, `"advisor_`) {
 		return body
@@ -38,7 +42,7 @@ func advisorTools(r *http.Request, body []byte, p provider.Provider, upstream st
 	}
 	var top map[string]json.RawMessage
 	var list []map[string]json.RawMessage
-	if json.Unmarshal(body, &top) != nil || json.Unmarshal([]byte(tools.Raw), &list) != nil {
+	if decodeJSONView(body, &top) != nil || decodePart([]byte(tools.Raw), &list, shareRaw) != nil {
 		return body
 	}
 	claude := anthropicModel.MatchString(upstream)
@@ -47,12 +51,12 @@ func advisorTools(r *http.Request, body []byte, p provider.Provider, upstream st
 	kept := list[:0]
 	for _, t := range list {
 		var typ, model string
-		json.Unmarshal(t["type"], &typ)
+		decodePart(t["type"], &typ, shareRaw)
 		if !strings.HasPrefix(typ, "advisor_") {
 			kept = append(kept, t)
 			continue
 		}
-		json.Unmarshal(t["model"], &model)
+		decodePart(t["model"], &model, shareRaw)
 		id := advisorNamed(r, model)
 		name, ok := advisorModel(p, id, wires)
 		if ok && allowed != nil && !allowed(advisorKeyModel(id)) {
@@ -60,7 +64,7 @@ func advisorTools(r *http.Request, body []byte, p provider.Provider, upstream st
 		}
 		if !claude || !ok {
 			var n string
-			json.Unmarshal(t["name"], &n)
+			decodePart(t["name"], &n, shareRaw)
 			gone[n] = true
 			changed = true
 			continue
@@ -88,6 +92,29 @@ func advisorTools(r *http.Request, body []byte, p provider.Provider, upstream st
 		return body
 	}
 	return out
+}
+
+// advisorAllowed says whether an advisor may be one of p's models: the
+// calling key may use it (keyAllows) and the user didn't turn it off. nil
+// when any may be.
+func advisorAllowed(r *http.Request, p provider.Provider) func(model string) bool {
+	allowed, off := keyAllows(r, p), offAt(p)
+	if off == nil {
+		return allowed
+	}
+	return func(model string) bool { return (allowed == nil || allowed(model)) && !off(model) }
+}
+
+// advisorOff says a Messages request for p asks for an advisor model the
+// user turned off.
+func advisorOff(r *http.Request, p provider.Provider, body []byte) bool {
+	off := offAt(p)
+	if off == nil || !bodyHas(body, `"advisor_`) {
+		return false
+	}
+	return slices.ContainsFunc(topGet(body, "tools").Array(), func(t gjson.Result) bool {
+		return strings.HasPrefix(t.Get("type").String(), "advisor_") && off(advisorKeyModel(advisorNamed(r, t.Get("model").String())))
+	})
 }
 
 // advisorID is the advisor model Claude Code names, taken to the id magpie
@@ -124,7 +151,8 @@ func advisorNamed(r *http.Request, raw string) string {
 	if r != nil {
 		agent = agentOf(r)
 		ua := r.Header.Get("User-Agent")
-		if agent != "claude-desktop" && pathAgent(r) == "" && !strings.HasPrefix(callerKey(r), Token+"-") &&
+		_, keyed := keyNamed(r)
+		if agent != "claude-desktop" && pathAgent(r) == "" && !keyed &&
 			desktopCodeTab.MatchString(ua) {
 			agent = "claude-desktop"
 		}
@@ -163,13 +191,17 @@ func advisorKeyModel(model string) string {
 
 // advisorModel is the name p's upstream knows the advisor model by, and
 // whether p can run it: one of p's models, by magpie's id, or a Claude
-// model's own id that names no provider.
+// model's own id that names no provider, or a routing group with a Claude
+// model of p's among its members (advisorInGroup).
 func advisorModel(p provider.Provider, model string, wires map[string]string) (string, bool) {
 	model = advisorNamed(nil, model)
 	if model == "" {
 		return "", false
 	}
-	if q, m, ok := provider.Resolve(model); ok && !provider.IsGroupRef(model) {
+	if provider.IsGroupRef(model) {
+		return advisorInGroup(p, model, wires)
+	}
+	if q, m, ok := provider.Resolve(model); ok {
 		if q.ID != p.ID {
 			return "", false
 		}
@@ -180,6 +212,30 @@ func advisorModel(p provider.Provider, model string, wires map[string]string) (s
 		return "", false
 	}
 	return model, anthropicModel.MatchString(model)
+}
+
+// advisorInGroup is the name p's upstream knows a routing group's advisor
+// by: the first of the group's members, in its own order, that is a
+// Claude model of p's. A group was no model of any provider here, so an
+// advisor named by one (auto/claude-opus-5-5, as Claude Code names its
+// own model on a found group) was never given to Anthropic, even on the
+// group's own Claude member: magpie ran it itself, the request went out
+// rebuilt rather than as Claude Code sent it, and its prompt cache missed
+// (kars on Discord). With no such member on p, magpie runs it as before.
+func advisorInGroup(p provider.Provider, group string, wires map[string]string) (string, bool) {
+	_, ms, ok := provider.FindGroup(group)
+	if !ok {
+		return "", false
+	}
+	for _, m := range ms {
+		if m.Provider.ID != p.ID {
+			continue
+		}
+		if name := provider.UpstreamNameIn(wires, p.ID, m.Model); anthropicModel.MatchString(name) {
+			return name, true
+		}
+	}
+	return "", false
 }
 
 // advisorNote opens the instructions Claude Code puts in the conversation

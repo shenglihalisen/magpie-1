@@ -2,6 +2,7 @@ package gui
 
 import (
 	"encoding/base64"
+	"errors"
 	"io/fs"
 	"os"
 	"path"
@@ -75,6 +76,10 @@ func dataURL(name string, b []byte) string {
 	return "data:" + ctype + ";base64," + base64.StdEncoding.EncodeToString(b)
 }
 
+// errPageUnread is a usage read with no figure to give, the log not read: a
+// page draws its zeros as no use. A plugin isn't told where the file is.
+var errPageUnread = errors.New(usage.LogUnreadable)
+
 // pageDay is the usage:day read: params {date: "YYYY-MM-DD", from:
 // "YYYY-MM-DD" or "all", tz: an IANA zone}, all optional (today, the day
 // alone, this computer's zone): with a from it is the days from there to
@@ -86,6 +91,9 @@ func pageDay(params map[string]any) (any, error) {
 	d, err := usageapi.SpanOf(from, date, usage.Zone(tz))
 	if err != nil {
 		return nil, err
+	}
+	if usage.NotCounted(d.Calls) != nil {
+		return nil, errPageUnread
 	}
 	icons := map[string]pageIcon{}
 	want := func(name string) {
@@ -104,11 +112,23 @@ func pageDay(params map[string]any) (any, error) {
 	}
 	// a cost as Settings shows a sum of several providers': in USD, or in
 	// CNY at the rate known now
-	cur := settings.Load().TotalCostIn()
+	st := settings.Load()
+	cur := st.TotalCostIn()
+	// the zone the days were cut in when it is this magpie's own (Settings ›
+	// Usage › Advanced › Time zone), for the page's clock: a page's frame
+	// keeps the browser's zone (tzshim.js is the window's only), so the
+	// day card issued a day of the set zone at the computer's hour, a day
+	// before it (JackyFill on X). "" with none set, when the days are the
+	// zone the page named, its own.
+	zone := ""
+	if settings.ValidTimeZone(st.TimeZone) {
+		zone = st.TimeZone
+	}
 	return struct {
 		usageapi.Day
 		Icons    map[string]pageIcon `json:"icons"`
 		Currency string              `json:"currency"`
 		Rate     float64             `json:"rate"` // CNY per USD, 0 when unknown
-	}{d, icons, cur, currentFX().Rate}, nil
+		Zone     string              `json:"zone,omitempty"`
+	}{d, icons, cur, currentFX().Rate, zone}, nil
 }

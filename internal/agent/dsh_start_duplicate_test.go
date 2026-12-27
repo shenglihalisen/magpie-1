@@ -21,7 +21,7 @@ func TestDshSetAndDropUseEffectiveStartEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	models := magpieModels("dsh")
-	if err := dshSetFile(web, "magpie/deepseek/pro", true, models, gateway.URL()); err != nil {
+	if err := dshSetFile(here(""), web, "magpie/deepseek/pro", true, models, gateway.URL()); err != nil {
 		t.Fatal(err)
 	}
 	_, items, err := dshRead(web)
@@ -42,7 +42,7 @@ func TestDshSetAndDropUseEffectiveStartEntry(t *testing.T) {
 		t.Fatalf("non-matching entries changed: %v / %v", items[i+1].lines, items[i+2].lines)
 	}
 
-	if err := dshSetFile(web, "", true, models, gateway.URL()); err != nil {
+	if err := dshSetFile(here(""), web, "", true, models, gateway.URL()); err != nil {
 		t.Fatal(err)
 	}
 	_, items, err = dshRead(web)
@@ -67,7 +67,9 @@ func TestDshKeepPickUsesEffectiveStartEntry(t *testing.T) {
 	if err := os.WriteFile(web, []byte(first+effective+decoys), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := dshKeepPick(web); err != nil {
+	if err := dshChange(here(""), web, func(at place, items []dshItem) ([]dshItem, bool, error) {
+		return dshKeepPick(at, web, items), true, nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	_, items, err := dshRead(web)
@@ -78,8 +80,8 @@ func TestDshKeepPickUsesEffectiveStartEntry(t *testing.T) {
 	if len(items) <= i {
 		t.Fatalf("effective dsh pick: index %d, entries %d", i, len(items))
 	}
-	if got := dshConfig(items[i]); dshOurs(items[i]) || got["model"] != "dsh-saved-model" {
-		t.Fatalf("effective dsh pick: index %d, ours %v, config %v", i, dshOurs(items[i]), got)
+	if got := dshConfig(items[i]); dshOurs(items[i], dshNames{}) || got["model"] != "dsh-saved-model" {
+		t.Fatalf("effective dsh pick: index %d, ours %v, config %v", i, dshOurs(items[i], dshNames{}), got)
 	}
 	if strings.Join(items[0].lines, "\n") != strings.TrimSuffix(first, "\n") {
 		t.Fatalf("the earlier duplicate changed: %v", items[0].lines)
@@ -106,7 +108,7 @@ func TestDshFillNewProfilesChecksEffectiveStartEntry(t *testing.T) {
 	if err := os.WriteFile(desktop, []byte(first+effective+decoys), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := dshFillNewProfiles([]string{web, desktop}, magpieModels("dsh"), gateway.URL()); err != nil {
+	if err := dshFillNewProfiles(here(""), []string{web, desktop}, magpieModels("dsh"), gateway.URL()); err != nil {
 		t.Fatal(err)
 	}
 	_, items, err := dshRead(desktop)
@@ -156,7 +158,7 @@ func TestDshEffectiveEffortAndRouteSkipDecoys(t *testing.T) {
 	if got := dshEffortOf(items); got != "high" {
 		t.Fatalf("effective effort = %q, want high", got)
 	}
-	items = dshStartOnItsRoute(items, []catalog.Model{{ID: "auto/pro"}})
+	items = dshStartOnItsRoute(items, []catalog.Model{{ID: "auto/pro"}}, dshNames{})
 	if got := dshConfig(items[1]); got["model"] != "auto/pro" {
 		t.Fatalf("effective route migration = %v", got)
 	}
@@ -178,7 +180,7 @@ func TestDshHomeConfigThenMetadataKeepsConfigSource(t *testing.T) {
 	if err := os.WriteFile(patch, []byte(own), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := dshSetFile(patch, "magpie/deepseek/flash", true, magpieModels("dsh"), gateway.URL()); err != nil {
+	if err := dshSetFile(here(""), patch, "magpie/deepseek/flash", true, magpieModels("dsh"), gateway.URL()); err != nil {
 		t.Fatal(err)
 	}
 	_, items, err := dshRead(patch)
@@ -209,7 +211,7 @@ func TestDshSetEffortUsesEffectiveStartEntry(t *testing.T) {
 		"- id: agent-default-model\n  insert: []\n  config:\n    provider: magpie\n    model: deepseek/pro\n    reasoningEffort: off\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := dshSetEffort(dir, "", gateway.URL(), ""); err != nil {
+	if err := dshSetEffort(here(""), dir, "", gateway.URL(), ""); err != nil {
 		t.Fatal(err)
 	}
 	_, items, err := dshRead(web)

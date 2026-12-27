@@ -188,8 +188,11 @@
 magpie usage today                # or 7d, 30d, all
 magpie usage --last 24h           # a window ending now (90m, 1.5 days…)
 magpie usage --csv 7d             # every request as CSV
-magpie usage --csv --account <name> 30d</pre></div>
-    <p><code>--last</code> and <code>--days</code> count a window ending now, not from a midnight. Each CSV row is one request: the model asked for, sent and served, tokens, cost, time, status and account.</p>
+magpie usage --csv --account &lt;name&gt; 30d
+magpie usage --csv --provider &lt;id&gt; 30d
+magpie usage --agent &lt;id&gt; --key &lt;gateway key&gt; today
+magpie route &lt;route_id&gt;           # why one request in the CSV went where it did</pre></div>
+    <p><code>--last</code> and <code>--days</code> count a window ending now, not from a midnight. <code>--account</code> and <code>--provider</code> keep one account's or one provider's calls; <code>--agent</code>, <code>--key</code> (a gateway key's name or id) and <code>--model</code> keep one agent's, key's or model's. Given together they narrow the summary and the CSV alike. Each CSV row is one request: the model asked for, sent and served, tokens, cost, time, status and account.</p>
     <h2 id="sessions"><a class="anchor" href="#sessions">What each session cost</a></h2>
     <p>The <span class="ui">Sessions</span> page and <code>magpie sessions</code> list the latest Claude Code, Codex, OpenCode, Pi and other agents' sessions with what each cost, filtered by model or project folder:</p>
     <div class="code"><span class="lang">Terminal</span><button class="copy" data-copy="use-ses">Copy</button><pre id="use-ses">magpie sessions                   # the latest sessions, with what each cost
@@ -197,6 +200,10 @@ magpie sessions --days 7          # what every session spent, day by day
 magpie sessions --model <m> --folder <f> --json
 magpie sessions read              # which agents' history magpie may read</pre></div>
     <p>An agent's own session files are read only once you allow that agent; none are read until then. Once allowed, calls that didn't go through magpie (Claude Code signed in to claude.ai directly, say) reach Usage from those files too.</p>
+    <p><span class="ui">Usage</span> → <span class="ui">Sessions</span> counts a Git repository as one project, whichever clone or worktree a session ran in; hover over it for the folders. With <a href="/docs/sync">usage shared by sync</a>, its Projects chart counts your other computers' part of each repository too.</p>
+    <h2 id="labels"><a class="anchor" href="#labels">Label your sessions</a></h2>
+    <p>To sort sessions by task, open one on the <span class="ui">Sessions</span> page and press <span class="ui">Add</span> beside <span class="ui">Labels</span>, or select several and press <span class="ui">Labels</span>; type a name to make a new one. The search there finds a label too. Once a session has one, <span class="ui">Usage</span> → <span class="ui">Sessions</span> and <span class="ui">Usage</span> → <span class="ui">Requests</span> have a label filter: pick a label and the totals, charts and list count only the sessions that have it. A label no session has any more is gone from the lists.</p>
+    <p>Labels stay on this computer, in <code>~/.config/magpie/session-labels.json</code>. With <a href="/docs/sync">usage shared by sync</a> they go to your other computers too, sealed, so another computer's calls in Requests show the labels of their session. While a label is picked, the Projects chart leaves out what your other computers used.</p>
     <h2 id="search-sessions"><a class="anchor" href="#search-sessions">Search what was said</a></h2>
     <p>The <span class="ui">Sessions</span> page's search, <code>magpie sessions search</code> and the Magpie Sessions MCP server (Library → MCP) find the sessions of every agent whose prompts or replies say the words, newest first, each with a snippet. <code>magpie sessions show</code> prints one as text, from where the words were said, so an agent can look up an earlier conversation, decision or fix by itself:</p>
     <div class="code"><span class="lang">Terminal</span><button class="copy" data-copy="use-said">Copy</button><pre id="use-said">magpie sessions search login bug                 # every agent's sessions that said it
@@ -216,6 +223,7 @@ magpie model prices                                       # every model you pric
     <ul><li>The four numbers are input, output, cache read and cache write, in USD per million tokens, and all four are needed. <code>0</code> is a model served at no cost, which is a price.</li><li>Or set it in the provider's editor, under the model.</li><li>A fifth number is a 1-hour cache write's price. For a Claude model it defaults to 2× input, Anthropic's rule.</li><li>A call the vendor answered with another model is counted at the model that answered, the one the vendor billed for.</li></ul>
     <h2 id="unpriced"><a class="anchor" href="#unpriced">Calls with no price</a></h2>
     <p>A call with no price is left out of a total's cost, never counted as free. The <span class="ui">Usage</span> page says how many calls it couldn't price beside the sum (3 unpriced, say), and <code>magpie usage</code> says so after its totals. magpie doesn't guess a variant's price from a similar name: <code>-auto</code>, <code>-max</code> and <code>-fast</code> can each cost differently, so give it one with <code>magpie model price</code>.</p>
+    <p>Or price it in the app: click the count of unpriced models or calls under a cost, on the Overview or the <span class="ui">Sessions</span> tab, and pick a model, or use <span class="ui">Set price…</span> in a model row's <span class="ui">…</span> menu. That price counts for the model from every provider that has no price of its own for it, past calls included.</p>
     <h2 id="statusline"><a class="anchor" href="#statusline">Claude Code's status line</a></h2>
     <p><code>magpie statusline</code> prints one line for Claude Code's status line: the model the session's latest turn went to, then each subscription account's windows, with <code>*</code> on the one that answered last. Turn it on from Claude Code's row on the <span class="ui">Agents</span> page, or:</p>
     <div class="code"><span class="lang">Terminal</span><button class="copy" data-copy="use-sl">Copy</button><pre id="use-sl">magpie claude statusline on
@@ -225,6 +233,7 @@ magpie model prices                                       # every model you pric
     <p><code>GET /v1/magpie/usage</code> is the gateway's summary: calls that went through magpie only. <code>GET /v1/magpie/usage/requests</code> is every call, those read from the agents' own session files too; its totals and splits count every match, and <code>limit=1</code> keeps only the list to one row. Both are read-only and carry no conversation text.</p>
     <div class="code"><span class="lang">Terminal</span><button class="copy" data-copy="use-api">Copy</button><pre id="use-api">GET /v1/magpie/usage
 GET /v1/magpie/usage/requests?period=today&amp;limit=1</pre></div>
+    <p>To find one request, read its reply’s headers: <code>X-Magpie-Provider</code> and <code>X-Magpie-Model</code> name the provider and the model that answered, a routing group’s member too, and <code>X-Magpie-Route</code> is its id. Once the reply is over, <code>GET /v1/magpie/usage/requests?period=last:24h&amp;route=&lt;id&gt;</code> has a row for each try, with its tokens and its <code>cost</code> in US dollars; <code>priced</code> is <code>false</code> when magpie knows no price for the model. A stream carries the same headers. A request with a gateway key, or from another computer, isn’t told them.</p>
     <p>From another computer they need a gateway key. A key held to a budget, models or accounts is refused the summary and gets only its own requests in the list.</p>
 
     <h2 id="faq"><a class="anchor" href="#faq">FAQ</a></h2>

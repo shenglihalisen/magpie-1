@@ -31,8 +31,9 @@ type GroupVersion struct {
 	At time.Time `json:"at"`
 	// Kind is what made it: "before" (the group as it was before the
 	// first change kept), "created", "changed", "renamed", "restored"
-	// (From is the version gone back to) or "removed" (Group is the last
-	// it was).
+	// (From is the version gone back to), "removed" (Group is the last
+	// it was) or "found" (a found group the user changed, given back to
+	// magpie: Group is the one magpie found then).
 	Kind  string `json:"kind"`
 	From  int    `json:"from,omitempty"`
 	Group Group  `json:"group"`
@@ -83,36 +84,37 @@ func readHistory() (historyFile, error) {
 	return h, nil
 }
 
-// storedGroups are the groups providers.json has now, for store to tell
-// what its write changes; ok is false when the file is there and can't
-// be read (nothing is recorded then).
-func storedGroups() ([]Group, bool) {
+// storedNow is the groups and providers providers.json has now, for
+// store to tell what its write changes; ok is false when the file is
+// there and can't be read (nothing is recorded or stamped then).
+func storedNow() (stored file, ok bool) {
 	b, err := steady.ReadFile(Path())
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, true
+		return file{}, true
 	}
 	if err != nil {
-		return nil, false
+		return file{}, false
 	}
 	var f struct {
-		Groups []Group `json:"groups"`
+		Groups    []Group    `json:"groups"`
+		Providers []Provider `json:"providers"`
 	}
 	if json.Unmarshal(bytes.TrimPrefix(b, utf8BOM), &f) != nil {
-		return nil, false
+		return file{}, false
 	}
-	return f.Groups, true
+	return file{Groups: f.Groups, Providers: f.Providers}, true
 }
 
 // sameVersion is whether two versions of a group are one: what the
-// group is, not the state it is in, so switching it off or on, picking
-// a manual group's model, or magpie noting the models it has seen is
-// no new version (a version restored keeps those as they are).
+// group is, not the state it is in, so switching it off or on, pinning
+// it, picking a manual group's model, or magpie noting the models it has
+// seen is no new version (a version restored keeps those as they are).
 func sameVersion(a, b Group) bool {
 	return bytes.Equal(versionBytes(a), versionBytes(b))
 }
 
 func versionBytes(g Group) []byte {
-	g.Disabled, g.Pick, g.RoutedAt, g.Seen, g.Former, g.Matched = false, "", time.Time{}, nil, nil, nil
+	g.Disabled, g.Pinned, g.Pick, g.First, g.RoutedAt, g.BehindAt, g.Seen, g.Former, g.Matched = false, false, "", "", time.Time{}, nil, nil, nil, nil
 	b, _ := json.Marshal(g)
 	return b
 }
@@ -121,7 +123,7 @@ func versionBytes(g Group) []byte {
 // the state sameVersion leaves out.
 func asVersion(g Group) Group {
 	g = cloneGroup(g)
-	g.Disabled, g.Pick, g.RoutedAt, g.Seen, g.Former, g.Matched, g.Hidden = false, "", time.Time{}, nil, nil, nil, false
+	g.Disabled, g.Pinned, g.Pick, g.First, g.RoutedAt, g.BehindAt, g.Seen, g.Former, g.Matched, g.Hidden = false, false, "", "", time.Time{}, nil, nil, nil, nil, false
 	return g
 }
 
@@ -217,6 +219,15 @@ func recordGroups(was, now []Group) {
 			if len(h.Groups[id]) == 0 {
 				add(id, "before", 0, o)
 			}
+			// given back to magpie (RefindGroup): what it is now is the
+			// group magpie finds, the user's version the one before
+			refinding.Lock()
+			found, back := refinding.to[id]
+			refinding.Unlock()
+			if back {
+				add(id, "found", 0, found)
+				continue
+			}
 			add(id, "removed", 0, o)
 		}
 	}
@@ -273,6 +284,11 @@ func RestoreGroup(id string, v int) error {
 	if i < 0 {
 		return fmt.Errorf("%s has no version %d", id, v)
 	}
+	// magpie's found group: given back to magpie, which follows what it
+	// finds from then on, rather than saved as the user's copy of it
+	if vs[i].Kind == "found" {
+		return RefindGroup(id)
+	}
 	g := cloneGroup(vs[i].Group)
 	g.ID = id
 	for _, cur := range load().Groups {
@@ -288,5 +304,6 @@ func RestoreGroup(id string, v int) error {
 		delete(restoring.to, id)
 		restoring.Unlock()
 	}()
-	return SaveGroup(g)
+	// the version whole: what it left unset is unset again (#9101)
+	return saveGroup(g, true, false)
 }

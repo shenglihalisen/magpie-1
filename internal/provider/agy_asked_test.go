@@ -32,16 +32,25 @@ func agyAskedWorld(t *testing.T) (ctx context.Context, on, other string, reads f
 // one magpie made by itself.
 func agyAskedWorldWho(t *testing.T) (ctx context.Context, on, other string, reads, asked func() []string) {
 	t.Helper()
+	ctx, on, other, reads, asked, _ = agyAskedWorldHow(t)
+	return ctx, on, other, reads, asked
+}
+
+// agyAskedWorldHow is agyAskedWorldWho that also tells, for each usage
+// read, the account it was asked for with usageCmdOnly, "" otherwise.
+func agyAskedWorldHow(t *testing.T) (ctx context.Context, on, other string, reads, asked, usageCmdOnly func() []string) {
+	t.Helper()
 	bun := testenv.Bun(t)
 	claudeHome(t)
 	t.Setenv("MAGPIE_BUN", bun)
 	t.Setenv("FAKE_ID", agyCLIID)
 	var mu sync.Mutex
-	var got, gotAsked []string
+	var got, gotAsked, gotUsageCmdOnly []string
 	vendor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		got = append(got, r.URL.Query().Get("printOnly"))
 		gotAsked = append(gotAsked, r.URL.Query().Get("asked"))
+		gotUsageCmdOnly = append(gotUsageCmdOnly, r.URL.Query().Get("usageCmdOnly"))
 		mu.Unlock()
 		if f, ok := agyFakeReply.Load().(func(http.ResponseWriter)); ok && f != nil {
 			f(w)
@@ -51,7 +60,11 @@ func agyAskedWorldWho(t *testing.T) (ctx context.Context, on, other string, read
 		fmt.Fprintf(w, `{"plan":"Antigravity Pro","windows":[{"name":"7 days","used":40,"resetsAt":%q,"span":604800,"pool":"Gemini"}]}`, resets)
 	}))
 	t.Cleanup(vendor.Close)
-	t.Setenv("FAKE_USAGE", vendor.URL)
+	usageURL := vendor.URL
+	if agyFakeUsageHost != "" {
+		usageURL = "http://" + agyFakeUsageHost + "/usage"
+	}
+	t.Setenv("FAKE_USAGE", usageURL)
 	t.Cleanup(plugin.Settle)
 	forget := func() {
 		loginUsageCache.Lock()
@@ -105,8 +118,17 @@ func agyAskedWorldWho(t *testing.T) (ctx context.Context, on, other string, read
 			mu.Lock()
 			defer mu.Unlock()
 			return append([]string(nil), gotAsked...)
+		}, func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return append([]string(nil), gotUsageCmdOnly...)
 		}
 }
+
+// agyFakeUsageHost, when set, is the name agyAskedWorld's plugin reads usage
+// from in place of its local vendor: one no request reaches but through a
+// proxy that answers for it (a loopback address is never sent through one).
+var agyFakeUsageHost string
 
 // agyFakeReply, when set, answers agyAskedWorld's usage reads in place of
 // its 40% Gemini week.
@@ -576,5 +598,40 @@ func TestAgyCLIManualRefreshPerAccount(t *testing.T) {
 	}
 	if len(subs) != 1 || !strings.Contains(subs[0].Error+subs[0].ReadError, "older than "+agyPrintOnlyMin) {
 		t.Fatalf("old agy-cli refresh = %+v", subs)
+	}
+}
+
+// A refresh of agy's card read the account's usage through the provider's
+// proxy alone: loginQuota sets the account's own (accountProxies), but
+// agy-tui's and agy-cli's refresh and Switch automatically's read call
+// pluginLoginQuota directly (#10413).
+func TestAgyRefreshReadsThroughTheAccountsOwnProxy(t *testing.T) {
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
+		t.Setenv(k, "")
+	}
+	agyFakeUsageHost = "vendor.invalid"
+	t.Cleanup(func() { agyFakeUsageHost = "" })
+	ctx, on, other, _ := agyAskedWorld(t)
+	card := PluginID(agyCLIID)
+	own, ownSaw := recordingProxy(t)
+	setProxies(t, card, "", map[string]string{accountKey(on): own.URL})
+
+	// the account with a proxy of its own is read through it: the proxy
+	// answers for the vendor, whom no one reaches direct
+	RefreshUsage(ctx, card, "")
+	if got := ownSaw(); len(got) != 1 {
+		t.Fatalf("a refresh of %s went through its own proxy %d times (%q), want once", on, len(got), got)
+	}
+
+	// Switch automatically's read of it is magpie's own, and goes the same way
+	someLoginUsage(agySwitchReading(ctx), agyCLIID, on)
+	if got := ownSaw(); len(got) != 2 {
+		t.Fatalf("Switch automatically's read of %s went through its proxy %d times (%q), want twice in all", on, len(got), got)
+	}
+
+	// an account with none is not sent through it
+	RefreshUsage(ctx, card, other)
+	if got := ownSaw(); len(got) != 2 {
+		t.Fatalf("a refresh of %s went through %s's proxy: %q", other, on, got)
 	}
 }

@@ -16,6 +16,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { settled } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const all = ["none", "low", "medium", "high", "xhigh", "max"];
@@ -29,10 +30,10 @@ const groups = () => ({ models, groups: [group("mix", "Mix"), group("own", "Own"
 
 const words = {
   en: { edit: "Edit", save: "Save", levels: "Levels", shared: "Its models' shared", named: "Named",
-    sharedHint: "Agents are offered the levels every model has: low, high, max.", namedHint: "Agents are offered these. A model without the level asked is sent the one it has nearest.",
+    sharedHint: "Agents are offered the levels every model has: low, high, max. Codex also gets Persistent, unless levels are named.", namedHint: "Agents are offered these. A model without the level asked is sent the one it has nearest.",
     none: "Pick a level to offer, or leave them to its models" },
-  zh: { edit: "编辑", save: "保存", levels: "推理档位", shared: "成员共有", named: "自定",
-    sharedHint: "对 Agent 提供所有模型都有的档位：low, high, max。", namedHint: "向 Agent 提供这些档位。模型没有所选档位时按最接近的发送。",
+  zh: { edit: "编辑", save: "保存", levels: "可选档位", shared: "成员共有", named: "自定",
+    sharedHint: "对 Agent 提供所有模型都有的档位：low, high, max。 Codex 另有持续，自定后不提供。", namedHint: "向 Agent 提供这些档位。模型没有所选档位时按最接近的发送。",
     none: "请至少选一个档位，或改回成员共有" },
 };
 
@@ -50,7 +51,9 @@ function serve(lang, posts) {
     }
     if (url.pathname === "/api/gateway/history") return json({ cut: false, days: [], routes: [] });
     if (url.pathname === "/api/groups") return json(groups());
-    if (url.pathname.startsWith("/api/groups/")) {
+    // the editor's dry plan of where requests would go: a read, not a save
+    if (url.pathname === "/api/groups/plan") return json({});
+    if (r.request().method() !== "GET" && url.pathname.startsWith("/api/groups/")) {
       posts.push({ path: url.pathname, body: JSON.parse(r.request().postData() || "{}") });
       return json(groups());
     }
@@ -85,10 +88,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // (the view wheeled down to it, as the reader would — the page
         // keeps still for any other scroll — and clicked where it shows)
         const b = ed.locator("button.primary", { hasText: w.save });
+        await settled(page);
         await page.mouse.move(550, 600);
         for (let i = 0; i < 10 && (await b.boundingBox()).y > 1400 - 160; i++) {
           await page.mouse.wheel(0, 300);
-          await page.waitForTimeout(150);
+          await settled(page);
         }
         const bb = await b.boundingBox();
         await page.mouse.click(bb.x + bb.width / 2, bb.y + bb.height / 2);
@@ -106,10 +110,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       // WebKit's own scroll left a sliver of it over the footer and clicked
       // the footer)
       const wheelToRow = async () => {
+        await settled(page);
         await page.mouse.move(550, 600);
         for (let i = 0; i < 10 && (await row().boundingBox()).y > 1400 - 260; i++) {
           await page.mouse.wheel(0, 300);
-          await page.waitForTimeout(150);
+          await settled(page);
         }
       };
       await wheelToRow();
@@ -117,9 +122,17 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(await row().locator(".hint").textContent(), w.namedHint);
       assert.deepEqual(await chips().allTextContents(), ["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
       assert.deepEqual(await lit(), ["low", "high", "max"]);
-      const at = () => page.evaluate(() => [...document.querySelectorAll("*")].filter((e) => e.scrollTop).map((e) => [e.id || e.className, e.scrollTop]).join(";") + "|" + Math.round(document.querySelector(".rt-gedit").getBoundingClientRect().top));
+      const at = async () => {
+        let last;
+        for (let i = 0; i < 40; i++) {
+          await settled(page);
+          const now = await page.evaluate(() => [...document.querySelectorAll("*")].filter((e) => e.scrollTop).map((e) => [e.id || e.className, e.scrollTop]).join(";") + "|" + Math.round(document.querySelector(".rt-gedit").getBoundingClientRect().top));
+          if (now === last) return now;
+          last = now;
+        }
+        assert.fail("the editor's scroll and position did not settle: " + last);
+      };
       await row().evaluate((x) => x.scrollIntoView({ block: "center" })); // by the test, as the reader would
-      await page.waitForTimeout(200);
       const before = await at();
       const widths = () => chips().evaluateAll((cs) => cs.map((c) => c.getBoundingClientRect().width));
       const wide = await widths();
@@ -139,7 +152,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       }));
       const on = ["low", "medium", "high", "xhigh", "max"];
       let seen;
-      const settled = async () => {
+      const colorsSettled = async () => {
         for (let i = 0; i < 40; i++) { // its colour eases in: waited for, not timed
           seen = await looks();
           const by = Object.fromEntries(seen.map((x) => [x.v, x]));
@@ -148,7 +161,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         }
         return false;
       };
-      assert(await settled(), "none, clicked off, looks as minimal does, and the picked ones alike: " + JSON.stringify(seen));
+      assert(await colorsSettled(), "none, clicked off, looks as minimal does, and the picked ones alike: " + JSON.stringify(seen));
       for (const x of seen) {
         const picked = on.includes(x.v);
         assert.equal(x.pressed, String(picked), `${x.v} says it is ${picked ? "" : "not "}picked`);
@@ -183,4 +196,44 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.deepEqual(errors, []);
     });
   }
+}
+
+// The shared hint says, in one line of the page's own words, that Codex
+// gets Persistent beside the shared levels unless levels are named
+// (zyh6036 on X read Persistent in Codex as one the group shouldn't have),
+// in every language, and fits a narrow window.
+const hints = {
+  en: "Codex also gets Persistent, unless levels are named.",
+  zh: "Codex 另有持续，自定后不提供。",
+  "zh-TW": "Codex 另有持續，自訂後不提供。",
+  ja: "Codex には持続も提示します（指定時は除く）。",
+  de: "Codex erhält auch dauerhaft, außer bei benannten Stufen.",
+  ko: "Codex에는 지속도 제공해요(직접 지정 시 제외).",
+};
+const edits = { en: "Edit", zh: "编辑", "zh-TW": "編輯", ja: "編集", de: "Bearbeiten", ko: "편집" };
+for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  test(`${engine}: the shared hint names Codex's Persistent in every language, narrow`, async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    for (const [lang, hint] of Object.entries(hints)) {
+      const page = await (await browser.newContext({ viewport: { width: 420, height: 900 }, reducedMotion: "reduce" })).newPage();
+      page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(e.message));
+      await page.route("**/*", serve(lang, []));
+      await page.goto("http://magpie.test/?view=groups");
+      await page.locator(".rt-group").first().waitFor();
+      await page.locator(".rt-group", { hasText: "Mix" }).locator("button", { hasText: edits[lang] }).click();
+      const h = page.locator(".rt-gedit .hint", { hasText: "Codex" });
+      await h.waitFor({ state: "attached" });
+      await settled(page);
+      const text = await h.textContent();
+      assert(text.endsWith(" " + hint), `${engine} ${lang}: ${text}`);
+      const fit = await h.evaluate((e) => ({ over: e.scrollWidth - e.clientWidth, right: e.getBoundingClientRect().right, win: innerWidth }));
+      assert(fit.over <= 0 && fit.right <= fit.win, `${engine} ${lang}: the hint overflows ${JSON.stringify(fit)}`);
+      assert.deepEqual(errors, [], `${engine} ${lang}`);
+      await page.close();
+    }
+  });
 }

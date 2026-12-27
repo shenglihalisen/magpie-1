@@ -90,20 +90,31 @@ func ante(home string) *Agent { return anteAt(here(home)) }
 func anteIn(at place) *Agent { return anteAt(at) }
 
 // anteAt is Ante with its home at at.home, reaching the gateway as at does.
+//
+// Each change is one write of each file: the catalog before the settings
+// that name its provider and its model, and Disconnect the other way round.
 func anteAt(at place) *Agent {
-	gatewayV1 := at.v1
 	dir := anteDir(at)
-	path := filepath.Join(dir, "catalog.json")
-	settingsPath := filepath.Join(dir, "settings.json")
+	path, settingsPath := filepath.Join(dir, "catalog.json"), filepath.Join(dir, "settings.json")
+	return inTurn(at, func(at place, files []string) *Agent {
+		return anteOn(at, dir, files[0], files[1])
+	}, path, settingsPath)
+}
+
+// anteOn is Ante on its catalog.json at path and its settings.json at
+// settingsPath: the files, or their text in memory while a change to them
+// is made (oneWrite).
+func anteOn(at place, dir, path, settingsPath string) *Agent {
+	stash, unstash, forget := at.stash, at.unstash, at.forget
 	// keyNew marks a file magpie made, which goes again once magpie's own
 	// keys are taken out of it and nothing is left
-	keyNew := "ante:" + path + ":new"
-	keyNewSettings := "ante:" + settingsPath + ":new"
+	keyNew := "ante:" + at.real(path) + ":new"
+	keyNewSettings := "ante:" + at.real(settingsPath) + ":new"
 	// the provider and model Ante starts on, stashed for stepping out
 	keyProvider := at.key("ante.provider")
 	keyModel := at.key("ante.model")
 	// wired: magpie's provider is in the catalog
-	wired := func() bool { _, ok := edit.GetJSON(path, anteProvider); return ok }
+	wired := func() bool { return edit.HasJSON(path, anteProvider) }
 	get := func(k string) string { v, _ := edit.GetJSON(settingsPath, k); return v }
 	set := func(k, v string) error {
 		if v == "" {
@@ -113,7 +124,7 @@ func anteAt(at place) *Agent {
 	}
 	// entry is magpie's catalog entry, the user's own keys in it kept and
 	// preferred_models — magpie's list alone — replaced
-	entry := theirsKept(path, anteProvider, func() any { return anteProviderJSON(gatewayV1()) }, "preferred_models")
+	entry := theirsKept(path, anteProvider, func() any { return anteProviderJSON(at.keyedV1()) }, "preferred_models")
 	// ours is whether Ante starts on magpie. Its settings name the provider
 	// and the model apart, so magpie's provider is what makes the pair
 	// magpie's; with no model named Ante takes the default of
@@ -148,7 +159,7 @@ func anteAt(at place) *Agent {
 				}
 			}
 		}
-		if !isFile(path) {
+		if edit.Gone(path) {
 			return nil
 		}
 		if err := edit.DelJSON(path, anteProvider); err != nil {
@@ -184,10 +195,10 @@ func anteAt(at place) *Agent {
 			// already on magpie: the model it was started on stays
 			model = m
 		}
-		if !wired() && !isFile(path) {
+		if edit.Gone(path) {
 			stash(map[string]string{keyNew: "1"})
 		}
-		if !isFile(settingsPath) {
+		if edit.Gone(settingsPath) {
 			stash(map[string]string{keyNewSettings: "1"})
 		}
 		if err := edit.SetJSON(path, edit.KV{Path: anteProvider, Value: entry()}); err != nil {
@@ -198,7 +209,7 @@ func anteAt(at place) *Agent {
 		}
 		return set(anteModelKey, model)
 	}
-	return atomic(&Agent{
+	return &Agent{
 		ID: "ante", Name: "Ante", Icon: "generic",
 		Bin: "ante", Dir: dir, Path: path,
 		Notice: func() string {
@@ -216,7 +227,7 @@ func anteAt(at place) *Agent {
 				return ""
 			}
 			if !ours() {
-				return "Ante's provider (settings.json) is " + orDefault(get(anteProviderKey)) + ", so it no longer asks magpie"
+				return pastMagpie(noticeNotAsked, "Ante", settingsPath, anteProviderKey, get(anteProviderKey))
 			}
 			raw, err := edit.Read(path)
 			if err != nil {
@@ -226,7 +237,7 @@ func anteAt(at place) *Agent {
 			return wiringOff("Ante", path, func(k string) (string, bool) {
 				r := e.Get(k)
 				return r.String(), r.Exists()
-			}, "base_url", gatewayV1())
+			}, "base_url", at.keyedV1())
 		},
 		Sync: func() error {
 			if !wired() {
@@ -298,7 +309,8 @@ func anteAt(at place) *Agent {
 				return viaMagpie("ante", "")
 			},
 		}},
-	}, path, settingsPath)
+		files: []string{settingsPath},
+	}
 }
 
 // anteProviderJSON is magpie's entry in Ante's catalog: the gateway's /v1 on

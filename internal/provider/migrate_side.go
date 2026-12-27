@@ -17,7 +17,7 @@ import (
 func init() {
 	movers["devin"] = &mover{
 		pkg:    "@magpie-community/opencode-devin-auth",
-		min:    "0.1.52", // 0.1.52: an image-only tool result from OpenCode goes to Devin on its tool message, not as "(no output)" with the image in a user turn of its own (plugins#1979); the reasons for earlier mins are in this line's git history
+		min:    "0.1.59", // 0.1.59: a tool name with white space round it no longer fails every later turn with a 400 (jjaychen1e, plugins#3002); 0.1.58: a streamed reply that breaks off is an error for an agent that doesn't speak Chat itself, so Claude Code and Codex ask again (jjaychen1e, plugins#2685); the reasons for earlier mins are in this line's git history
 		agents: []string{"devin"},
 		out: func() ([]Moving, error) {
 			var out []Moving
@@ -97,7 +97,7 @@ func init() {
 	// names, as the built-in does: the homes stay where they are.
 	movers["grok"] = &mover{
 		pkg:    "@magpie-community/opencode-grok-auth",
-		min:    "0.2.14", // 0.2.14: Grok Build 2's Cursor sign-in (cursor::session) is never sent as the xAI one, and its failure says how to go back (plugins#1910); the reasons for earlier mins are in this line's git history
+		min:    "0.2.16", // 0.2.16: a replayed custom_tool_call or tool search item without an id gets one made from its call_id, which Grok requires (plugins#2150); the reasons for earlier mins are in this line's git history
 		agents: []string{"grok"},
 		out: func() ([]Moving, error) {
 			var out []Moving
@@ -139,7 +139,7 @@ func init() {
 
 	movers[CommandCodePlanID] = &mover{
 		pkg:    "@magpie-community/opencode-commandcode-auth",
-		min:    "0.1.27", // 0.1.27: the 12 models Command Code runs the web search tool for (#1590) say searchTool, so a client's web_search reaches them as sent (plugins#1836); the reasons for earlier mins are in this line's git history
+		min:    "0.1.40", // 0.1.40: a tool name comes in without the white space round it (plugins#3002); 0.1.39: a streamed reply that breaks off is an error for an agent that doesn't speak Chat itself, so Claude Code and Codex ask again (jjaychen1e, plugins#2685); 0.1.38: a Codex thread with custom tool calls compacts; earlier mins in git history
 		agents: []string{CommandCodePlanID},
 		out: func() ([]Moving, error) {
 			var out []Moving
@@ -210,7 +210,7 @@ func init() {
 	// the plugin reads cursor-agent's token as the built-in does.
 	movers["cursor"] = &mover{
 		pkg:    "@magpie-community/opencode-cursor-auth",
-		min:    "0.2.69", // 0.2.69: a step that writes while its web_search is still running, and Cursor's own web_fetch beside web_search, no longer end in a 502 (plugins#1950, plugins#1954, plugins#635); the reasons for earlier mins are in this line's git history
+		min:    "0.2.88", // 0.2.88: cursor-agent's sign-in read from the OS secret store (Windows auth.dpapi, Linux Secret Service), and cursor-agent.cmd run through cmd.exe (plugins#2598); the reasons for earlier mins are in this line's git history
 		agents: []string{"cursor"},
 		out: func() ([]Moving, error) {
 			if CursorExecutable() == "" || cursorSignedOut() {

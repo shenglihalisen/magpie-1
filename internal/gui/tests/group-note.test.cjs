@@ -25,8 +25,8 @@ const group = (id, name, extra) => ({ id, name, members, routing: "order", ready
 
 const words = {
   en: { label: "Note", hint: "Optional, e.g. for the work key" },
-  zh: { label: "备注", hint: "可选，例如：给工作 Key 用" },
-  "zh-TW": { label: "備註", hint: "選填，例如：給工作 Key 用" },
+  zh: { label: "备注", hint: "可选，例如：给工作密钥用" },
+  "zh-TW": { label: "備註", hint: "選填，例如：給工作金鑰用" },
   ja: { label: "メモ", hint: "任意。例：仕事用のキー向け" },
   de: { label: "Notiz", hint: "Optional, z. B. für den Arbeitsschlüssel" },
 };
@@ -52,7 +52,9 @@ function serve(lang, posts) {
     }
     if (url.pathname === "/api/gateway/history") return json({ cut: false, days: [], routes: [] });
     if (url.pathname === "/api/groups") return json(groups());
-    if (url.pathname.startsWith("/api/groups/")) {
+    // the editor's dry plan of where requests would go: a read, not a save
+    if (url.pathname === "/api/groups/plan") return json({});
+    if (r.request().method() !== "GET" && url.pathname.startsWith("/api/groups/")) {
       const body = JSON.parse(r.request().postData() || "{}");
       posts.push({ path: url.pathname, body });
       if (url.pathname === "/api/groups/save" && g[body.id]) {

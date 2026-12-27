@@ -183,7 +183,7 @@ func TestClaudeLeanPromptSaysWhereToolsRun(t *testing.T) {
 	if one := told(t, runs(), "turn-one"); one.system != "Rules."+envUnknownNote {
 		t.Fatalf("a caller elsewhere naming no folder: %q", one.system)
 	}
-	if two := told(t, runs(), "turn-two"); !strings.HasSuffix(two.system, envElsewhereLeanNote) {
+	if two := told(t, runs(), "turn-two"); !strings.HasSuffix(two.system, envElsewhereLeanNote+unsaidOf(true, true, true)) {
 		t.Fatalf("a caller naming a folder elsewhere: %q", two.system)
 	}
 	if three := told(t, runs(), "turn-three"); three.system != "Rules." {
@@ -223,7 +223,7 @@ func TestClaudeCallerEnvironmentInAMessageIsNamedByItsFolder(t *testing.T) {
 			if !strings.HasSuffix(one.system, envTurnsNote("/Users/someone/proj")) || !strings.Contains(one.system, last) || strings.Contains(one.system, "the last one given") {
 				t.Fatalf("lean, environment in a message: system %q", one.system)
 			}
-			if !strings.HasSuffix(two.system, envElsewhereLeanNote) {
+			if !strings.HasSuffix(two.system, envElsewhereLeanNote+unsaidOf(true, true, true)) {
 				t.Fatalf("lean, environment in the instructions: system %q", two.system)
 			}
 			continue
@@ -233,8 +233,10 @@ func TestClaudeCallerEnvironmentInAMessageIsNamedByItsFolder(t *testing.T) {
 		if n, at, end := strings.Count(msg, last), strings.Index(msg, last), strings.Index(msg, "/external_system_instructions"); n != 1 || at > end || strings.Contains(msg, "every tool runs in. Where an environment given before") || strings.Contains(msg, "the last one given") {
 			t.Fatalf("environment in a message: told the note %d times, at %d (instructions end at %d): %s", n, at, end, msg)
 		}
-		if strings.Index(msg, "Platform: darwin") < strings.Index(msg, last) {
-			t.Fatalf("the caller's environment is not after the note: %s", msg)
+		// the caller's environment goes with its instructions, once
+		// (callerContext), not in the human's words after them
+		if at, end := strings.Index(msg, "Platform: darwin"), strings.Index(msg, "/external_system_instructions"); at < 0 || at > end || strings.Count(msg, "Platform: darwin") != 1 {
+			t.Fatalf("the caller's environment is not in the instructions' block: %s", msg)
 		}
 		if two := two.log[strings.Index(two.log, "\ntold "):]; strings.Contains(two, last) || !strings.Contains(two, "every tool runs in. Where an environment given before") {
 			t.Fatalf("environment in the instructions: %s", two)
@@ -245,7 +247,7 @@ func TestClaudeCallerEnvironmentInAMessageIsNamedByItsFolder(t *testing.T) {
 // A client Claude Code that gives its environment as a <system-reminder>
 // of its own in the user's first turn (2.1.336 to a server it sends no
 // system message) is named by its folder in a lean run too, after the
-// instructions, and its environment reaches the model as it gave it
+// instructions, and its environment reaches the model with them (callerContext)
 // (kitty123152 on X: a Mac client of a Linux gateway was told the
 // environment given elsewhere isn't its tools', and took the run's temp
 // folder for the only one it could work in).
@@ -262,8 +264,9 @@ func TestClaudeCallerEnvironmentInAUserReminderIsNamedByItsFolder(t *testing.T) 
 			if !strings.HasSuffix(one.system, envTurnsNote("/Users/someone/proj")) || strings.Contains(one.system, "not the one the tools run on") {
 				t.Fatalf("lean: system %q", one.system)
 			}
-			if !strings.Contains(one.log, "Platform: darwin") {
-				t.Fatalf("lean: the caller's environment didn't reach the model: %s", one.log)
+			// with the instructions (callerContext), not typed
+			if !strings.Contains(one.system, "Platform: darwin") || strings.Contains(one.log, "Platform: darwin") {
+				t.Fatalf("lean: the caller's environment didn't reach the model as its instructions: system %q, %s", one.system, one.log)
 			}
 			continue
 		}

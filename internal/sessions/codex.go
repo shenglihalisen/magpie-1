@@ -134,17 +134,25 @@ func codexHead(s *state, b []byte, main bool) bool {
 	}
 	s.saw(at, main)
 	h := b[:min(len(b), 1024)]
-	top := typeAfter(h, cxType)
-	if s.Codex != nil && top == "response_item" {
-		payload := typeAfter(h, cxPayload)
-		if payload == "message" && bytes.Contains(h, cxUserRole) {
+	top := typeAfterBytes(h, cxType)
+	var payload []byte
+	payloadRead := false
+	getPayload := func() []byte {
+		if !payloadRead {
+			payload = typeAfterBytes(h, cxPayload)
+			payloadRead = true
+		}
+		return payload
+	}
+	if s.Codex != nil && string(top) == "response_item" {
+		if string(getPayload()) == "message" && bytes.Contains(h, cxUserRole) {
 			s.Codex.Pending = 0
 		}
 	}
-	if s.Codex != nil && top == "event_msg" && typeAfter(h, cxPayload) == "user_message" {
+	if s.Codex != nil && string(top) == "event_msg" && string(getPayload()) == "user_message" {
 		s.Codex.Pending = 0
 	}
-	switch top {
+	switch string(top) {
 	case "":
 		return true
 	case "session_meta":
@@ -155,32 +163,42 @@ func codexHead(s *state, b []byte, main bool) bool {
 	default:
 		return false
 	}
-	payload := typeAfter(h, cxPayload)
+	p := getPayload()
 	switch {
-	case payload == "":
+	case len(p) == 0:
 		return true
-	case top == "event_msg":
-		return payload == "token_count" || payload == "task_started" || payload == "thread_settings_applied" || payload == "user_message" && s.Title == "" ||
-			(payload == "sub_agent_activity" || bytes.Contains(h, cxSubAgentActivity)) && bytes.Contains(h, cxStartedKind)
-	case cxCalls[payload]:
+	case string(top) == "event_msg":
+		switch string(p) {
+		case "token_count", "task_started", "thread_settings_applied":
+			return true
+		case "user_message":
+			return s.Title == ""
+		case "sub_agent_activity":
+			return bytes.Contains(h, cxStartedKind)
+		}
+		return bytes.Contains(h, cxSubAgentActivity) && bytes.Contains(h, cxStartedKind)
+	case cxCalls[string(p)]:
 		// a tool call, named in its head
-		name := typeAfter(h, cxName)
-		if payload != "function_call" && payload != "custom_tool_call" || name == "" {
-			name = payload
+		nameB := typeAfterBytes(h, cxName)
+		var name string
+		if (string(p) != "function_call" && string(p) != "custom_tool_call") || len(nameB) == 0 {
+			name = string(p)
+		} else {
+			name = string(nameB)
 		}
 		skills := cxSkillReads(b, name)
 		s.tool(at, name, "")
 		for _, k := range skills {
 			s.tool(at, "", k)
 		}
-		return top == "response_item" && payload == "function_call" && name == "spawn_agent"
-	case payload == "message" && typeAfter(h, cxRole) == "assistant":
+		return string(top) == "response_item" && string(p) == "function_call" && name == "spawn_agent"
+	case string(p) == "message" && string(typeAfterBytes(h, cxRole)) == "assistant":
 		if main {
 			s.day(dateOf(at)).Replies++
 		}
 		return false
 	default:
-		return payload == "message" && (main || s.Title == "") && (!bytes.Contains(h, cxRole) || bytes.Contains(h, cxUserRole))
+		return string(p) == "message" && (main || s.Title == "") && (!bytes.Contains(h, cxRole) || bytes.Contains(h, cxUserRole))
 	}
 }
 
@@ -355,20 +373,6 @@ func noteCodexIdentity(s *state, identity CodexIdentity, conflict bool) {
 // shared with every caller asking while no rollout changed: only read it.
 func CodexIdentities() map[string]CodexIdentity { return codexIdentitiesOf(codexFiles()) }
 
-// codexIdentitiesOf is CodexIdentities with codex the rollouts codexFiles
-// found.
-func codexIdentitiesOf(codex []file) map[string]CodexIdentity {
-	storeMu.RLock()
-	defer storeMu.RUnlock()
-	mu.Lock()
-	defer mu.Unlock()
-	loadCache()
-	defer useDBs()()
-	want := append(slices.Clip(codex), wslFiles("codex")...)
-	refresh(want, nil)
-	return codexIdentitySnapshot(want)
-}
-
 func setSessionCodexIdentity(s *Session, identities map[string]CodexIdentity) {
 	if s.Agent != "codex" {
 		return
@@ -488,8 +492,14 @@ func (s *state) codexAgentStarted(id, thread string) {
 	}
 }
 
+// untitledSubagent reports whether s is a Codex subagent thread with no
+// title of its own, which its parent's task names (codexTaskTitle).
+func untitledSubagent(s *Session) bool {
+	return s.Agent == "codex" && s.Title == "" && s.Role == codexRoleSubagent && s.ParentSession != ""
+}
+
 func setSessionCodexTaskTitle(s *Session, titles map[codexTaskTitle]string) {
-	if s.Agent != "codex" || s.Title != "" || s.Role != codexRoleSubagent || s.ParentSession == "" {
+	if !untitledSubagent(s) {
 		return
 	}
 	if name, ok := titles[codexTaskTitle{child: s.ID, parent: s.ParentSession}]; ok {
@@ -503,7 +513,9 @@ func setSessionCodexTaskTitle(s *Session, titles map[codexTaskTitle]string) {
 // rollout's identity had changed was ~277 MB of what 80 s of polls allocated
 // while an agent worked (#2278). The maps it hands out are shared: they are
 // only read.
-var codexIdentityMemo struct {
+var codexIdentityMemo codexIdentitiesKept
+
+type codexIdentitiesKept struct {
 	sync.Mutex
 	kept []keptIdentities // the last used first
 }
@@ -554,41 +566,75 @@ func codexIdentitySnapshot(files []file) map[string]CodexIdentity {
 	m := &codexIdentityMemo
 	m.Lock()
 	defer m.Unlock()
+	if k, ok := m.find(func(k *keptIdentities) bool { return k.madeFrom(files) }); ok {
+		return k.identities
+	}
+	return m.keep(codexIdentitiesFrom(files)).identities
+}
+
+// codexIdentitiesOfRows is codexIdentitySnapshot for identities read without
+// the parses (codexRows): the same maps are shared by both. last is what the
+// caller had until now, given back when nothing changed. from is kept.
+func codexIdentitiesOfRows(from []codexIdentityFrom, last keptIdentities) keptIdentities {
+	if last.identities != nil && slices.Equal(last.from, from) {
+		return last
+	}
+	m := &codexIdentityMemo
+	m.Lock()
+	defer m.Unlock()
+	if k, ok := m.find(func(k *keptIdentities) bool { return slices.Equal(k.from, from) }); ok {
+		return k
+	}
+	return m.keep(from)
+}
+
+// find is the kept identities is says yes to, put first.
+func (m *codexIdentitiesKept) find(is func(*keptIdentities) bool) (keptIdentities, bool) {
 	for i := range m.kept {
-		if m.kept[i].madeFrom(files) {
+		if is(&m.kept[i]) {
 			k := m.kept[i]
 			copy(m.kept[1:i+1], m.kept[:i])
 			m.kept[0] = k
-			return k.identities
+			return k, true
 		}
 	}
-	k := keptIdentities{identities: codexIdentitiesBuilt(files)}
-	for _, f := range files {
-		if f.agent == "codex" {
-			k.from = append(k.from, codexIdentityFromOf(f))
-		}
-	}
+	return keptIdentities{}, false
+}
+
+// keep builds the identities from and keeps them, in place of the ones used
+// longest ago.
+func (m *codexIdentitiesKept) keep(from []codexIdentityFrom) keptIdentities {
+	k := keptIdentities{from: from, identities: codexIdentitiesBuilt(from)}
 	if len(m.kept) < codexIdentityMemoSize {
 		m.kept = append(m.kept, keptIdentities{})
 	}
 	copy(m.kept[1:], m.kept[:len(m.kept)-1])
 	m.kept[0] = k
-	return k.identities
+	return k
 }
 
-func codexIdentitiesBuilt(files []file) map[string]CodexIdentity {
+// codexIdentitiesFrom is what files' Codex rollouts give their identities
+// from.
+func codexIdentitiesFrom(files []file) []codexIdentityFrom {
+	var from []codexIdentityFrom
+	for _, f := range files {
+		if f.agent == "codex" {
+			from = append(from, codexIdentityFromOf(f))
+		}
+	}
+	return from
+}
+
+func codexIdentitiesBuilt(rollouts []codexIdentityFrom) map[string]CodexIdentity {
 	identities := map[string]CodexIdentity{}
 	conflicts := map[string]bool{}
-	for _, f := range files {
-		if f.agent != "codex" {
-			continue
-		}
-		id := strings.TrimPrefix(f.key, "codex:")
+	for i := range rollouts {
+		from := &rollouts[i]
+		id := strings.TrimPrefix(from.key, "codex:")
 		identity := CodexIdentity{ID: id, Role: codexRoleUnknown}
 		conflict := false
-		if s := cache[f.path]; s != nil && s.CodexIdentity != nil {
-			identity = *s.CodexIdentity
-			conflict = s.more().CodexIdentityConflict
+		if from.known {
+			identity, conflict = from.identity, from.conflict
 			if identity.ID == "" {
 				identity.ID = id
 			}
@@ -658,17 +704,21 @@ func codexRoot(identity CodexIdentity, identities map[string]CodexIdentity) stri
 }
 
 // typeAfter is the word in quotes after the first key in b, or "".
-func typeAfter(b, key []byte) string {
+func typeAfterBytes(b, key []byte) []byte {
 	i := bytes.Index(b, key)
 	if i < 0 {
-		return ""
+		return nil
 	}
 	rest := b[i+len(key):]
 	j := bytes.IndexByte(rest, '"')
 	if j < 0 {
-		return ""
+		return nil
 	}
-	return string(rest[:j])
+	return rest[:j]
+}
+
+func typeAfter(b, key []byte) string {
+	return string(typeAfterBytes(b, key))
 }
 
 // Read compaction identity/usage without decoding its potentially multi-MB
@@ -688,7 +738,7 @@ func codexBody(s *state, b []byte, main bool) {
 	if at.IsZero() {
 		at = tsAt(b, false)
 	}
-	if typeAfter(b[:min(len(b), 1024)], cxType) == "compacted" {
+	if string(typeAfterBytes(b[:min(len(b), 1024)], cxType)) == "compacted" {
 		codexApply(s, codexState(s).compacted(at, s.Model, cxCompactionIn(b)))
 		return
 	}
@@ -727,7 +777,7 @@ func codexBody(s *state, b []byte, main bool) {
 		codexState(s).context(session, "", "")
 		codexState(s).beginSnapshot(at, p.ID, p.cxHistorySnapshot)
 		if s.ID == "" {
-			codexState(s).forkedFrom(s.parsePath, p.ForkedFrom)
+			codexState(s).forkedFrom(s.pathRead(), p.ForkedFrom)
 			s.ID = p.ID
 			if s.Provider = p.ModelProvider; s.Provider == "" {
 				s.Provider = "openai"
@@ -815,7 +865,7 @@ func codexBody(s *state, b []byte, main bool) {
 // escaped. A message laid out otherwise is left to be read whole.
 func cxFastPrompt(s *state, at time.Time, b []byte, main bool) bool {
 	h := b[:min(len(b), 1024)]
-	if typeAfter(h, cxType) != "response_item" || typeAfter(h, cxPayload) != "message" || typeAfter(h, cxRole) != "user" {
+	if string(typeAfterBytes(h, cxType)) != "response_item" || string(typeAfterBytes(h, cxPayload)) != "message" || string(typeAfterBytes(h, cxRole)) != "user" {
 		return false
 	}
 	found, typed := false, false
@@ -894,7 +944,7 @@ func cxUsageIn(b, key []byte) (*cxUsage, bool) {
 // cxFastCount counts a token_count line from its usage objects alone; false
 // when the line is laid out otherwise and wants decoding.
 func cxFastCount(s *state, at time.Time, b []byte) bool {
-	if h := b[:min(len(b), 1024)]; typeAfter(h, cxType) != "event_msg" || typeAfter(h, cxPayload) != "token_count" {
+	if h := b[:min(len(b), 1024)]; string(typeAfterBytes(h, cxType)) != "event_msg" || string(typeAfterBytes(h, cxPayload)) != "token_count" {
 		return false
 	}
 	if bytes.Contains(b[:min(len(b), 1024)], cxInfo) {

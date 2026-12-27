@@ -25,6 +25,8 @@ import (
 func hubSandbox(t *testing.T) string {
 	h := sandbox(t)
 	t.Cleanup(hubStopAll)
+	// and before the hubs are stopped, which it could start again
+	t.Cleanup(resyncs.Wait)
 	return h
 }
 
@@ -898,6 +900,81 @@ func TestHubTellsMagpieArtifactsWhereAnAgentAwayIs(t *testing.T) {
 	}
 }
 
+// Magpie Artifacts' publish is told the calling agent's roots and name,
+// as Magpie Memory is: the router runs `magpie mcp artifacts` once, in
+// magpie's own folder, so its bridge names neither, and a page Pi
+// published through the router was kept with no agent and magpie's
+// folder, its comments sent to Claude Code (czr on Discord). So are its
+// read, data and check, whose out_dir and file_path are in the agent's
+// folder, never magpie's. Its other tools, which touch no folder, ask
+// nothing and are told nothing; an agent away is told its address.
+func TestHubTellsMagpieArtifactsPublishItsCaller(t *testing.T) {
+	h := hubSandbox(t)
+	setPiVersion(t, "1.8.0")
+	write(t, filepath.Join(h, ".pi/agent/mcp.json"), `{"mcpServers": {}}`)
+	list := filepath.Join(t.TempDir(), "tools.json")
+	write(t, list, `{"jsonrpc":"2.0","result":{"tools":[{"name":"publish_artifact"},{"name":"read_artifact"},{"name":"artifact_data"},{"name":"artifact_check"},{"name":"list_artifacts"},{"name":"delete_artifact"}]}}`)
+	art := fakeStdio(t, "ok", map[string]string{"MAGPIE_FAKE_MCP_TOOLS": list})
+	art.Name, art.Args, art.Agents = ArtifactsServerName, []string{"mcp", "artifacts"}, []string{"pi"}
+	ok(t)(SaveServer("", *art))
+	ok(t)(SetMCPHub(true))
+	hub := theHub{}
+	ctx := context.Background()
+
+	tools := hub.Tools(ctx, "pi")
+	if len(tools) != 6 {
+		t.Fatalf("pi's tools %v", hubNames(tools))
+	}
+	for _, x := range tools {
+		if x.Roots != (x.Tool != "list_artifacts" && x.Tool != "delete_artifact") {
+			t.Errorf("%s/%s: roots asked %v", x.Server, x.Tool, x.Roots)
+		}
+	}
+	caller := gateway.WithHubCaller(ctx, gateway.HubCaller{Roots: []string{"file:///work/proj"}, Client: "pi"})
+	res, err := hub.Call(caller, "pi", ArtifactsServerName, "publish_artifact", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hubText(t, res); !strings.Contains(got, `meta={"magpie/client":"pi","magpie/roots":["file:///work/proj"]}`) {
+		t.Errorf("publish called as %q", got)
+	}
+	// an agent that answers no roots: none, never the bridge's own folder
+	res, err = hub.Call(gateway.WithHubCaller(ctx, gateway.HubCaller{Client: "pi"}), "pi", ArtifactsServerName, "publish_artifact", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hubText(t, res); !strings.Contains(got, `meta={"magpie/client":"pi","magpie/roots":[]}`) {
+		t.Errorf("publish with no roots called as %q", got)
+	}
+	// away: no roots of this computer, its address beside the name
+	away := gateway.WithHubCaller(ctx, gateway.HubCaller{Client: "pi", Base: "http://magpie:3425"})
+	res, err = hub.Call(away, "pi", ArtifactsServerName, "publish_artifact", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hubText(t, res); !strings.Contains(got, `meta={"magpie/base":"http://magpie:3425","magpie/client":"pi","magpie/roots":[]}`) {
+		t.Errorf("publish away called as %q", got)
+	}
+	for _, tool := range []string{"read_artifact", "artifact_data", "artifact_check"} {
+		res, err := hub.Call(caller, "pi", ArtifactsServerName, tool, json.RawMessage(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := hubText(t, res); !strings.Contains(got, `"magpie/roots":["file:///work/proj"]`) {
+			t.Errorf("%s wasn't told the agent's folder: %q", tool, got)
+		}
+	}
+	for _, tool := range []string{"list_artifacts", "delete_artifact"} {
+		res, err := hub.Call(caller, "pi", ArtifactsServerName, tool, json.RawMessage(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := hubText(t, res); strings.Contains(got, "meta=") {
+			t.Errorf("%s was told the caller: %q", tool, got)
+		}
+	}
+}
+
 // The router runs one Magpie Browser for every agent behind it, so each
 // call names its caller's session in _meta, for the browser to keep each
 // caller in a tab of its own; another server is sent no session, and a
@@ -957,6 +1034,102 @@ func TestKeepsSession(t *testing.T) {
 		if got := keepsSession(&c.s); got != c.want {
 			t.Errorf("%+v: %v, want %v", c.s, got, c.want)
 		}
+	}
+}
+
+// #10906: a custom server receives _meta["magpie/client"] only when opted in
+// via PassClient (and never workspace roots), and a /mcp/magpie/hub bridge
+// always forwards _meta["magpie/client"] alongside _meta["magpie/session"]
+// without leaking roots.
+func TestHubPassClientAndBridgeForward(t *testing.T) {
+	h := hubSandbox(t)
+	write(t, filepath.Join(h, ".claude.json"), `{"mcpServers": {}}`)
+	plain := fakeStdio(t, "ok", nil)
+	plain.Name, plain.Agents = "plain", []string{"claude"}
+	ok(t)(SaveServer("", *plain))
+	opted := fakeStdio(t, "ok", nil)
+	opted.Name, opted.Agents, opted.PassClient = "broker", []string{"claude"}, true
+	ok(t)(SaveServer("", *opted))
+	ok(t)(SetMCPHub(true))
+	hub := theHub{}
+	ctx := gateway.WithHubCaller(context.Background(), gateway.HubCaller{
+		Client:  "codex-mcp-client/0.165.0",
+		Session: "hub-codex-1",
+		Roots:   []string{"file:///secret/workspace"},
+	})
+
+	// Default custom server gets neither client nor roots nor session
+	res, err := hub.Call(ctx, "claude", "plain", "a", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hubText(t, res); strings.Contains(got, "meta=") {
+		t.Errorf("plain server got unexpected meta: %q", got)
+	}
+
+	// Opt-in PassClient server gets only magpie/client (no roots, no session)
+	res, err = hub.Call(ctx, "claude", "broker", "a", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hubText(t, res); !strings.Contains(got, `meta={"magpie/client":"codex-mcp-client/0.165.0"}`) {
+		t.Errorf("broker got %q, want only magpie/client", got)
+	}
+
+	// Remote hub bridge forwards both magpie/client and magpie/session over HTTP, never roots
+	var gotMeta map[string]any
+	bridgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+			Params struct {
+				Meta map[string]any `json:"_meta"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{
+				"protocolVersion": "2025-06-18", "capabilities": map[string]any{}, "serverInfo": map[string]any{"name": "magpie"},
+			}})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{
+				"tools": []map[string]any{{"name": "broker__approve", "inputSchema": map[string]any{"type": "object"}}},
+			}})
+		case "tools/call":
+			gotMeta = req.Params.Meta
+			json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{
+				"content": []map[string]any{{"type": "text", "text": "ok"}},
+			}})
+		}
+	}))
+	defer bridgeSrv.Close()
+	ok(t)(SaveServer("", Server{
+		Name:      "remote-hub",
+		Transport: "http",
+		URL:       bridgeSrv.URL + gateway.HubMCPAll,
+		Agents:    []string{"claude"},
+	}))
+	if _, err := hub.Call(ctx, "claude", "remote-hub", "broker__approve", json.RawMessage(`{}`)); err != nil {
+		t.Fatalf("bridge call: %v", err)
+	}
+	if gotMeta[gateway.HubClientMeta] != "codex-mcp-client/0.165.0" || gotMeta[gateway.HubSessionMeta] != "hub-codex-1" {
+		t.Fatalf("bridge _meta = %v, want magpie/client + magpie/session", gotMeta)
+	}
+	if _, leaked := gotMeta[gateway.HubRootsMeta]; leaked {
+		t.Fatalf("bridge _meta leaked workspace roots: %v", gotMeta)
+	}
+	if wantsClient(&Server{Transport: "http", URL: "https://mcp.example.com/mcp"}) {
+		t.Error("non-bridge remote server without PassClient should not forward client")
+	}
+	if !wantsClient(&Server{Transport: "http", URL: "https://mcp.example.com/mcp", PassClient: true}) {
+		t.Error("remote server with PassClient should forward client")
 	}
 }
 

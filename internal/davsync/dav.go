@@ -151,6 +151,9 @@ func newRemote(c Config) (remote, error) {
 	if c.Azure() {
 		return newAzure(c)
 	}
+	if c.GDrive() {
+		return newGDrive(c)
+	}
 	return newDAV(c)
 }
 
@@ -164,6 +167,9 @@ type dav struct {
 	noCondRead bool
 	// noMove: writes go straight to the real name (version.NoMove)
 	noMove bool
+	// userAgent is Config.UserAgent, "" for Go's own
+	userAgent string
+	sub       sub
 }
 
 func newDAV(c Config) (*dav, error) {
@@ -171,11 +177,15 @@ func newDAV(c Config) (*dav, error) {
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 		return nil, fmt.Errorf("%q is not a WebDAV address (https://…)", c.URL)
 	}
+	ua, err := c.userAgent()
+	if err != nil {
+		return nil, err
+	}
 	u.Path = strings.TrimRight(u.Path, "/")
 	// a server that asks for Digest instead of Basic is answered (digest.go)
 	client := *syncClient
-	client.Transport = &digestTransport{next: syncClient.Transport}
-	return &dav{base: u, user: c.User, pass: c.Password, client: &client}, nil
+	client.Transport = &digestTransport{next: syncTransport(ua)}
+	return &dav{base: u, user: c.User, pass: c.Password, client: &client, userAgent: ua}, nil
 }
 
 func (d *dav) url(parts ...string) string {
@@ -216,7 +226,7 @@ func (d *dav) send(ctx context.Context, method, u string, body []byte, h map[str
 	}
 	if res.StatusCode == http.StatusUnauthorized {
 		res.Body.Close()
-		return nil, errLogin
+		return nil, d.refused()
 	}
 	if err := limited("WebDAV", res.StatusCode, res.Header); err != nil {
 		res.Body.Close()
@@ -227,11 +237,22 @@ func (d *dav) send(ctx context.Context, method, u string, body []byte, h map[str
 
 var errLogin = errors.New("the WebDAV server refused the user name or password (HTTP 401)")
 
+// refused is what the server's 401 means.
+func (d *dav) refused() error {
+	if appBound(d.base.Hostname(), d.userAgent, http.StatusUnauthorized) {
+		return errPasswordApp
+	}
+	return errLogin
+}
+
 // forbidden says why a 403 was: servers answer it for a folder that isn't
 // there as much as for one the account may not use — a Synology does for a
 // shared folder not made — so the folder in the address is looked at first,
 // and then magpie's own folder inside it, where the write went.
 func (d *dav) forbidden(ctx context.Context) error {
+	if appBound(d.base.Hostname(), d.userAgent, http.StatusForbidden) {
+		return errPasswordApp
+	}
 	dir := d.base.Path
 	if dir == "" {
 		dir = "/"
@@ -246,7 +267,7 @@ func (d *dav) forbidden(ctx context.Context) error {
 			res.Body.Close()
 			switch {
 			case res.StatusCode == http.StatusUnauthorized:
-				return errLogin
+				return d.refused()
 			case res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusConflict || res.StatusCode == http.StatusGone:
 				return fmt.Errorf("there is no folder %s on the WebDAV server (HTTP 403): make it there first, or leave it out of the address", dir)
 			case res.StatusCode >= 200 && res.StatusCode < 300:
@@ -455,7 +476,13 @@ func tempName(data []byte) string {
 	return tempFor(h)
 }
 
-func tempFor(head string) string { return file + "." + head[:min(len(head), 16)] + ".part" }
+func tempFor(head string) string { return file + "." + head[:min(len(head), 16)] + tempExt }
+
+// tempExt ends the temporary file's name. It was .part once, a
+// name Nextcloud keeps for its own uploads and answers 400 to, whatever its
+// config says, so every write over a backup there failed (#8863; fadelldan
+// on X).
+const tempExt, oldTempExt = ".tmp", ".part"
 
 // dropTemp removes the temporary file the write s went up as, if a cut
 // left one there.
@@ -464,6 +491,8 @@ func (d *dav) dropTemp(ctx context.Context, s *sending) {
 		return
 	}
 	d.drop(ctx, tempFor(s.Head))
+	// one cut off by a magpie from before tempExt changed
+	d.drop(ctx, strings.TrimSuffix(tempFor(s.Head), tempExt)+oldTempExt)
 }
 
 // drop removes name from magpie's folder: best effort, on its own short
@@ -476,6 +505,28 @@ func (d *dav) drop(ctx context.Context, name string) {
 		res.Body.Close()
 	}
 }
+
+// nameRefused is a PUT answer that may be about the temporary file's name
+// and not about the write: the name isn't one the server takes (400, 422),
+// or files of its kind aren't allowed there (403, 405, 415). The write then
+// goes straight to the real name, and a refusal of that one is said as it is.
+func nameRefused(code int) bool {
+	switch code {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusMethodNotAllowed,
+		http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
+		return true
+	}
+	return false
+}
+
+// statusError is a write the server refused, with the status it answered.
+type statusError struct {
+	code int
+	err  error
+}
+
+func (e *statusError) Error() string { return e.err.Error() }
+func (e *statusError) Unwrap() error { return e.err }
 
 // moveRefused is a MOVE answer that says the server can't do it here: not
 // as asked (400), not allowed (403, 405), not done (501), not to that
@@ -523,6 +574,10 @@ func (d *dav) putMoved(ctx context.Context, data []byte, etag string) (v version
 	tmp := tempName(data)
 	if _, err := d.putAs(ctx, tmp, data, ""); err != nil {
 		d.drop(ctx, tmp)
+		if se := (*statusError)(nil); errors.As(err, &se) && nameRefused(se.code) {
+			d.noMove = true
+			return version{}, false, nil
+		}
 		return version{}, true, err
 	}
 	res, err := d.send(ctx, "MOVE", d.url(folder, tmp), nil, map[string]string{"Destination": real, "Overwrite": "T"})
@@ -619,7 +674,7 @@ func (d *dav) putAs(ctx context.Context, name string, data []byte, etag string) 
 		case res.StatusCode == http.StatusPreconditionFailed:
 			return version{}, errChanged
 		case res.StatusCode == http.StatusForbidden && (try > 0 || d.there(ctx, d.url(folder)+"/")):
-			return version{}, d.forbidden(ctx)
+			return version{}, &statusError{res.StatusCode, d.forbidden(ctx)}
 		// a 403 for a folder not there (a Synology) is made as a 404 is
 		case (res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusConflict || res.StatusCode == http.StatusForbidden) && try == 0:
 			if err := d.mkcol(ctx); err != nil {
@@ -629,7 +684,7 @@ func (d *dav) putAs(ctx context.Context, name string, data []byte, etag string) 
 		case res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusConflict:
 			return version{}, d.nowhere(ctx, res.StatusCode)
 		}
-		return version{}, fmt.Errorf("writing %s to the WebDAV server: HTTP %d", name, res.StatusCode)
+		return version{}, &statusError{res.StatusCode, fmt.Errorf("writing %s to the WebDAV server: HTTP %d", name, res.StatusCode)}
 	}
 }
 

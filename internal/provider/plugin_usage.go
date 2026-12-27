@@ -167,11 +167,43 @@ func isAgySwitchReading(ctx context.Context) bool {
 	return on
 }
 
+// agyAutoReadKey marks a context as magpie's own ten-minute reading of the
+// account agy is on (agyAutoReading), where an agy-cli that knows
+// usageCmdOnly checks the agy it runs itself. Switch automatically uses
+// agySwitchReadKey alone, so its reads stay on printOnly without
+// usageCmdOnly.
+type agyAutoReadKey struct{}
+
+// agyAutoReadCtx is ctx as agyAutoReading's own usageCmdOnly read.
+func agyAutoReadCtx(ctx context.Context) context.Context {
+	return context.WithValue(ctx, agyAutoReadKey{}, true)
+}
+
+// isAgyAutoReadCtx says ctx is agyAutoReadCtx's.
+func isAgyAutoReadCtx(ctx context.Context) bool {
+	on, _ := ctx.Value(agyAutoReadKey{}).(bool)
+	return on
+}
+
 // errUsageWithheld is a usageWithheld provider's reading asked for anyway.
 const errUsageWithheld = "magpie doesn't read this provider's usage"
 
 // signInGone is a plugin's usage saying the account's sign-in is gone.
 var signInGone = lazyre.New(`(?i)sign-in has (expired|lapsed)|sign in again`)
+
+// readsLessTimed are the plugins that ask their vendor for less on a read
+// magpie makes by itself (plugin.AccountUsageTimed). Only they are told
+// which reads those are: a refresh reads their accounts again though one
+// was read by itself within the minute (cachedLoginReading), and another
+// plugin's vendor would be asked twice for the same.
+var readsLessTimed = map[string]bool{"workbuddy": true, "workbuddy-ai": true}
+
+// ownTimedRead is whether a read of l made with ctx is magpie's own, of a
+// plugin in readsLessTimed: the user didn't ask for it (Asked).
+func ownTimedRead(ctx context.Context, l Login) bool {
+	id, ok := strings.CutPrefix(l.Agent, "plugin:")
+	return ok && readsLessTimed[id] && !wasAsked(ctx)
+}
 
 // pluginLoginQuota is the allowance of one of a plugin provider's
 // accounts, l.Agent being "plugin:" and its id.
@@ -179,12 +211,21 @@ func pluginLoginQuota(ctx context.Context, l Login) SubscriptionQuota {
 	pp, ok := pluginOfAgent(l.Agent)
 	name, icon := pluginCard(pp)
 	q := SubscriptionQuota{Provider: PluginID(pp.ID), Name: name, Icon: icon, Plan: l.Plan, User: l.User, Windows: []QuotaWindow{}}
+	if WalletPastPlan(pp.ID) {
+		q.Wallet = pp.ID
+	}
 	if !ok {
 		q.Error = "no such plugin provider"
 		return q
 	}
+	// asked through the account's own proxy, whoever called: loginQuota
+	// sets it for its own reads, and a refresh of agy-tui's or agy-cli's
+	// card (agyTUICardFetches, agyAskedCard) and Switch automatically's
+	// read come here with the provider's alone (#10413)
+	ctx = ViaLogin(ctx, PluginID(pp.ID), l.User)
 	asked := readWhenAsked(pp.ID) && isAgyAsked(ctx)
-	if usageWithheld[pp.ID] && !isAgySwitchReading(ctx) && !asked {
+	autoOnly := pp.ID == agyCLIID && isAgyAutoReadCtx(ctx)
+	if usageWithheld[pp.ID] && !isAgySwitchReading(ctx) && !autoOnly && !asked {
 		q.Error = errUsageWithheld
 		return q
 	}
@@ -203,7 +244,7 @@ func pluginLoginQuota(ctx context.Context, l Login) SubscriptionQuota {
 	// (`agy usage` on agy 1.5.22 and later, `agy -p /usage` before;
 	// agy_asked.go), never agy acp or agy's TUI; an agy-cli too old to be
 	// asked so isn't asked
-	printOnly := pp.ID == agyCLIID && (asked || isAgySwitchReading(ctx))
+	printOnly := pp.ID == agyCLIID && (asked || isAgySwitchReading(ctx) || autoOnly)
 	if printOnly && agyPluginOld(pp) {
 		q.Error = errAgyPluginOld
 		return q
@@ -218,12 +259,20 @@ func pluginLoginQuota(ctx context.Context, l Login) SubscriptionQuota {
 		// which Switch automatically's reading never does (plugins#1923);
 		// agy-tui reads with `agy usage` in the account's home either way
 		read = plugin.AccountUsageAsked
+	case autoOnly:
+		read = plugin.AccountUsageCmdOnly
 	case printOnly:
 		read = plugin.AccountUsagePrintOnly
+	case ownTimedRead(ctx, l):
+		read = plugin.AccountUsageTimed
 	}
 	u, err := read(ctx, pp.ID, key)
 	if err != nil {
 		q.Error = err.Error()
+		return q
+	}
+	if u.NotRead {
+		q.notRead = true
 		return q
 	}
 	// the plugin says what the read means for the sign-in, as a built-in's
@@ -303,6 +352,9 @@ func namedModelWindows(q SubscriptionQuota, models []plugin.Model) SubscriptionQ
 
 // quotaOfPlugin fills q with what the plugin told.
 func quotaOfPlugin(q SubscriptionQuota, u plugin.Usage) SubscriptionQuota {
+	if k := quotaKind(u.Kind, ""); k != "" {
+		q.Kind = k
+	}
 	if u.Plan != "" {
 		q.Plan = u.Plan
 	}
@@ -321,7 +373,7 @@ func quotaOfPlugin(q SubscriptionQuota, u plugin.Usage) SubscriptionQuota {
 			q.Resets.Until = &t
 		}
 		for _, e := range r.Each {
-			c := ResetCard{Window: e.Window}
+			c := ResetCard{Window: e.Window, ID: e.ID}
 			if t, err := time.Parse(time.RFC3339, e.Until); err == nil {
 				c.Until = &t
 			}
@@ -338,6 +390,14 @@ func quotaOfPlugin(q SubscriptionQuota, u plugin.Usage) SubscriptionQuota {
 			// a wallet's balance: a reading, though it tells no share (#3950)
 			b := *x.Balance
 			w.Balance = &b
+			// told in the plugin's words, the figure still a reading
+			// (#9532)
+			w.BalanceText = x.BalanceText
+		}
+		if x.Marker != nil {
+			// a line on the meter, display only (#9314)
+			m := max(0, min(100, *x.Marker))
+			w.Marker = &m
 		}
 		used := x.Used
 		if used == nil && x.Limit > 0 && x.Amount > 0 && x.Balance == nil {
@@ -374,10 +434,17 @@ func quotaOfPlugin(q SubscriptionQuota, u plugin.Usage) SubscriptionQuota {
 		if t, err := time.Parse(time.RFC3339, x.ResetsAt); err == nil {
 			w.ResetsAt = &t
 		}
+		// when the window began, in the vendor's words: a subscription's
+		// month has no length its name or span tells (plugins#2849). One
+		// that isn't before the reset says nothing.
+		if t, err := time.Parse(time.RFC3339, x.StartsAt); err == nil && (w.ResetsAt == nil || t.Before(*w.ResetsAt)) {
+			w.StartsAt = &t
+		}
 		if t, err := time.Parse(time.RFC3339, x.RunsOutAt); err == nil {
 			w.RunsOutAt, w.RunsOut = &t, x.RunsOut
 		}
 		w.Outlasts = max(0, x.Outlasts)
+		w.Free = x.Free
 		w.matches, w.models, w.notModels = windowMatches(x.Models, x.NotModels)
 		q.Windows = append(q.Windows, w)
 	}
@@ -450,8 +517,8 @@ func bareID(id string) (string, bool) {
 // pluginUsageFetches are a card's fetch for each plugin account that
 // tells its allowance, but those placed already where their built-in's
 // cards were.
-func pluginUsageFetches(via func(string) context.Context, hidden, placed map[string]bool) []func() SubscriptionQuota {
-	var out []func() SubscriptionQuota
+func pluginUsageFetches(via func(string) context.Context, hidden, placed map[string]bool) []cardFetch {
+	var out []cardFetch
 	for _, pp := range plugin.Cached() {
 		id := PluginID(pp.ID)
 		if hidden[id] || placed[pp.ID] {
@@ -467,7 +534,7 @@ func pluginUsageFetches(via func(string) context.Context, hidden, placed map[str
 }
 
 // pluginUsageFetchesOf are the cards of the plugin provider id.
-func pluginUsageFetchesOf(via func(string) context.Context, id string) []func() SubscriptionQuota {
+func pluginUsageFetchesOf(via func(string) context.Context, id string) []cardFetch {
 	for _, pp := range plugin.Cached() {
 		if pp.ID == id {
 			return perLogin(via(id), pluginUsageLogins(pp), pluginCardFace(pp))
@@ -492,5 +559,5 @@ func PluginAllowanceForTest(usage []byte, now time.Time) Allowance {
 	if json.Unmarshal(usage, &u) != nil {
 		return nil
 	}
-	return allowanceOf(quotaOfPlugin(SubscriptionQuota{}, u).Windows, now)
+	return allowanceOf(aheadWindows(quotaOfPlugin(SubscriptionQuota{}, u), "", now, false), now)
 }

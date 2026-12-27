@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -87,6 +88,8 @@ func isolate(t testing.TB) {
 	oldDownload := downloadClaudeCode
 	downloadClaudeCode = func(context.Context) error { return errors.New("no Claude Code download in tests") }
 	t.Cleanup(func() { downloadClaudeCode = oldDownload })
+	// and a download a test started (FetchClaudeCode) ends with it
+	t.Cleanup(endClaudeCodeFetch)
 	// the machine's own devin, if it has one, is no test's
 	DevinExecutable = func() string { return "" }
 	// nor the login shell's Gemini key (agy's, import_agy.go)
@@ -98,6 +101,9 @@ func isolate(t testing.TB) {
 	oldAgyKeyring := agyKeyringHere
 	agyKeyringHere = func() (agyKeyring, error) { return nil, errors.New("no system keyring in tests") }
 	t.Cleanup(func() { agyKeyringHere = oldAgyKeyring })
+	// nor a keychain read another test made, or what it read (#9846)
+	endKeychainRuns(t)
+	t.Cleanup(func() { endKeychainRuns(t) })
 	forgetClaudeCredential()
 	forgetClaudeStatus()
 	devinStatus.forget()
@@ -140,6 +146,31 @@ func isolate(t testing.TB) {
 		forgetClaudeStatus()
 		devinStatus.forget()
 	})
+}
+
+// endKeychainRuns waits for the keychain reads run apart from their
+// callers (keychainHeld) to end, a minute at most, and drops them and
+// what Claude Code's sign-in was last read as: a test that starts one
+// that waits (a fake `security` that hangs) lets it go first.
+func endKeychainRuns(t testing.TB) {
+	t.Helper()
+	keychainRuns.Lock()
+	runs := slices.Collect(maps.Values(keychainRuns.m))
+	keychainRuns.Unlock()
+	for _, r := range runs {
+		select {
+		case <-r.done:
+		case <-time.After(time.Minute):
+			t.Errorf("a keychain read still ran a minute on")
+		}
+	}
+	keychainRuns.Lock()
+	clear(keychainRuns.m)
+	keychainRuns.Unlock()
+	claudeCacheMu.Lock()
+	claudeCacheC, claudeCacheLoc, claudeCacheOK = claudeCredentials{}, claudeCredentialLocation{}, false
+	claudeCacheMu.Unlock()
+	claudeKeychainUnread.Store(false)
 }
 
 func TestAccountsAreProviders(t *testing.T) {
@@ -295,20 +326,9 @@ func TestAccountsAreProviders(t *testing.T) {
 // InUseLogin left its Allowances read past firstWait (#3174).
 func endReadsOut(t testing.TB, when string) {
 	t.Helper()
-	deadline := time.After(time.Minute) // a read gives up after 30s
-	for {
-		readsOut.Lock()
-		n, idle := readsOut.n, readsOut.idle
-		readsOut.Unlock()
-		if n == 0 {
-			return
-		}
-		select {
-		case <-idle:
-		case <-deadline:
-			t.Errorf("%d allowance or usage reads still ran a minute %s", n, when)
-			return
-		}
+	// a read gives up after 30s
+	if n := ReadsOutEnded(time.Minute); n > 0 {
+		t.Errorf("%d allowance or usage reads still ran a minute %s", n, when)
 	}
 }
 
@@ -643,6 +663,9 @@ func TestLastRole(t *testing.T) {
 		`{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t"},{"type":"text","text":"and"}]}]}`: "user",
 		`{"messages":[{"role":"user","content":"hi"}]}`:                                                                    "user",
 		`not json`: "",
+		// an Interactions turn: the user's input, the results of the model's calls
+		`{"input":[{"type":"user_input","content":[{"type":"text","text":"hi"}]}]}`:                                                                                                    "user",
+		`{"input":[{"type":"user_input","content":[]},{"type":"function_call","id":"c","name":"f","arguments":{}},{"type":"function_result","call_id":"c","name":"f","result":"ok"}]}`: "",
 	} {
 		if got := lastRole([]byte(body)); got != want {
 			t.Errorf("lastRole(%s) = %q, want %q", body, got, want)

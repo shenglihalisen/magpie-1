@@ -37,6 +37,7 @@ type Active struct {
 type inflight struct {
 	id      int64
 	agent   string
+	codex   bool
 	session string
 	start   time.Time
 	route   atomic.Pointer[Route]
@@ -63,12 +64,17 @@ type inflights struct {
 	mu  sync.Mutex
 	seq int64
 	m   map[int64]*inflight
+	// ended: the reply tokens of those that ended, estimated as Output
+	// reads them, added as each leaves m (under mu, so a read sees a
+	// reply's tokens once, in flight or ended)
+	ended int64
 }
 
 // add counts r in and answers it with its inflight on its context, and the
 // func that counts it out.
 func (l *inflights) add(r *http.Request) (*http.Request, func()) {
-	f := &inflight{agent: callerFrom(r).agent, session: sessionOf(r.Header), start: time.Now()}
+	agent := callerFrom(r).agent
+	f := &inflight{agent: agent, codex: agent == "codex" || fromCodex(r.Header), session: sessionOf(r.Header), start: time.Now()}
 	l.mu.Lock()
 	if l.m == nil {
 		l.m = map[int64]*inflight{}
@@ -78,8 +84,10 @@ func (l *inflights) add(r *http.Request) (*http.Request, func()) {
 	l.m[f.id] = f
 	l.mu.Unlock()
 	return r.WithContext(context.WithValue(r.Context(), inflightKey{}, f)), func() {
+		tok := f.live.Load().tokens()
 		l.mu.Lock()
 		delete(l.m, f.id)
+		l.ended += tok
 		l.mu.Unlock()
 	}
 }

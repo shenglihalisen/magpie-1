@@ -56,6 +56,7 @@ const strings = [
   "{manager} installed it there: update it with {cmd}",
   "It was built from source: update it the way it was built.",
   "magpie can't replace itself where it runs on that computer: update it there.",
+  "An update to {v} was pushed from here. It restarts into it once nothing is in flight.",
 ];
 
 const rows = [
@@ -80,7 +81,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", serve(lang, rows));
         await page.goto("http://magpie.test/?view=providers");
-        await page.locator(".row.provider").first().waitFor();
+        await page.locator(".row.provider[data-id]").first().waitFor();
         const rup = (name) => page.locator(".row.provider", { hasText: name }).first().locator(".sub .rup");
         const s = said[lang];
         for (const [name, text] of [["Home", s.updating], ["NAS", s.cant], ["Arch", s.cant], ["Lab", s.off], ["Old", s.there]]) {

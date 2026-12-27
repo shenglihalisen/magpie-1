@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,7 +13,9 @@ import (
 	"testing"
 
 	"github.com/yetone/magpie/internal/agentenv"
+	"github.com/yetone/magpie/internal/backup"
 	"github.com/yetone/magpie/internal/davsync"
+	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -236,5 +239,111 @@ func TestWebdavCmd(t *testing.T) {
 	}
 	if len(second.file()) == 0 {
 		t.Fatal("off took the file off the server")
+	}
+}
+
+// The CLI's preview and sync result name a rotating sign-in that stays on
+// the computer it came from (#9861), without copying its token.
+func TestWebdavCmdReportsRotatingSignInStay(t *testing.T) {
+	webdavHome(t)
+	server := newDAVServer(t, "pw")
+	if err := plugin.EditAuth(func(m map[string]json.RawMessage) (bool, error) {
+		m["minimax-code"] = json.RawMessage(`{"type":"oauth","access":"mini-a","refresh":"mini-r","expires":5000,"accountId":"a@x.com"}`)
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	piped(t, "pw", "correct horse")
+	if _, err := stdoutOf(t, func() error {
+		return webdavCmd([]string{"on", server.url, "user=me", "sign-ins=yes"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	webdavHome(t)
+	cfg := davsync.Config{URL: server.url, User: "me", Password: "pw", Passphrase: "correct horse", SignIns: true}
+	if err := davsync.Configure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := stdoutOf(t, func() error { return webdavCmd([]string{"preview"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(preview, "minimax-code") || !strings.Contains(preview, "stay") {
+		t.Fatalf("the preview doesn't report the sign-in that stays on the other computer:\n%s", preview)
+	}
+	t.Logf("preview output:\n%s", preview)
+	result, err := stdoutOf(t, func() error { return webdavCmd([]string{"now"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(result, "minimax-code") || !strings.Contains(result, "stay") {
+		t.Fatalf("the sync result doesn't report the sign-in that stays on the other computer:\n%s", result)
+	}
+	t.Logf("sync result output:\n%s", result)
+	again, err := stdoutOf(t, func() error { return webdavCmd([]string{"preview"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(again, "minimax-code") || !strings.Contains(again, "stay") {
+		t.Fatalf("an unchanged preview stopped reporting the sign-in that stays elsewhere:\n%s", again)
+	}
+	b, err := backup.Open(server.file(), cfg.Passphrase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.SignIns == nil || b.SignIns.Stay["minimax-code"] == "" {
+		t.Fatalf("the synced bundle lost the Stay information: %+v", b.SignIns)
+	}
+	auth, err := plugin.AuthEntries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := auth["minimax-code"]; ok {
+		t.Fatal("the rotating sign-in was copied to the second computer")
+	}
+}
+
+// session-titles goes with the usage (cheez_ai on X): asked for without it,
+// it is refused and nothing is kept; with it, it is kept and said.
+func TestSessionTitlesGoWithTheUsage(t *testing.T) {
+	webdavHome(t)
+	srv := newDAVServer(t, "pw")
+	piped(t, "pw", "correct horse")
+	if err := webdavCmd([]string{"on", srv.url, "user=me", "session-titles=yes"}); err == nil || !strings.Contains(err.Error(), "usage=yes session-titles=yes") {
+		t.Fatalf("titles with no usage: %v", err)
+	}
+	if _, on := davsync.Load(); on {
+		t.Fatal("refused, and yet sync is on")
+	}
+	piped(t, "pw", "correct horse")
+	if err := webdavCmd([]string{"on", srv.url, "user=me", "usage=yes"}); err != nil {
+		t.Fatal(err)
+	}
+	said := func() string {
+		out, err := stdoutOf(t, func() error { return webdavCmd(nil) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if c, _ := davsync.Load(); c.SessionTitles || strings.Contains(said(), "session titles") {
+		t.Fatal("the titles went unasked")
+	}
+	if err := webdavCmd([]string{"set", "session-titles=yes"}); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := davsync.Load(); !c.SessionTitles || !strings.Contains(said(), "with session titles") {
+		t.Fatalf("not kept or not said:\n%s", said())
+	}
+	// off with the usage, and not on again when the usage is
+	if err := webdavCmd([]string{"set", "usage=no"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := webdavCmd([]string{"set", "usage=yes"}); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := davsync.Load(); !c.Usage || c.SessionTitles {
+		t.Fatalf("the usage on again brought the titles back: %+v", c)
 	}
 }

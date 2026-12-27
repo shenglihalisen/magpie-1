@@ -5,6 +5,8 @@
 // one shows the library's skills it has (ticked, read from
 // ~/.agents/skills itself) and those only in its own folder, and All
 // agents brings the rest back. A skill two agents have shows under both.
+// The tab is in parts (the owner, 12-20): the pick is on the library's
+// part, and narrows the agents' own on In your agents' part too.
 // Nothing is given or taken on the way. Every language, both engines, at
 // 1100 and 420. No backend: the API is faked, and any write fails the test.
 // ARTIFACT_DIR keeps screenshots of the menu and of one agent's list, in
@@ -53,8 +55,9 @@ function tr(lang, key, vars = {}) {
 function server(lang, writes) {
   return async (route) => {
     const url = new URL(route.request().url());
-    if (route.request().method() !== "GET" && url.pathname.startsWith("/api/library")) writes.push(url.pathname);
     const json = (data) => route.fulfill({ json: data });
+    if (url.pathname === "/api/library/market/translate") return json({ texts: [] });
+    if (route.request().method() !== "GET" && url.pathname.startsWith("/api/library")) writes.push(url.pathname);
     if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"${theme}",web:${web}};` });
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: { lang, theme } });
@@ -83,7 +86,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // tall enough that every row of the list is drawn (it draws those near the view)
         const ctx = await browser.newContext({ viewport: { width, height: 2600 }, reducedMotion: "reduce" });
         t.after(() => ctx.close());
-        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "library"); } catch {} });
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
         page.setDefaultNavigationTimeout(60000);
@@ -95,7 +98,17 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const v = page.locator("#view-library");
         const names = async (sel) => (await v.locator(sel + " > .who > .name").evaluateAll((ns) => ns.map((n) => n.firstChild.textContent.trim()))).sort();
         const rows = () => names(".lib-skill");
-        const found = () => names(".lib-found");
+        // the agents' own are a part away: read there, then back to the list
+        const seg = (k) => v.locator(`.lib-skillparts .opt[data-seg="${k}"]`).click();
+        const found = async () => {
+          await seg("found");
+          await v.locator(".lib-found").first().waitFor();
+          assert.equal(await v.locator(".lib-skill").count(), 0, "the library's rows on In your agents' part");
+          const n = await names(".lib-found");
+          await seg("library");
+          await v.locator(".lib-skillshead").waitFor();
+          return n;
+        };
         await v.locator(".lib-skill").first().waitFor();
         assert.deepEqual(await rows(), [...ALL].sort());
 
@@ -174,7 +187,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         web = surface === "web";
         const ctx = await browser.newContext({ viewport: { width, height: 1600 }, reducedMotion: "reduce" });
         t.after(() => ctx.close());
-        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+        // In your agents' part, where the agents' own are
+        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "found"); } catch {} });
         const open = async (data) => {
           lib = data;
           const page = await ctx.newPage();
@@ -227,10 +241,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         }
 
         // one in the library: on the library's heading, as from two up,
-        // and not again below
+        // and not on In your agents' too
         {
           const { page, errors, v } = await open(() => ownOnly([skill("only-one", ["claude"])]));
+          await v.locator(".lib-foundhead").waitFor();
+          assert.equal(await v.locator(".lib-foundhead .lib-skillagent").count(), 0);
+          await v.locator('.lib-skillparts .opt[data-seg="library"]').click();
           const pick = v.locator(".lib-skillshead .lib-skillagent");
+          await pick.waitFor();
           assert.ok(await pick.isVisible());
           await whole(pick);
           assert.equal(await v.locator(".lib-foundhead .lib-skillagent").count(), 0);

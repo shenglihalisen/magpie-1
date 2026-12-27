@@ -56,7 +56,7 @@ type Listing struct {
 	Providers []string          `json:"providers,omitempty"` // OpenCode's ids of those it signs in to
 	Community bool              `json:"community,omitempty"` // written by magpie's community; see Listing
 	Replaces  string            `json:"replaces,omitempty"`  // the built-in subscription it does the work of
-	Kind      string            `json:"kind,omitempty"`      // "middleware" for gateway middleware, "agent" for an agent, "tools" for tools alone, "page" for a page alone; none for a provider
+	Kind      string            `json:"kind,omitempty"`      // "middleware" for gateway middleware, "agent" for an agent, "tools" for tools alone, "page" for a page alone, "privacy" for a privacy model; none for a provider
 	Summary   map[string]string `json:"summary,omitempty"`   // by language: en, zh
 }
 
@@ -81,6 +81,9 @@ type NPM struct {
 	// package.json's engines.magpie (needsOf): an update or install of it
 	// waits for a magpie that new (tooNew)
 	Needs string `json:"needs,omitempty"`
+	// the ban risk its package.json declares, for the mark on its card
+	// before it is installed
+	BanRisk
 }
 
 // ownIcon is a picture a package.json's magpie.icon gives, as host.js's
@@ -160,14 +163,69 @@ var npmAsking = map[string]chan struct{}{}
 func npmCacheFile() string { return filepath.Join(filepath.Dir(marketCache()), "plugin-npm.json") }
 
 // npmCached is npmCache, read from disk the first time; npmMu held.
+// Each use keeps it a while longer (dropNPM).
 func npmCached() map[string]npmEntry {
 	if npmCache == nil {
 		npmCache = map[string]npmEntry{}
 		if b, err := os.ReadFile(npmCacheFile()); err == nil {
 			_ = json.Unmarshal(b, &npmCache)
 		}
+		// what is in memory is what the file holds, or there is none
+		npmSaved = true
+	}
+	npmUsed = time.Now()
+	if !npmDropArmed {
+		npmDropArmed = true
+		time.AfterFunc(npmDropAfter, dropNPM)
 	}
 	return npmCache
+}
+
+var (
+	// npmSaved is whether plugin-npm.json holds npmCache as it is, so
+	// it can be let go and read back from there; npmUsed is when it was
+	// last used, and npmDropArmed whether a dropNPM is waiting. npmMu held.
+	npmSaved     bool
+	npmUsed      time.Time
+	npmDropArmed bool
+	// npmDropAfter is how long npmCache is kept after its last use;
+	// moved by tests
+	npmDropAfter = 5 * time.Minute
+)
+
+// dropNPM lets npmCache go once it has gone unused for npmDropAfter and
+// the file holds it: the next ask reads it back from there, as after a
+// restart. It is the file as parsed, ~0.8MB with every package's icon
+// (most of them data URIs), and once the Plugins page or the hourly
+// update look had read it, it stayed for as long as magpie ran.
+func dropNPM() {
+	npmMu.Lock()
+	defer npmMu.Unlock()
+	if npmCache == nil {
+		npmDropArmed = false
+		return
+	}
+	if left := npmDropAfter - time.Since(npmUsed); left > 0 {
+		time.AfterFunc(left, dropNPM)
+		return
+	}
+	npmDropArmed = false
+	if npmSaved {
+		npmCache = nil
+	}
+}
+
+// ForgetInfo lets what npm said go from memory, as dropNPM does once it has
+// gone unused for a while: the app's pages, which ask it, have gone. It says
+// whether there was anything to let go.
+func ForgetInfo() bool {
+	npmMu.Lock()
+	defer npmMu.Unlock()
+	if npmCache == nil || !npmSaved {
+		return false
+	}
+	npmCache = nil
+	return true
 }
 
 // ReloadInfo forgets what npm said, as kept in memory: the next ask reads
@@ -176,10 +234,12 @@ func ReloadInfo() {
 	npmMu.Lock()
 	npmCache = nil
 	npmMu.Unlock()
+	forgetNPMKinds()
 }
 
 // saveNPM writes npmCache to disk; npmMu held.
 func saveNPM() {
+	npmSaved = false
 	b, err := json.Marshal(npmCache)
 	if err != nil {
 		return
@@ -187,7 +247,7 @@ func saveNPM() {
 	_ = os.MkdirAll(filepath.Dir(npmCacheFile()), 0o755)
 	tmp := npmCacheFile() + ".tmp"
 	if os.WriteFile(tmp, b, 0o644) == nil {
-		_ = os.Rename(tmp, npmCacheFile())
+		npmSaved = os.Rename(tmp, npmCacheFile()) == nil
 	}
 }
 
@@ -662,6 +722,8 @@ type npmLatest struct {
 		Icon    string          `json:"icon"`
 		Name    string          `json:"name"`
 		Summary json.RawMessage `json:"summary"`
+		// Providers is read apart (banRisk): any shape
+		Providers json.RawMessage `json:"providers"`
 	} `json:"magpie"`
 }
 
@@ -707,62 +769,120 @@ func npmAsk(ctx context.Context, name string) (NPM, error) {
 }
 
 // npmAskOf is npmAsk, its download counts asked only when weekly is set.
+//
+// A @magpie-community package npm doesn't have yet, or has an older
+// version of, is as the community repo's dist branch has it, which magpie
+// installs it from (dist.go). The branch is asked beside npm: asked after
+// it, an npm that takes the ask and never answers left the branch none of
+// ctx's time, and Update found no newest version (Wayne90760587 on X).
+// Once the branch has said, a silent npm is waited for npmGrace more and
+// not to the end of ctx, unless a newer version is known to exist.
 func npmAskOf(ctx context.Context, name string, askWeekly bool) (NPM, error) {
-	var info NPM
-	var wg sync.WaitGroup
-	var latestErr error
-	wg.Add(2)
+	type said struct {
+		info NPM
+		ok   bool // of the branch: whether it has the package
+		err  error
+	}
+	nctx, cut := context.WithCancel(ctx)
+	defer cut()
+	npm, branch, weekly := make(chan said, 1), make(chan said, 1), make(chan int, 1)
 	go func() {
-		defer wg.Done()
-		b, err := fetchLatest(ctx, name, 1<<20)
-		if err != nil {
-			latestErr = err
-			return
-		}
 		var l npmLatest
-		if err := json.Unmarshal(b, &l); err != nil {
-			latestErr = err
+		b, err := fetchLatest(nctx, name, 1<<20)
+		if err == nil {
+			err = json.Unmarshal(b, &l)
+		}
+		if err != nil {
+			npm <- said{err: err}
 			return
 		}
-		info = npmOf(l)
+		npm <- said{info: npmOf(l)}
 	}()
-	var weekly int
 	go func() {
-		defer wg.Done()
+		d, ok, err := distInfo(ctx, name)
+		branch <- said{d, ok, err}
+	}()
+	go func() {
 		// npm's download counts are npm's own (api.npmjs.org): a registry
 		// the user named has none, and a network that allows only it
 		// warns of every request to npm (#8233), so they go unsaid
 		if _, _, official := npmBase(name); !official || !askWeekly {
+			weekly <- 0
 			return
 		}
-		b, err := fetchJSON(ctx, npmDownloads+"/downloads/point/last-week/"+npmPath(name), 64<<10)
-		if err != nil {
-			return
-		}
+		b, err := fetchJSON(nctx, npmDownloads+"/downloads/point/last-week/"+npmPath(name), 64<<10)
 		var d struct{ Downloads int }
-		if json.Unmarshal(b, &d) == nil {
-			weekly = d.Downloads
+		if err != nil || json.Unmarshal(b, &d) != nil {
+			d.Downloads = 0
 		}
+		weekly <- d.Downloads
 	}()
-	wg.Wait()
-	// a @magpie-community package npm doesn't have yet, or has an older
-	// version of, is as the community repo's dist branch has it, which
-	// magpie installs it from (dist.go)
-	d, ok, derr := distInfo(ctx, name)
-	if ok && (latestErr != nil || update.Newer(d.Version, info.Version)) {
-		info, latestErr = d, nil
+	var n, d said
+	select {
+	case n = <-npm:
+		d = <-branch
+	case d = <-branch:
+		if !d.ok || distBehind(name, d.info.Version) != nil || update.Newer(newestSaidLast(name), d.info.Version) {
+			n = <-npm
+			break
+		}
+		t := time.NewTimer(npmGrace)
+		select {
+		case n = <-npm:
+		case <-t.C:
+			cut()
+			if n = <-npm; n.err != nil {
+				n.err = context.DeadlineExceeded
+			}
+		}
+		t.Stop()
 	}
-	// npm not having it is "missing" only once the dist branch has
-	// said it hasn't either: the branch not read leaves it unknown, and
-	// it is asked again, not kept as missing for an hour (ferock)
-	if errors.Is(latestErr, errNotFound) && derr != nil {
-		latestErr = derr
+	switch {
+	case !d.ok:
+		// npm not having it is "missing" only once the dist branch has
+		// said it hasn't either: the branch not read leaves it unknown, and
+		// it is asked again, not kept as missing for an hour (ferock)
+		if errors.Is(n.err, errNotFound) && d.err != nil {
+			n.err = d.err
+		}
+	case n.err == nil && update.Newer(d.info.Version, n.info.Version), errors.Is(n.err, errNotFound):
+		n = d
+	case n.err != nil:
+		// the branch's word alone: npm may well have a newer one, so it is
+		// no reason to go back to one older than what is installed
+		if err := distBehind(name, d.info.Version); err != nil {
+			n.err = fmt.Errorf("%w; %w", n.err, err)
+		} else {
+			n = d
+		}
 	}
-	info.Weekly = weekly
-	if latestErr != nil {
-		return NPM{}, latestErr
+	n.info.Weekly = <-weekly
+	if n.err != nil {
+		return NPM{}, n.err
 	}
-	return info, nil
+	return n.info, nil
+}
+
+// newestSaidLast is the package's newest version as an earlier ask found
+// it, "" when none has.
+func newestSaidLast(name string) string {
+	npmMu.Lock()
+	defer npmMu.Unlock()
+	return npmCached()[name].Info.Version
+}
+
+// distBehind is why the version the dist branch names as the package's
+// newest is none to go to while npm doesn't say: it is older than the one
+// installed, or that one can't be read. nil when it is one.
+func distBehind(name, version string) error {
+	have, known := installedVersion(name)
+	switch {
+	case !known:
+		return errors.New("the version installed can't be read")
+	case have != "" && update.Newer(have, version):
+		return fmt.Errorf("the community repo's dist branch has %s, older than the %s installed", version, have)
+	}
+	return nil
 }
 
 var (
@@ -857,21 +977,30 @@ func npmOf(l npmLatest) NPM {
 	info.Publisher = person(l.Author)
 	info.Icon = ownIcon(l.Magpie.Icon)
 	info.Needs = needsOf(engineMagpie(l.Engines))
+	info.BanRisk = banRisk(l.Magpie.Providers)
 	if info.Publisher == "" {
 		info.Publisher = l.NPMUser.Name
 	}
 	return info
 }
 
-// Hit is a package npm's search found.
+// Hit is a package npm's search found. Kind is what its version's own
+// package.json says it is, read as a tagged repository's is
+// (manifestKind): "" a provider. KindUnknown is a package.json that
+// couldn't be read, whose kind nobody knows.
 type Hit struct {
-	Package string `json:"package"`
+	Package     string `json:"package"`
+	Kind        string `json:"kind,omitempty"`
+	KindUnknown bool   `json:"kindUnknown,omitempty"`
+	// Malware is the advisory that calls the version found malware: its
+	// install is refused (Stephen_Liam_ on X)
+	Malware *Malware `json:"malware,omitempty"`
 	NPM
 }
 
-// Search asks npm for plugins matching q: OpenCode plugins, and pi
-// packages, which list "pi-package" among their keywords as pi's own
-// gallery asks.
+// Search asks npm for plugins matching q: magpie's own plugins
+// (magpieOnNPM), OpenCode plugins, and pi packages, which list
+// "pi-package" among their keywords as pi's own gallery asks.
 func Search(ctx context.Context, q string) ([]Hit, error) {
 	q = strings.TrimSpace(q)
 	if q == "" {
@@ -880,11 +1009,15 @@ func Search(ctx context.Context, q string) ([]Hit, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	var (
-		wg       sync.WaitGroup
-		oc, pi   []Hit
-		ocE, piE error
+		wg            sync.WaitGroup
+		mp, oc, pi    []Hit
+		mpE, ocE, piE error
 	)
-	wg.Add(2)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		mp, mpE = searchMagpie(ctx, q)
+	}()
 	go func() {
 		defer wg.Done()
 		// a plugin, not a tool that mentions OpenCode: its name says so,
@@ -902,17 +1035,45 @@ func Search(ctx context.Context, q string) ([]Hit, error) {
 		})
 	}()
 	wg.Wait()
-	if ocE != nil && piE != nil {
+	if mpE != nil && ocE != nil && piE != nil {
 		return nil, ocE
 	}
 	out, seen := []Hit{}, map[string]bool{}
-	for _, h := range append(oc, pi...) {
+	for _, h := range slices.Concat(mp, oc, pi) {
 		if !seen[h.Package] {
 			seen[h.Package] = true
 			out = append(out, h)
 		}
 	}
+	// npm's search says nothing of what a package is to magpie: each
+	// version's own package.json does, read once (npmKinds)
+	npmKinds(ctx, out)
+	markMalware(ctx, out)
 	return out, nil
+}
+
+// markMalware marks the hits whose version an advisory calls malware. A
+// hit that couldn't be checked isn't marked: its install is checked as
+// any other (refuseMalware). A search waits for the marks 15 seconds at
+// most, whatever the sources take.
+func markMalware(ctx context.Context, hits []Hit) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	want := map[string]string{}
+	for _, h := range hits {
+		if checkedVersion(h.Version) {
+			want[h.Package] = h.Version
+		}
+	}
+	if len(want) == 0 {
+		return
+	}
+	flagged, _ := MalwareOf(ctx, want)
+	for i, h := range hits {
+		if m, ok := flagged[h.Package]; ok && m.Version == h.Version {
+			hits[i].Malware = &m
+		}
+	}
 }
 
 // searchNPM is npm's search for text, the packages keep says are plugins
@@ -928,7 +1089,37 @@ func searchNPM(ctx context.Context, text string, keep func(string, []string) boo
 	if err != nil {
 		return nil, err
 	}
+	found, _, err := npmFound(b)
+	if err != nil {
+		return nil, err
+	}
+	if plain := PlainKeywords(text); len(found) == 0 && plain != text {
+		return searchNPM(ctx, plain, keep)
+	}
+	var out []Hit
+	for _, f := range found {
+		if keep(f.hay, f.keywords) {
+			out = append(out, f.Hit)
+		}
+	}
+	return out, nil
+}
+
+// npmHit is a package npm's search found, with its keywords, and its
+// name and keywords lowercased as one text for a keep to look through.
+type npmHit struct {
+	Hit
+	keywords []string
+	hay      string
+	text     string // hay with its description
+	matched  int    // the words of a search it has (searchMagpie)
+}
+
+// npmFound reads an answer of npm's search: the packages, and how many
+// the search has in all.
+func npmFound(b []byte) ([]npmHit, int, error) {
 	var r struct {
+		Total   int `json:"total"`
 		Objects []struct {
 			Package struct {
 				Name        string   `json:"name"`
@@ -950,23 +1141,192 @@ func searchNPM(ctx context.Context, text string, keep func(string, []string) boo
 		} `json:"objects"`
 	}
 	if err := json.Unmarshal(b, &r); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	if plain := PlainKeywords(text); len(r.Objects) == 0 && plain != text {
-		return searchNPM(ctx, plain, keep)
-	}
-	var out []Hit
+	var out []npmHit
 	for _, o := range r.Objects {
 		p := o.Package
-		if !keep(strings.ToLower(p.Name+" "+strings.Join(p.Keywords, " ")), p.Keywords) {
-			continue
-		}
-		out = append(out, Hit{Package: p.Name, NPM: NPM{
+		hay := strings.ToLower(p.Name + " " + strings.Join(p.Keywords, " "))
+		out = append(out, npmHit{Hit: Hit{Package: p.Name, NPM: NPM{
 			Version: p.Version, Description: p.Description, Publisher: p.Publisher.Username, License: p.License,
 			Homepage: p.Links.Homepage, Repository: repoURL(p.Links.Repository), Weekly: o.Downloads.Weekly,
-		}})
+		}}, keywords: p.Keywords, hay: hay, text: hay + " " + strings.ToLower(p.Description)})
+	}
+	return out, r.Total, nil
+}
+
+// magpieOnNPM is every magpie plugin on npm: each package npm's search
+// finds for "magpie" whose name or keywords say magpie, read whole (four
+// pages of 250 in 2026-12) and kept ten minutes per registry. A plugin
+// published from its author's own repository is found here, with or
+// without a listing: magpie-community/plugins lists only its own
+// packages since 12-19 (plugins 812a8c07), and npm's own ranking of
+// "<words> magpie" put 13 of the 81 plugins it had listed in its first
+// 30 for their names. So the search is the whole set, matched here.
+var (
+	magpieMu   sync.Mutex
+	magpieAll  []npmHit
+	magpieFrom string
+	magpieAt   time.Time
+)
+
+const (
+	magpieTTL   = 10 * time.Minute
+	magpiePage  = 250
+	magpiePages = 12
+)
+
+func magpieOnNPM(ctx context.Context) ([]npmHit, error) {
+	base, _, _ := npmBase("")
+	magpieMu.Lock()
+	defer magpieMu.Unlock()
+	if magpieAll != nil && magpieFrom == base && time.Since(magpieAt) < magpieTTL {
+		return magpieAll, nil
+	}
+	page := func(from int) ([]npmHit, int, error) {
+		v := url.Values{"text": {"magpie"}, "size": {fmt.Sprint(magpiePage)}, "from": {fmt.Sprint(from)}}
+		b, err := fetchNPM(ctx, "", "/-/v1/search?"+v.Encode(), 16<<20)
+		if _, _, official := npmBase(""); err != nil && !official {
+			b, err = fetchJSON(ctx, npmRegistry+"/-/v1/search?"+v.Encode(), 16<<20)
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		return npmFound(b)
+	}
+	first, total, err := page(0)
+	if err != nil {
+		return nil, err
+	}
+	rest := make([][]npmHit, min(magpieBlocks(total), magpiePages))
+	rest[0] = first
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var restErr error
+	for i := 1; i < len(rest); i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, _, err := page(i * magpiePage)
+			if err != nil {
+				errMu.Lock()
+				restErr = err
+				errMu.Unlock()
+				return
+			}
+			rest[i] = got
+		}()
+	}
+	wg.Wait()
+	if restErr != nil {
+		// a page that didn't come is unknown: what came is searched, and
+		// asked again on the next search
+		return magpieKeep(slices.Concat(rest...)), nil
+	}
+	magpieAll, magpieFrom, magpieAt = magpieKeep(slices.Concat(rest...)), base, time.Now()
+	return magpieAll, nil
+}
+
+// magpieBlocks is how many pages of magpiePage hold total packages, one
+// at least.
+func magpieBlocks(total int) int {
+	return max(1, (total+magpiePage-1)/magpiePage)
+}
+
+// magpieKeep is the packages that say they are magpie's: magpie in the
+// name or a keyword, each once.
+func magpieKeep(all []npmHit) []npmHit {
+	out, seen := []npmHit{}, map[string]bool{}
+	for _, h := range all {
+		if strings.Contains(h.hay, "magpie") && !seen[h.Package] {
+			seen[h.Package] = true
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// searchMagpie is the magpie plugins on npm that have each word of q in
+// their name, keywords or description, or when none has, the ones with
+// most of them; the one named q first, then the most downloaded. Words
+// are cut at spaces and at the marks package names join words with, so
+// "layer guard" finds @ztxtech/magpie-layer-guard.
+func searchMagpie(ctx context.Context, q string) ([]Hit, error) {
+	all, err := magpieOnNPM(ctx)
+	if err != nil {
+		return nil, err
+	}
+	words := searchWords(q)
+	if len(words) == 0 {
+		return nil, nil
+	}
+	// each package's count of the words it has; "magpie" is in every one
+	// of them, so it counts for none
+	counted := slices.DeleteFunc(slices.Clone(words), func(w string) bool { return strings.Contains("magpie", w) })
+	var found, partial []npmHit
+	best := 0
+	for _, h := range all {
+		text := strings.Join(searchWords(h.text), " ")
+		joined := strings.ReplaceAll(text, " ", "")
+		has := func(w string) bool { return strings.Contains(text, w) || strings.Contains(joined, w) }
+		if !slices.ContainsFunc(words, func(w string) bool { return !has(w) }) {
+			found = append(found, h)
+			continue
+		}
+		if len(found) > 0 {
+			continue
+		}
+		// none has every word yet: a name in two languages ("Lamplighter
+		// 点灯人") where npm has one of them finds the ones with most
+		n := 0
+		for _, w := range counted {
+			if has(w) {
+				n++
+			}
+		}
+		h.matched = n
+		if n > 0 && n >= best {
+			best = n
+			partial = append(partial, h)
+		}
+	}
+	if len(found) == 0 {
+		for _, h := range partial {
+			if h.matched == best {
+				found = append(found, h)
+			}
+		}
+	}
+	name := strings.ToLower(q)
+	slices.SortStableFunc(found, func(a, b npmHit) int {
+		ea, eb := magpieNamed(a.Package, name), magpieNamed(b.Package, name)
+		if ea != eb {
+			if ea {
+				return -1
+			}
+			return 1
+		}
+		return b.Weekly - a.Weekly
+	})
+	out := []Hit{}
+	for _, h := range found[:min(len(found), 30)] {
+		out = append(out, h.Hit)
 	}
 	return out, nil
+}
+
+// magpieNamed says pkg is the package q names, with or without its scope.
+func magpieNamed(pkg, q string) bool {
+	_, short, _ := strings.Cut(pkg, "/")
+	return pkg == q || short == q
+}
+
+// searchWords is s lowercased, in words cut at spaces and at the marks a
+// package's name joins words with.
+func searchWords(s string) []string {
+	return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("-_/@.·,:;()（）&|", r)
+	})
 }
 
 // PlainKeywords is a search's text with each keywords: qualifier as the
@@ -997,6 +1357,13 @@ type Page struct {
 // from a folder on this computer or a git repository — the one its folder
 // carries.
 func Readme(ctx context.Context, name string) (Page, error) { return ReadmeIn(ctx, name, "") }
+
+// readmeWait is how long a package's README is waited for, readmeDistWait
+// how much longer when npm had none of it and the dist branch is asked.
+var (
+	readmeWait     = 12 * time.Second
+	readmeDistWait = 3 * time.Second
+)
 
 // ReadmeIn is Readme in the reader's language (the UI's, "zh-CN", "ja"):
 // the README a package carries named for it (README.zh-CN.md, README_zh.md
@@ -1041,7 +1408,8 @@ func ReadmeIn(ctx context.Context, name, lang string) (page Page, err error) {
 	if !pkgName.MatchString(name) {
 		return Page{}, fmt.Errorf("%q isn't an npm package name", name)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	reader := ctx
+	ctx, cancel := context.WithTimeout(ctx, readmeWait)
 	defer cancel()
 	if p, ok := folderLangReadme(Target(name), lang); ok {
 		return p, nil // installed: its own file, as it was installed
@@ -1054,8 +1422,11 @@ func ReadmeIn(ctx context.Context, name, lang string) (page Page, err error) {
 	b, err := fetchNPM(ctx, name, "/"+npmPath(name), 32<<20)
 	if err != nil {
 		// one npm doesn't have (yet): the README the community repo's
-		// dist branch packed with it
-		d, derr := distPkg(ctx, name)
+		// dist branch packed with it. The branch has a little time of its
+		// own: an npm that never answered has used all of the page's.
+		dctx, dcancel := context.WithTimeout(reader, readmeDistWait)
+		d, derr := distPkg(dctx, name)
+		dcancel()
 		if d != nil && d.Readme != "" {
 			return Page{Readme: d.Readme}, nil
 		}
@@ -1244,13 +1615,13 @@ func Upgrade(ctx context.Context, name string) error {
 				settleWaiting()
 			}
 			RestartFor(e.Spec)
-			return err
+			return noAnswer(ctx, e.Spec, err)
 		}
 		if Name(e.Spec) == name && !IsPath(e.Spec) {
 			// the version npm has now, not bun's "latest" (installAt);
 			// npm not answering, bun's as before
 			_, err := add(ctx, name, newestOf(ctx, name))
-			return err
+			return noAnswer(ctx, name, err)
 		}
 	}
 	return fmt.Errorf("no plugin %q", name)

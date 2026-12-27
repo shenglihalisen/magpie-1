@@ -20,8 +20,9 @@ func TestGatewayHookSlowRecallUsesConfiguredBudget(t *testing.T) {
 	sandbox(t)
 	output := filepath.Join(t.TempDir(), "captured")
 	// The first request only starts the host, as in
-	// TestGatewayHookDefaultBudgetStillCuts: the 15s counts the host's start
-	// too, and a start past 3s on a busy CI machine cut the 12s hook (#8416).
+	// TestGatewayHookDefaultBudgetStillCuts: the 16s RPC counted the host's
+	// start too until #7379, and a start past 3s on a busy CI machine cut
+	// the 12s hook (#8416).
 	spec := gatewayFixture(t, `import fs from "node:fs";
 let seen = 0;
 export async function onRequest(body, ctx) {
@@ -82,10 +83,11 @@ func TestGatewayHookDefaultBudgetStillCuts(t *testing.T) {
 	}{{"default", nil, 8000}, {"10000", map[string]any{"gatewayTimeoutMs": 10000}, 0}} {
 		t.Run(tc.name, func(t *testing.T) {
 			sandbox(t)
-			// The first request only starts the host: the RPC's 11s counts
-			// the host's start too, and on a busy CI machine a start past a
-			// second let it cut the 10000 hook first ("cancelled", run
-			// 42819148533 on macOS). The second request is the one measured.
+			// The first request only starts the host: the RPC's 11s counted
+			// the host's start too until #7379, and on a busy CI machine a
+			// start past a second let it cut the 10000 hook first
+			// ("cancelled", run 42819148533 on macOS). The second request is
+			// the one measured.
 			spec := gatewayFixture(t, `let seen = 0;
 export async function onRequest(body) {
   if (seen++ === 0) return body;
@@ -115,18 +117,24 @@ export async function onRequest(body) {
 
 // TestGatewayHookChainStillTenSeconds: hooks of 10000 or less share the
 // chain's 10s as before. Two of 8000: the first takes 4s and is kept (4s
-// to spare for the host's start on a busy CI machine, where 6s of 8 ran
-// out), the second takes 7s, inside its own 8s but past the ~6s the chain
-// has left, so only the chain's 10s can cut it.
+// to spare), the second takes 7s, inside its own 8s but past the ~6s the
+// chain has left, so only the chain's 10s can cut it.
+//
+// The request is the host's first, and the first hook's module holds the
+// host's start 3s, as a busy machine's start did (#7379): the chain's 10s
+// count from when the host has it, so the start eats none of them, and the
+// first hook's result is kept. When the RPC's wait counted the start too,
+// it gave up at 11s, before the host's chain answered at 13s, and the
+// request came back with neither hook's change.
 func TestGatewayHookChainStillTenSeconds(t *testing.T) {
 	sandbox(t)
 	var specs []string
 	for _, h := range []struct {
-		name string
-		ms   int
-	}{{"first", 4000}, {"second", 7000}} {
+		name, load string
+		ms         int
+	}{{"first", "await new Promise(resolve => setTimeout(resolve, 3000));\n", 4000}, {"second", "", 7000}} {
 		name := h.name
-		spec := gatewayFixture(t, `export async function onRequest(body) {
+		spec := gatewayFixture(t, h.load+`export async function onRequest(body) {
   await new Promise(resolve => setTimeout(resolve, `+strconv.Itoa(h.ms)+`));
   return {...body, `+name+`: true};
 }`)
@@ -212,8 +220,20 @@ func TestGatewayBudgetMirrorsHost(t *testing.T) {
 		float64(15000): 15 * time.Second, 15000: 15 * time.Second, float64(99): 100 * time.Millisecond,
 		float64(-5): 100 * time.Millisecond, float64(130000): 30 * time.Second, json.Number("2000"): 2 * time.Second,
 	} {
-		if got := gatewayTimeout(map[string]any{"gatewayTimeoutMs": v}); got != want {
+		if got := gatewayTimeout(map[string]any{"gatewayTimeoutMs": v}, nil); got != want {
 			t.Errorf("gatewayTimeout(%v) = %v, want %v", v, got, want)
+		}
+		// with none saved, the package's own value is taken the same way
+		if got := gatewayTimeout(nil, map[string]any{"gatewayTimeoutMs": v}); got != want {
+			t.Errorf("gatewayTimeout(nil, declared %v) = %v, want %v", v, got, want)
+		}
+	}
+	// the user's value wins over the package's; one that isn't a whole
+	// number leaves the package's in force, as host.js does
+	declared := map[string]any{"gatewayTimeoutMs": float64(5000)}
+	for saved, want := range map[any]time.Duration{float64(2000): 2 * time.Second, "2000": 5 * time.Second, nil: 5 * time.Second} {
+		if got := gatewayTimeout(map[string]any{"gatewayTimeoutMs": saved}, declared); got != want {
+			t.Errorf("gatewayTimeout(saved %v, declared 5000) = %v, want %v", saved, got, want)
 		}
 	}
 	s := time.Second
@@ -244,5 +264,54 @@ func TestGatewayBudgetMirrorsHost(t *testing.T) {
 	}
 	if got := gatewayWait(); got != 16*s {
 		t.Fatalf("RPC bound for 15000: %v, want 16s", got)
+	}
+}
+
+// TestGatewayHookTakesTheDeclaredTimeout (plugins#2864): a package that
+// declares magpie.options.gatewayTimeoutMs gets it while the user has saved
+// none, as its options editor shows and its code assumes. Hindsight
+// declares 5000 and recalls in 3–4s; the host cut it at the default second,
+// so every recall was dropped. A value the user saved still wins.
+func TestGatewayHookTakesTheDeclaredTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		saved map[string]any
+		kept  bool
+	}{{"declared", nil, true}, {"saved wins", map[string]any{"gatewayTimeoutMs": 1000}, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			sandbox(t)
+			// the first request only starts the host, as in
+			// TestGatewayHookDefaultBudgetStillCuts; the second is measured
+			spec := gatewayFixture(t, `let seen = 0;
+export async function onRequest(body) {
+  if (seen++ === 0) return body;
+  await new Promise(resolve => setTimeout(resolve, 2500));
+  return {...body, note: "recalled"};
+}`)
+			if err := os.WriteFile(filepath.Join(spec, "package.json"), []byte(`{"magpie":{"hooks":"./request.js","options":{"gatewayTimeoutMs":6000}}}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if tc.saved != nil {
+				if err := SetOptions(spec, tc.saved); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := 6 * time.Second
+			if !tc.kept {
+				want = time.Second
+			}
+			if got := gatewayTimeout(Load().Plugins[0].Options, OptionsExample(spec)); got != want {
+				t.Fatalf("gateway.go reckons %v, want %v", got, want)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+			defer cancel()
+			if out := gatewayRequest(ctx, []byte(`{"note":"original"}`), GatewayContext{}); string(out) != `{"note":"original"}` {
+				t.Fatalf("the warming request came back changed: %s", out)
+			}
+			out := gatewayRequest(ctx, []byte(`{"note":"original"}`), GatewayContext{})
+			if got := strings.Contains(string(out), `"recalled"`); got != tc.kept {
+				t.Fatalf("recall kept = %v, want %v: %s (%+v)", got, tc.kept, out, GatewayStates(t.Context())[spec])
+			}
+		})
 	}
 }

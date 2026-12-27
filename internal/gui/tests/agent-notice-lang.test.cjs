@@ -3,9 +3,11 @@
 // language (#1508, NovaTrailX): a Chinese window said "ZCode 已接入
 // magpie. ZCode reads its providers at start-up — …" in English. ZCode
 // gives no notice now (it reads magpie's provider while it runs), so the
-// connect is Pencil's, whose notice is the same kind. Every
+// connect is Pencil's, whose notice is the same kind (in its Details,
+// past a short line). Every
 // template in NOTICES, its slots filled, a notice of several joined, and
-// one from a plugin (no template: as given), in every language, in Chromium
+// one from a plugin (no template: as given), in every language, a {time}
+// in one on the page's own clock, 12-hour ones included, in Chromium
 // and WebKit, at a wide and a narrow window. No backend: the API is faked.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
@@ -55,7 +57,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       if (errors.length) console.log(errors);
       await browser.close();
     });
-    for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) {
+    for (const lang of ["en", "zh", "zh-TW", "ja", "de", "ko"]) {
       for (const width of [1100, 420]) {
         await t.test(`${lang} at ${width}px`, async () => {
           const page = await (await browser.newContext({ viewport: { width, height: 900 } })).newPage();
@@ -90,6 +92,17 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             // does a notice joined to it, rather than half in each language
             const own = "Restart Foo to see this.";
             if (tNotice(own) !== own || tNotice(zc + " " + own) !== zc + " " + own) out.push({ own, got: tNotice(zc + " " + own) });
+            // a {time} is Go's "15:04"; the page says it as its own times,
+            // on the system's clock
+            for (const hourCycle of ["h23", "h12"]) {
+              window.bootPrefs.hourCycle = hourCycle;
+              const time = new Intl.DateTimeFormat(intlLang(), { hour: "2-digit", minute: "2-digit", hour12: hourCycle === "h12" }).format(new Date(2000, 0, 1, 15, 4));
+              for (const en of NOTICES.filter((n) => n.includes("{time}"))) {
+                const vars = { agent: "Codex", host: "127.0.0.1:3425/v1", status: "502 Bad Gateway" };
+                const given = en.replace(/\{(\w+)\}/g, (_, k) => k === "time" ? "15:04" : vars[k]), got = tNotice(given);
+                if (got !== t(en, { ...vars, time }) || (hourCycle === "h12" && got.includes("15:04"))) out.push({ given, got, time });
+              }
+            }
             return out;
           }, NOTICE).catch((e) => [String(e)]);
           assert.deepEqual(bad, [], lang);
@@ -106,10 +119,19 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           // server round trip needs
           await page.waitForFunction(() => document.querySelector('.row.agent[data-id="pencil"] .ag-conn')?.getAttribute("aria-checked") === "true", null, { timeout: 30000 });
           await page.waitForFunction(() => document.querySelector("#status")?.textContent.trim(), null, { timeout: 30000 });
-          const said = (await page.locator("#status").textContent()).trim();
+          // past a short line (keshen754041 on X) the status line says
+          // the change, and the notice is in Pencil's Details, opened from it
+          const more = page.locator("#status .status-act");
+          let said = (await page.locator("#status").textContent()).trim();
+          if (await more.count()) {
+            assert.equal(await page.evaluate(() => document.querySelector("#status").firstChild.textContent.trim()), await page.evaluate(() => t("{agent} is connected to magpie", { agent: "Pencil" })));
+            await more.click();
+            const note = page.locator('.row.agent[data-id="pencil"] .ag-said p');
+            await note.first().waitFor();
+            said = (await note.allTextContents()).join(" ");
+          } else assert.ok(said.startsWith(await page.evaluate(() => t("{agent} is connected to magpie", { agent: "Pencil" }))), said);
           const want = await page.evaluate((z) => t(z), NOTICE);
           assert.ok(said.endsWith(want), said);
-          assert.ok(said.startsWith(await page.evaluate(() => t("{agent} is connected to magpie", { agent: "Pencil" }))), said);
           if (lang === "zh") assert.ok(said.endsWith("Pencil 启动时读取自定义模型，需重启 Pencil 才能在它的模型选择器中看到 magpie 的模型。"), said);
           if (lang !== "en") assert.ok(!said.includes("reads its custom models"), said);
           const fits = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);

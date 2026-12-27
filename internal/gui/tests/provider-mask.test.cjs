@@ -58,7 +58,7 @@ function serve(lang, panel, asked, copied) {
   };
 }
 
-const KEYS = ["Hide accounts", "Accounts hidden", "Mask the accounts on every page — email addresses, account names, and the addresses you gave providers — for a screenshot to share", "Accounts are masked for a screenshot — click to show them", "Email addresses, account names, and the addresses you gave providers are blurred on every page, for a screenshot to share"];
+const KEYS = ["Hide accounts", "Accounts hidden", "Mask the accounts on every page — email addresses, account names, and the names and addresses you gave providers — for a screenshot to share", "Accounts are masked for a screenshot — click to show them", "Email addresses, account names, and the names and addresses you gave providers are blurred on every page, for a screenshot to share"];
 const BTNS = { routing: "#rtMask", usage: "#usageMask", providers: "#pvMask" };
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
@@ -108,7 +108,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await panel.evaluate(() => setPanelTab("usage"));
         await panel.waitForFunction((m) => document.querySelector("#panelQuota")?.innerText.includes(m), MAIL);
 
+        // each page is brought in front before it is used, as a person would:
+        // Chromium draws one behind another too seldom for a click or a
+        // redraw there to end in time on a slow machine (#5109)
         // turned on Routing: Routing hidden, every button on
+        await page.bringToFront();
         await page.locator("#rtMask").click();
         await page.waitForFunction(() => document.querySelector("#sample .pii"));
         await says(page, true, "after Routing's was turned on");
@@ -127,23 +131,29 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await says(page, true, "on Usage");
 
         // live in the other window and the panel
+        await other.bringToFront();
         await other.waitForFunction(() => document.querySelector("#view-providers .pii"));
         assert.ok(!(await provText(other)).includes(MAIL));
         await says(other, true, "in another window");
+        await panel.bringToFront();
         await panel.waitForFunction((m) => !document.querySelector("#panelQuota").innerText.includes(m), MAIL);
 
         // turned off from Providers, in the other window: every page back
+        await other.bringToFront();
         await other.locator("#pvMask").click();
         await other.waitForFunction(() => !document.querySelector(".pii"));
         assert.ok((await provText(other)).includes(MAIL));
         await says(other, false, "after Providers' was turned off");
+        await page.bringToFront();
         await page.waitForFunction(() => !document.querySelector(".pii"));
         await says(page, false, "in the first window, after the other turned it off");
         await page.evaluate(() => show("routing"));
         assert.equal(await page.locator("#sample").textContent(), "Codex as " + MAIL);
+        await panel.bringToFront();
         await panel.waitForFunction((m) => document.querySelector("#panelQuota").innerText.includes(m), MAIL);
 
         // turned on from Usage: Providers hidden again, after a reload too
+        await page.bringToFront();
         await page.evaluate(() => show("usage"));
         await page.locator("#usageMask").click();
         await page.waitForFunction(() => document.querySelector("#view-usage .pii"));
@@ -155,11 +165,17 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await page.evaluate(() => localStorage.getItem("magpie.maskEmails")), "1");
         assert.equal(await page.evaluate(() => localStorage.getItem("magpie.maskProviders")), null);
 
-        // placed as Routing's: in the page's head row, at its right end
-        const box = await page.locator("#pvMask").boundingBox(), q = await page.locator("#pvQ").boundingBox();
-        assert.ok(Math.abs((box.y + box.height / 2) - (q.y + q.height / 2)) < 4, `beside the search box: ${JSON.stringify([box, q])}`);
-        assert.ok(box.x >= q.x + q.width - 1, `at the right end: ${JSON.stringify([box, q])}`);
-        assert.ok(box.x + box.width <= width, "inside the window");
+        // placed in the page's head row: beside the search box on wide windows,
+        // and on the actions line above the full-width search on narrow ones
+        const box = await page.locator("#pvMask").boundingBox(), q = await page.locator("#pvQ").boundingBox(), add = await page.locator("#addProvider").boundingBox();
+        if (width > 600) {
+          assert.ok(Math.abs((box.y + box.height / 2) - (q.y + q.height / 2)) < 4, `beside the search box: ${JSON.stringify([box, q])}`);
+          assert.ok(box.x >= q.x + q.width - 1, `right of the search box: ${JSON.stringify([box, q])}`);
+        } else {
+          assert.ok(box.y + box.height <= q.y + 1, `above the narrow search row: ${JSON.stringify([box, q])}`);
+        }
+        assert.ok(box.x + box.width <= add.x + 1, `before Add provider: ${JSON.stringify([box, add])}`);
+        assert.ok(add.x + add.width <= width, "inside the window");
 
         assert.equal(await page.locator("select").count(), 0, "no native select");
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0, `no sideways scroll at ${width}px`);

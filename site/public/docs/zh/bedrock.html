@@ -69,7 +69,7 @@
      "name": "magpie 接 Bedrock 需要 AWS Access Key 吗？",
      "acceptedAnswer": {
       "@type": "Answer",
-      "text": "不需要。一个 Bedrock API Key 就够了，在 AWS 控制台的 Bedrock 页面创建即可。也可以用 AWS 访问密钥代替：在提供商的「高级」里填访问密钥 ID、私有访问密钥，临时密钥再填会话令牌，magpie 会用 SigV4 为每个请求签名。"
+      "text": "不需要。一个 Bedrock API Key 就够了，在 AWS 控制台的 Bedrock 页面创建即可。也可以用 AWS 访问密钥代替：在供应商的「高级」里填访问密钥 ID、私有访问密钥，临时密钥再填会话令牌，magpie 会用 SigV4 为每个请求签名。"
      }
     },
     {
@@ -93,7 +93,7 @@
      "name": "Bedrock 和 Bedrock Mantle 选哪个？",
      "acceptedAnswer": {
       "@type": "Answer",
-      "text": "都用同一个 Key。运行时有 global. 推理配置和预设的模型列表；Mantle 能列出账号自己的模型，包括只在 Mantle 上的，但只用区域内 id。"
+      "text": "都用同一个 Key。运行时有 global. 推理配置和预设的模型列表，AWS 新增的模型会列在后面；Mantle 能列出账号自己的模型，包括只在 Mantle 上的，但只用区域内 id。"
      }
     }
    ]
@@ -191,9 +191,11 @@ magpie provider set bedrock region=eu-west-1
 magpie provider test bedrock</pre></div>
     <p>运行时预设的区域有 us-east-1、us-east-2、us-west-2、eu-central-1、eu-west-1、eu-west-3、ap-northeast-1、ap-southeast-1、ap-southeast-2、ap-south-1。每个区域都有自己的 Claude（Anthropic Messages）、Chat Completions 和 Responses 地址，换区域时三个一起换。</p>
     <h2 id="models"><a class="anchor" href="#models">模型</a></h2>
-    <p>Bedrock 运行时没有可以查询的模型列表，所以 magpie 预设了一组模型：</p>
+    <p>magpie 为 Bedrock 运行时预设了一组模型：</p>
     <ul><li>Claude：<code>global.anthropic.claude-opus-5-5</code>、<code>global.anthropic.claude-sonnet-5-5</code>、<code>global.anthropic.claude-haiku-4-5-20251001-v1:0</code> 等，用的是 global. 推理配置，所有商业区域都能转发。</li><li>OpenAI GPT：<code>global.openai.gpt-6-astra</code>、<code>global.openai.gpt-6-sol</code>、<code>global.openai.gpt-6-luna</code>，同样是 global. 推理配置。</li><li>其他厂商：<code>openai.gpt-oss-120b-1:0</code>、<code>qwen.qwen3-coder-480b-a35b-v1:0</code>、<code>deepseek.v3.2</code>、<code>moonshotai.kimi-k2.5</code>、<code>zai.glm-5</code>、<code>minimax.minimax-m2.5</code> 等区域内 id，并不是每个区域都有（比如 ap-southeast-1 没有 gpt-oss）。</li></ul>
-    <p>限定在某个地区的推理配置（<code>us.</code>、<code>eu.</code>、<code>apac.</code>、<code>jp.</code>、<code>au.</code> 开头）不在预设里，需要手动填入，和其他自填的模型一样。</p>
+    <p>AWS 之后新增的模型会自动列在后面。magpie 每天用同一个 Key 向 AWS 查询一次所选区域有哪些模型，查不到时就用本机已有的模型目录。这个查询需要 <code>bedrock:ListFoundationModels</code> 和 <code>bedrock:ListInferenceProfiles</code> 权限，没有权限也不影响其他功能。点一下新模型就能加上，现在提供的模型都会保留；如果之前勾选了全部模型，或打开了 <span class="ui">每系最新</span>，新模型会自动提供。</p>
+    <p>Claude Opus 5.6、Fable 5.1 和 Fable 5.2 要先在 AWS 里把所用区域的<a href="https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html">数据保留模式</a>设为 <code>aws_review</code>（或旧的 <code>provider_data_share</code>）才能用。Bedrock Mantle 的这项设置是单独的。打开 <span class="ui">每系最新</span> 时，这类模型不会顶替同系列里不用改设置就能用的最新模型（比如 Opus 5.5），两个都会提供。</p>
+    <p>限定在某个地区的推理配置（<code>us.</code>、<code>eu.</code>、<code>apac.</code>、<code>jp.</code>、<code>au.</code> 开头）不在预设里，需要手动填入，和其他自填的模型一样。填入之后，其他模型在这个地区的推理配置也会列出来。</p>
     <h2 id="agents"><a class="anchor" href="#agents">给 Agent 用</a></h2>
     <p>magpie 按模型选 Bedrock 的 API：Claude 只走 Anthropic Messages，OpenAI 的 GPT（不含 gpt-oss）优先走 Responses，其余走 Chat Completions。Agent 说哪种 API 都可以，magpie 负责转换，所以 Codex 也能用 Bedrock 上的 Claude，Claude Code 也能用 Bedrock 上的 GPT：</p>
     <div class="code"><span class="lang">终端</span><button class="copy" data-copy="br-use">复制</button><pre id="br-use">magpie claude bedrock/global.anthropic.claude-sonnet-5-5
@@ -206,17 +208,17 @@ magpie provider test bedrock-mantle</pre></div>
     <h2 id="claude-switch"><a class="anchor" href="#claude-switch">Claude Code 的 CLAUDE_CODE_USE_BEDROCK</a></h2>
     <p>Claude Code 打开 <code>CLAUDE_CODE_USE_BEDROCK</code>（或 <code>_VERTEX</code>、<code>_MANTLE</code> 等）时，会直接连那家云的端点，不经过 magpie。magpie 接管 Claude Code 时，会把它写入的设置里打开的这类开关拿掉并保存原值，退出接管时按原样放回（除非你之后又改过）。<code>AWS_*</code> 这类云自己的变量不会动。开关写在 magpie 不写的地方（托管设置、<code>~/.claude.json</code> 的 env 或登录 shell 的环境变量）时，Agent 页的检查会指出是哪个变量、在哪里。</p>
     <h2 id="notes"><a class="anchor" href="#notes">几点说明</a></h2>
-    <ul><li>Claude Code 发出 Bedrock 不认的 <code>anthropic-beta</code> 时，Bedrock 会回 400 “Unexpected value(s) … for the anthropic-beta header”。magpie 会立刻去掉这些 beta 重发，之后对这个供应商也不再发。</li><li>Key 只放在 <code>x-api-key</code> 里发给 Claude 的接口，这是 Bedrock 的要求。</li><li>已经有运行时或 Mantle 地址的自定义供应商，magpie 也会认出来，按同样的规则处理。</li></ul>
+    <ul><li>Claude Code 发出 Bedrock 不认的 <code>anthropic-beta</code> 时，Bedrock 会回 400「Unexpected value(s) … for the anthropic-beta header」。magpie 会立刻去掉这些 beta 重发，之后对这个供应商也不再发。</li><li>Key 只放在 <code>x-api-key</code> 里发给 Claude 的接口，这是 Bedrock 的要求。</li><li>已经有运行时或 Mantle 地址的自定义供应商，magpie 也会认出来，按同样的规则处理。</li></ul>
 
     <h2 id="faq"><a class="anchor" href="#faq">常见问题</a></h2>
     <h3>magpie 接 Bedrock 需要 AWS Access Key 吗？</h3>
-    <p>不需要。一个 Bedrock API Key 就够了，在 AWS 控制台的 Bedrock 页面创建即可。也可以用 AWS 访问密钥代替：在提供商的「高级」里填访问密钥 ID、私有访问密钥，临时密钥再填会话令牌，magpie 会用 SigV4 为每个请求签名。</p>
+    <p>不需要。一个 Bedrock API Key 就够了，在 AWS 控制台的 Bedrock 页面创建即可。也可以用 AWS 访问密钥代替：在供应商的「高级」里填访问密钥 ID、私有访问密钥，临时密钥再填会话令牌，magpie 会用 SigV4 为每个请求签名。</p>
     <h3>Claude Code 能通过 magpie 用 Bedrock 上的 Claude 吗？</h3>
     <p>能。选 bedrock/global.anthropic.claude-sonnet-5-5 这样的模型即可。不要再打开 CLAUDE_CODE_USE_BEDROCK，否则 Claude Code 会绕过 magpie；magpie 接管时会把它写入的设置里的这个开关拿掉。</p>
     <h3>为什么有的模型在我的区域用不了？</h3>
     <p>global. 开头的 Claude 和 GPT 在所有商业区域都能转发；其他厂商的区域内 id 不是每个区域都有。换一个区域，或手动填入你区域有的模型 id。</p>
     <h3>Bedrock 和 Bedrock Mantle 选哪个？</h3>
-    <p>都用同一个 Key。运行时有 global. 推理配置和预设的模型列表；Mantle 能列出账号自己的模型，包括只在 Mantle 上的，但只用区域内 id。</p>
+    <p>都用同一个 Key。运行时有 global. 推理配置和预设的模型列表，AWS 新增的模型会列在后面；Mantle 能列出账号自己的模型，包括只在 Mantle 上的，但只用区域内 id。</p>
 
     <p style="margin-top:48px">相关页面：<a href="/docs/zh/anthropic">Anthropic 接入 Claude Code、Codex、Gemini CLI 和 OpenCode</a>、<a href="/docs/zh/vertex">Google Vertex AI 接入 Claude Code、Codex 等 Agent</a>。遇到错误请看 <a href="/docs/zh/troubleshooting">常见错误排查：401、429、502、504 等</a>，或者到 <a href="https://discord.gg/vGSnD3ZKQF">Discord</a> 提问。</p>
   </article>

@@ -14,7 +14,7 @@ const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
 
-const assets = path.resolve(__dirname, "../assets");
+const assets = path.resolve(process.env.MAGPIE_ROUTING_ASSETS || path.join(__dirname, "../assets"));
 const info = (ids) => ids.map((id) => ({ id, ready: true, provider: id.split("/")[0], name: id.split("/")[1] }));
 const models = [
   { id: "cheap/m-cheap", name: "m-cheap", providerName: "Cheap", icon: "generic" },
@@ -78,7 +78,67 @@ const words = {
   de: { model: "Modell", at: "Mit m-dear", diff: "Differenz", total: "Gesamt", latest: "Letzte Aufrufe", none: "1 Aufruf hatte keinen bekannten Preis und wird nicht gezählt.", lead: "zum Preis von m-dear (Dear): $5 Eingabe, $25 Ausgabe, $0.5 Cache-Lesen, $6.25 Cache-Schreiben pro 1M Tokens." },
 };
 
-function serve(lang, web, asked) {
+// a call's 1-hour cache writes, said apart with their rate (ManTouMT,
+// #9328): 80K of m-cheap's 100K writes, at $2 a 1M on m-cheap and $10 on
+// m-dear
+const oneHour = {
+  en: { lead: "against the same tokens at m-dear (Dear)'s: $5 input, $25 output, $0.5 cache read, $6.25 5-minute cache write, $10 1-hour cache write per 1M tokens.", price: "$1 input, $2 output, $0.1 cache read, $1.25 5-minute cache write, $2 1-hour cache write per 1M tokens", cache: ["Cache read", "Cache write 5m", "Cache write 1h"] },
+  zh: { lead: "按 m-dear (Dear) 的标价计算：每 1M token 输入 $5、输出 $25、缓存读取 $0.5、5 分钟缓存写入 $6.25、1 小时缓存写入 $10。", price: "每 1M token：输入 $1、输出 $2、缓存读取 $0.1、5 分钟缓存写入 $1.25、1 小时缓存写入 $2", cache: ["缓存读取", "5 分钟缓存写入", "1 小时缓存写入"] },
+  "zh-TW": { lead: "按 m-dear (Dear) 的標價計算：每 1M token 輸入 $5、輸出 $25、快取讀取 $0.5、5 分鐘快取寫入 $6.25、1 小時快取寫入 $10。", price: "每 1M token：輸入 $1、輸出 $2、快取讀取 $0.1、5 分鐘快取寫入 $1.25、1 小時快取寫入 $2", cache: ["快取讀取", "5 分鐘快取寫入", "1 小時快取寫入"] },
+  ja: { lead: "m-dear (Dear) の定価で計算したものと比べています：1M トークンあたり入力 $5、出力 $25、キャッシュ読み取り $0.5、5 分キャッシュ書き込み $6.25、1 時間キャッシュ書き込み $10。", price: "1M トークンあたり：入力 $1、出力 $2、キャッシュ読み取り $0.1、5 分キャッシュ書き込み $1.25、1 時間キャッシュ書き込み $2", cache: ["キャッシュ読み取り", "5 分キャッシュ書き込み", "1 時間キャッシュ書き込み"] },
+  de: { lead: "zum Preis von m-dear (Dear): $5 Eingabe, $25 Ausgabe, $0.5 Cache-Lesen, $6.25 Cache-Schreiben 5 min, $10 Cache-Schreiben 1 h pro 1M Tokens.", price: "$1 Eingabe, $2 Ausgabe, $0.1 Cache-Lesen, $1.25 Cache-Schreiben 5 min, $2 Cache-Schreiben 1 h pro 1M Tokens", cache: ["Cache-Lesen", "Cache-Schreiben 5 min", "Cache-Schreiben 1 h"] },
+};
+function withOneHour() {
+  const p = structuredClone(proofs);
+  p.mix.price = { ...dearP, cache_write_1h: 10 };
+  Object.assign(p.mix.members[0], { cache_write: 100000, cache_write_1h: 80000, price: { ...cheapP, cache_write_1h: 2 } });
+  Object.assign(p.mix.recent[2], { cache_write: 100000, cache_write_1h: 80000 });
+  for (const m of p.mix.members.slice(1)) if (m.price) m.price = { ...m.price, cache_write_1h: m.price.cache_write };
+  return { saved, proofs: p };
+}
+
+// calls made in a member's peak hours, billed at twice the prices the
+// evidence lists (chen on Discord, 12-23)
+const atPeak = {
+  en: ["1 call was made in peak hours, when m-cheap (Cheap) cost twice the list price; it is weighed against the group's priciest member at that hour.", "2 calls were made in peak hours, when m-cheap (Cheap) and m-dear (Dear) cost twice the list price; each is weighed against the group's priciest member at that hour."],
+  zh: ["1 次调用在高峰时段，m-cheap (Cheap) 此时按标价的两倍计费；与该时刻组内最贵的成员比较。", "2 次调用在高峰时段，m-cheap (Cheap) 和 m-dear (Dear) 此时按标价的两倍计费；与该时刻组内最贵的成员比较。"],
+  "zh-TW": ["1 次呼叫在尖峰時段，m-cheap (Cheap) 此時按標價的兩倍計費；與該時刻組內最貴的成員比較。", "2 次呼叫在尖峰時段，m-cheap (Cheap) 和 m-dear (Dear) 此時按標價的兩倍計費；與該時刻組內最貴的成員比較。"],
+  ja: ["1 件の呼び出しはピーク時間帯で、m-cheap (Cheap) は定価の 2 倍になります。その時刻にグループ内で最も高いメンバーと比べています。", "2 件の呼び出しはピーク時間帯で、m-cheap (Cheap)、m-dear (Dear) は定価の 2 倍になります。その時刻にグループ内で最も高いメンバーと比べています。"],
+  de: ["1 Aufruf fiel in die Spitzenzeit, in der für m-cheap (Cheap) der doppelte Listenpreis gilt; verglichen wird mit dem zu dieser Stunde teuersten Mitglied der Gruppe.", "2 Aufrufe fielen in die Spitzenzeit, in der für m-cheap (Cheap) und m-dear (Dear) der doppelte Listenpreis gilt; verglichen wird jeweils mit dem zu dieser Stunde teuersten Mitglied der Gruppe."],
+  ko: ["호출 1건은 혼잡 시간에 이루어졌고, 그때 m-cheap (Cheap) 단가는 목록 단가의 두 배예요. 그 시각에 그룹에서 가장 비싼 멤버와 비교해요.", "호출 2건은 혼잡 시간에 이루어졌고, 그때 m-cheap (Cheap) 및 m-dear (Dear) 단가는 목록 단가의 두 배예요. 그 시각에 그룹에서 가장 비싼 멤버와 비교해요."],
+};
+function withPeak(two) {
+  const p = structuredClone(proofs), cheap = { member: "cheap/m-cheap", name: "m-cheap", provider: "Cheap" };
+  Object.assign(p.mix, { peakCalls: two ? 2 : 1, peakMembers: two ? [cheap, { member: "dear/m-dear", name: "m-dear", provider: "Dear" }] : [cheap] });
+  return { saved, proofs: p };
+}
+
+// calls weighed at their own price, dearer than the priciest member's, and
+// calls that cost more than on it all the same: each says why (iTialx on
+// X, 12-24). One call and several; the cache alone, and the input too
+const dearer = {
+  en: [["1 call ran at a higher list price than m-dear (Dear)'s, for example on a model no longer in the group or past a long prompt's price step. It is weighed at its own price, so it saved nothing.", "1 call cost $1.83 more than it would have on the group's priciest member, because of its cached input."],
+    ["4 calls ran at a higher list price than m-dear (Dear)'s, for example on a model no longer in the group or past a long prompt's price step. Each is weighed at its own price, so it saved nothing.", "200 calls cost $1.83 more than they would have on the group's priciest member, because of their cached input."], "200 calls cost $1.83 more than they would have on the group's priciest member, because of their input."],
+  zh: [["1 次调用的标价高于 m-dear (Dear)（例如所用模型已不在组内，或长输入按更高一档计费），按它自己的价格算，所以没有省下。", "1 次调用比用组内最贵的成员多花了 $1.83，因为缓存输入更贵。"],
+    ["4 次调用的标价高于 m-dear (Dear)（例如所用模型已不在组内，或长输入按更高一档计费），按它自己的价格算，所以没有省下。", "200 次调用比用组内最贵的成员多花了 $1.83，因为缓存输入更贵。"], "200 次调用比用组内最贵的成员多花了 $1.83，因为输入更贵。"],
+  "zh-TW": [["1 次呼叫的標價高於 m-dear (Dear)（例如所用模型已不在組內，或長輸入按更高一級計費），按它自己的價格算，所以沒有省下。", "1 次呼叫比用組內最貴的成員多花了 $1.83，因為快取輸入更貴。"],
+    ["4 次呼叫的標價高於 m-dear (Dear)（例如所用模型已不在組內，或長輸入按更高一級計費），按它自己的價格算，所以沒有省下。", "200 次呼叫比用組內最貴的成員多花了 $1.83，因為快取輸入更貴。"], "200 次呼叫比用組內最貴的成員多花了 $1.83，因為輸入更貴。"],
+  ja: [["1 件の呼び出しは m-dear (Dear) より定価が高いものでした（グループから外れたモデルや、長い入力で上の価格帯になった場合など）。それ自身の価格で計算するため、節約はありません。", "1 件の呼び出しは、キャッシュ入力の料金のため、グループ内で最も高いメンバーより $1.83 多くかかりました。"],
+    ["4 件の呼び出しは m-dear (Dear) より定価が高いものでした（グループから外れたモデルや、長い入力で上の価格帯になった場合など）。それ自身の価格で計算するため、節約はありません。", "200 件の呼び出しは、キャッシュ入力の料金のため、グループ内で最も高いメンバーより $1.83 多くかかりました。"], "200 件の呼び出しは、入力の料金のため、グループ内で最も高いメンバーより $1.83 多くかかりました。"],
+  de: [["1 Aufruf hatte einen höheren Listenpreis als m-dear (Dear), etwa bei einem Modell, das nicht mehr in der Gruppe ist, oder in einer höheren Preisstufe für lange Eingaben. Er wird mit seinem eigenen Preis gerechnet und hat daher nichts gespart.", "1 Aufruf kostete wegen seiner Eingabe aus dem Cache $1.83 mehr als mit dem teuersten Mitglied der Gruppe."],
+    ["4 Aufrufe hatten einen höheren Listenpreis als m-dear (Dear), etwa bei einem Modell, das nicht mehr in der Gruppe ist, oder in einer höheren Preisstufe für lange Eingaben. Jeder wird mit seinem eigenen Preis gerechnet und hat daher nichts gespart.", "200 Aufrufe kosteten wegen ihrer Eingabe aus dem Cache $1.83 mehr als mit dem teuersten Mitglied der Gruppe."], "200 Aufrufe kosteten wegen ihrer Eingabe $1.83 mehr als mit dem teuersten Mitglied der Gruppe."],
+  ko: [["호출 1건은 m-dear (Dear)보다 목록 단가가 높았어요(예: 그룹에서 빠진 모델이거나, 긴 입력이라 더 높은 단가 구간인 경우). 자체 단가로 계산하므로 절감액이 없어요.", "호출 1건은 캐시 입력 비용 때문에 그룹에서 가장 비싼 멤버보다 $1.83 더 들었어요."],
+    ["호출 4건은 m-dear (Dear)보다 목록 단가가 높았어요(예: 그룹에서 빠진 모델이거나, 긴 입력이라 더 높은 단가 구간인 경우). 자체 단가로 계산하므로 절감액이 없어요.", "호출 200건은 캐시 입력 비용 때문에 그룹에서 가장 비싼 멤버보다 $1.83 더 들었어요."], "호출 200건은 입력 비용 때문에 그룹에서 가장 비싼 멤버보다 $1.83 더 들었어요."],
+};
+function withDearer(more) {
+  const p = structuredClone(proofs);
+  Object.assign(p.mix, more);
+  // less than a cent is no line
+  Object.assign(p.even, { moreCalls: 3, more: 0.004 });
+  return { saved, proofs: p };
+}
+
+function serve(lang, web, asked, data = { saved, proofs }) {
   const state = { agents: [{ id: "claude", name: "Claude Code", path: "/test/claude", fields: [] }], profiles: [], settings: { lang, theme: "light" } };
   return async (r) => {
     const url = new URL(r.request().url());
@@ -93,11 +153,11 @@ function serve(lang, web, asked) {
     }
     if (url.pathname === "/api/gateway/history") return json({ cut: false, days: [], routes: [] });
     if (url.pathname === "/api/groups") return json({ models, pools: [], deciders: [], found: true, groups, templates: [] });
-    if (url.pathname === "/api/groups/saved") return json(saved);
+    if (url.pathname === "/api/groups/saved") return json(data.saved);
     if (url.pathname === "/api/groups/saved/proof") {
       const g = url.searchParams.get("group");
       asked.push(g + " " + url.searchParams.get("period"));
-      return proofs[g] ? json(proofs[g]) : r.fulfill({ status: 404, body: "no such group" });
+      return data.proofs[g] ? json(data.proofs[g]) : r.fulfill({ status: 404, body: "no such group" });
     }
     if (url.pathname === "/api/window/fit") return r.fulfill({ status: 204 });
     if (url.pathname === "/api/usage/quotas") return json([]);
@@ -112,7 +172,7 @@ function serve(lang, web, asked) {
 // the page's boot under the whole suite's load (#3478)
 const boot = 15000;
 
-async function open(t, engine, { lang = "en", width = 1280, motion = "reduce", name = "" } = {}) {
+async function open(t, engine, { lang = "en", width = 1280, motion = "reduce", name = "", data } = {}) {
   const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
   const page = await (await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: motion })).newPage();
   t.after(async () => {
@@ -126,7 +186,7 @@ async function open(t, engine, { lang = "en", width = 1280, motion = "reduce", n
   page.setDefaultNavigationTimeout(60000);
   const errors = [], asked = [];
   page.on("pageerror", (e) => errors.push(e.message));
-  await page.route("**/*", serve(lang, width < 600, asked));
+  await page.route("**/*", serve(lang, width < 600, asked, data));
   await page.goto("http://magpie.test/?view=groups");
   return { page, errors, asked };
 }
@@ -231,6 +291,109 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       });
     }
   }
+
+  for (const [lang, w] of Object.entries(oneHour)) {
+    for (const width of lang === "en" ? [1280, 390] : [1280]) {
+      test(`${engine} ${lang} ${width}px: a call's 1-hour cache writes are said apart, with their rate (#9328)`, async (t) => {
+        const { page, errors } = await open(t, engine, { lang, width, name: `-1h-${width}`, data: withOneHour() });
+        const hero = page.locator("#view-groups .sv-hero");
+        await hero.locator(".sv-group").first().waitFor({ timeout: boot });
+        await settled(page);
+        await hero.locator('.sv-group[data-id="mix"]').click();
+        const proof = hero.locator(".sv-proof");
+        await proof.locator(".sv-pmembers").waitFor();
+        const lead = await proof.locator(".sv-plead").textContent();
+        assert(lead.includes(w.lead), lead);
+        const [cheap, dear] = await proof.locator(".sv-pmembers tbody tr").evaluateAll((trs) => trs.slice(0, 2).map((tr) => [...tr.children].map((c) => c.title)));
+        assert.equal(cheap[1], w.price);
+        const [k20, k80, k100] = await page.evaluate(() => [fmtN(20000), fmtN(80000), fmtN(100000)]);
+        assert.equal(cheap[5], `${w.cache[0]} 0 · ${w.cache[1]} ${k20} · ${w.cache[2]} ${k80}`);
+        assert.equal((await cells(proof.locator(".sv-pmembers tbody tr")))[0][5], k100);
+        // a member with none says its writes as one, at one rate
+        assert.equal(dear[1].split("$6.25").length, 2, dear[1]);
+        assert(!dear[5].includes(w.cache[1]) && !dear[5].includes(w.cache[2]), dear[5]);
+        // and the call itself, in the latest calls
+        await proof.locator(".sv-pmore").click();
+        const call = await proof.locator(".sv-pcalls tbody tr").nth(2).evaluate((tr) => tr.children[5].title);
+        assert.equal(call, `${w.cache[0]} 0 · ${w.cache[1]} ${k20} · ${w.cache[2]} ${k80}`);
+        const over = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+        assert(over <= 0, `no sideways scroll of the page (${over}px)`);
+        assert.deepEqual(errors, []);
+      });
+    }
+  }
+
+  for (const [lang, said] of Object.entries(atPeak)) {
+    for (const [i, w] of said.entries()) {
+      test(`${engine} ${lang}: ${i + 1} call${i ? "s" : ""} in peak hours, said under the figures`, async (t) => {
+        const width = i ? 390 : 1280;
+        const { page, errors } = await open(t, engine, { lang, width, name: `-peak-${i + 1}`, data: withPeak(!!i) });
+        const hero = page.locator("#view-groups .sv-hero");
+        await hero.locator(".sv-group").first().waitFor({ timeout: boot });
+        // the group nothing was billed at peak in says nothing of it
+        await hero.locator('.sv-group[data-id="even"]').click();
+        await hero.locator(".sv-proof .sv-pmembers").waitFor();
+        assert.equal(await hero.locator(".sv-proof .sv-pnote").count(), 0);
+        await hero.locator('.sv-group[data-id="mix"]').click();
+        await page.waitForFunction(() => document.querySelectorAll("#view-groups .sv-proof .sv-pnote").length === 2);
+        assert.equal(await hero.locator(".sv-proof .sv-pnote").nth(1).textContent(), w);
+        const over = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+        assert(over <= 0, `no sideways scroll (${over}px)`);
+        assert.deepEqual(errors, []);
+      });
+    }
+  }
+
+  for (const [lang, [one, some, input]] of Object.entries(dearer)) {
+    for (const [what, width, more, said] of [
+      ["one call", 1280, { own: 1, moreCalls: 1, more: 1.83 }, one],
+      ["several", 390, { own: 4, moreCalls: 200, more: 1.83 }, some],
+      ["several, for their input too", 1280, { moreCalls: 200, more: 1.83, moreInput: true }, [input]],
+    ]) {
+      test(`${engine} ${lang}: ${what} dearer than the priciest member, the evidence says why`, async (t) => {
+        const { page, errors } = await open(t, engine, { lang, width, name: `-dearer-${said.length}-${width}`, data: withDearer(more) });
+        const hero = page.locator("#view-groups .sv-hero");
+        await hero.locator(".sv-group").first().waitFor({ timeout: boot });
+        await hero.locator('.sv-group[data-id="even"]').click();
+        await hero.locator(".sv-proof .sv-pmembers").waitFor();
+        assert.equal(await hero.locator(".sv-proof .sv-pnote").count(), 0, "a group with none says nothing of it");
+        await hero.locator('.sv-group[data-id="mix"]').click();
+        await page.waitForFunction((n) => document.querySelectorAll("#view-groups .sv-proof .sv-pnote").length === n, said.length + 1);
+        assert.deepEqual((await hero.locator(".sv-proof .sv-pnote").allTextContents()).slice(1), said);
+        const over = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+        assert(over <= 0, `no sideways scroll (${over}px)`);
+        assert.deepEqual(errors, []);
+      });
+    }
+  }
+
+  test(`${engine}: a call of no known price since the evidence was read reads it again (#9323)`, async (t) => {
+    // the row's next reading differs from the evidence's in its unpriced
+    // calls alone: a call of no known price adds to no sum
+    const data = { saved: structuredClone(saved), proofs: structuredClone(proofs) };
+    const { page, errors, asked } = await open(t, engine, { data });
+    const hero = page.locator("#view-groups .sv-hero");
+    await hero.locator(".sv-group").first().waitFor({ timeout: boot });
+    await settled(page);
+    await hero.locator('.sv-group[data-id="mix"]').click();
+    const proof = hero.locator(".sv-proof");
+    await proof.locator(".sv-pmembers").waitFor();
+    assert.equal(await proof.locator(".sv-pnote").textContent(), words.en.none);
+    data.saved.unpriced = 2;
+    data.saved.groups[0].unpriced = 2;
+    data.proofs.mix.unpriced = 2;
+    data.proofs.mix.members[2].unpriced = 2;
+    // the next reading, a minute on
+    await page.evaluate(() => {
+      const now = Date.now;
+      Date.now = () => now() + 61e3;
+      window.dispatchEvent(new Event("focus"));
+    });
+    await page.waitForFunction(() => document.querySelector("#view-groups .sv-proof .sv-pnote")?.textContent === "2 calls had no known price and are not counted.");
+    assert.deepEqual(asked, ["mix 30d", "mix 30d"]);
+    assert.equal((await cells(proof.locator(".sv-pmembers tbody tr")))[2][2], "2");
+    assert.deepEqual(errors, []);
+  });
 
   test(`${engine}: with motion on, the evidence glides open from nothing and shut, a little faster, and is gone after`, async (t) => {
     const { page, errors } = await open(t, engine, { motion: "no-preference", name: "-motion" });

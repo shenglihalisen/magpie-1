@@ -2,11 +2,11 @@
 // one from yetone/magpie's own history, word for word.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { role, parse, parseBody, bodyRefs, commitRefs, credit, everyone, thanks, what, wall, renderWall, logins, slug, anchors, PAGE_IDS, checkedX, avatar, replay, cards, deck } from "./credits.mjs";
+import { role, parse, parseBody, bodyRefs, commitRefs, credit, everyone, thanks, what, wall, renderWall, renderWallHead, wallData, logins, slug, anchors, PAGE_IDS, checkedX, avatar, replay, cards, deck, unlinked, authorKey } from "./credits.mjs";
 import { titleOf } from "./cards.js";
-import { authors, excluded, same, xAccounts, profiles, aliases, toLookUp, honoured, discordJoins, xOfLink, discordOfLink } from "./credits-cli.mjs";
+import { authors, commitLogins, excluded, same, xAccounts, profiles, aliases, toLookUp, honoured, discordJoins, xOfLink, discordOfLink } from "./credits-cli.mjs";
 import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -264,6 +264,12 @@ test("a body paragraph that names who said it with a bracket, a channel, a comma
   // 97e6ac36c: a bracket after the name is an alias; c4d64a70b: an issue's author is on GitHub
   assert.deepEqual(who("elis_pina (LoveEcho1145) on X: some APIs list a model more than once in\ntheir /models, and each copy was a row of its own."), ["elis_pina/X"]);
   assert.deepEqual(who("hatanokokoroyo (#6828) and Nietzsche_Li on X: Codex 0.169 warns on\nevery launch that `disable_response_storage` is ignored."), ["hatanokokoroyo/GitHub", "Nietzsche_Li/X"]);
+  // 82afc2e330, a7112d81fb: a slash parts two names, each where its own bracket
+  // says; one Discord account's names join its GitHub login on the wall
+  // (contributors-aliases.txt), so "cxzlw / cxzlw" is no third person
+  assert.deepEqual(who("cxzlw (Discord) / cxzlw on GitHub: Alibaba Cloud Bailian's Token Plan\nshowed no usage unless the account's AccessKey ID and Secret were given."), ["cxzlw/Discord", "cxzlw/GitHub"]);
+  assert.deepEqual(who("cxzlw (Discord) / cxzlw on GitHub asked to pin a protocol per routing\ngroup or provider."), ["cxzlw/Discord", "cxzlw/GitHub"]);
+  assert.deepEqual(body("usage: Bailian's Beijing Token Plan read as Qwen's", "cxzlw (Discord) / cxzlw on GitHub: Alibaba Cloud Bailian's Token Plan\nshowed no usage."), ["cxzlw/Discord+GitHub"]);
   // 488e20ad9: who asked is in the bracket
   assert.deepEqual(who("Asked on X (@xuanbo1889245): subagents in Library -> Subagents run at\nthe agent's default effort."), ["xuanbo1889245/X"]);
   // 2c5e4e9ee, aa4973c78, 24d315fa8: the platform in a bracket after the name
@@ -793,6 +799,35 @@ test("the finder matches a name, login or X account, any case, a leading @ left 
   assert.equal(norm("  @@Foo "), "foo");
 });
 
+test("renderWallHead caps initial rows and omits collapsed details bodies, while wallData carries every row compactly", () => {
+  const people = Array.from({ length: 45 }, (_, i) => ({
+    name: i === 0 ? "top-dev" : `dev-${i}`,
+    via: i === 0 ? ["GitHub", "WeChat"] : ["Discord"],
+    github: i === 0 ? "top-dev" : undefined,
+    releases: Array.from({ length: i === 0 ? 6 : 1 }, (_, j) => ({ v: `0.1.${100 + j}`, what: [`gateway: change ${j}`] })),
+  }));
+  const data = { plugins: { zcode: "@magpie-community/opencode-zcode-auth" }, xAccounts: { "top-dev": "topdevx" }, people };
+  for (const [lang, allRe] of [["en", /Show all 45 contributors/], ["zh", /查看全部 45 位贡献者/], ["ja", /全 45 人を表示/]]) {
+    const head = renderWallHead(data, lang, 10);
+    assert.equal((head.match(/<tr id="/g) || []).length, 10, `${lang} row cap`);
+    assert.ok(head.includes('data-wall="/contributors/wall.json"'), lang);
+    assert.ok(head.includes('data-total="45"'), lang);
+    assert.match(head, /<details data-more="3"><summary>[^<]+<\/summary><noscript>/, `${lang} lazy details`);
+    assert.doesNotMatch(head, /change 4/, `${lang} omits collapsed items from initial HTML`);
+    assert.match(head, /href="\?all=1"/, `${lang} noscript full link`);
+    assert.match(head, allRe, `${lang} noscript count`);
+  }
+  const wd = wallData(data);
+  assert.equal(wd.r.length, 45);
+  assert.deepEqual(wd.p, data.plugins);
+  assert.ok(wd.v.includes("GitHub · WeChat"), "preserves all platform labels");
+  assert.equal(wd.r[0][0], "top-dev");
+  assert.equal(wd.r[0][6], 6, "total count kept");
+  assert.equal(wd.r[0][8], "topdevx", "search keys preserved");
+  assert.equal(wd.r[0][9].length, 3, "only top 3 visible items embedded");
+  assert.ok(wd.t[0].length > 0 && wd.t[1].length === wd.t[0].length && wd.t[2].length === wd.t[0].length, "titles aligned across en/zh/ja");
+});
+
 // --- the community plugins (magpie-community/plugins) ---
 // Subjects from magpie-community/plugins' history, word for word.
 
@@ -1006,12 +1041,209 @@ test("a plugin's commit is credited in the first published version made from it 
     const people = wall(got.commits, { issueAuthors: { "magpie-community/plugins#5": "ann", "magpie-community/plugins#7": "kim", "yetone/magpie#7": "nobody" }, times: got.times });
     assert.deepEqual(people.map((p) => p.github || p.name).sort(), ["Fay", "ann", "bob", "dee", "kim"]);
     // npm can't be read for zcode: catpaw is still read
-    const half = await cli.pluginCommits(clone, { versions: async (name) => { if (name.includes("zcode")) throw new Error("HTTP 503"); return []; }, dist });
+    let asked = 0;
+    const noZcode = async (name) => { if (name.includes("zcode")) { asked++; throw new Error("HTTP 503"); } return []; };
+    const half = await cli.pluginCommits(clone, { versions: noZcode, dist, pause: 1 });
     assert.deepEqual(half.commits.map((c) => c.v), ["catpaw@0.2.1", "catpaw@0.2.2", "catpaw@0.2.2"]);
-    // a repository that can't be cloned is no clone: magpie's own list still goes out
+    // it was asked again before it was left out, and is named
+    assert.equal(asked, 3);
+    assert.deepEqual(half.missed, ["@magpie-community/opencode-zcode-auth"]);
+    // a repository that can't be cloned is no clone
     assert.equal(cli.pluginsClone(join(clone, "..", "none.git"), join(dir, "missing")), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(dirname(clone), { recursive: true, force: true });
   }
+});
+
+// The wall of 12-26 00:51 went out with none of the plugins' commits: the
+// clone it read had lost objects, and 466 people were gone from the page,
+// a contributor's count down from over 150 to 130 (chen on Discord).
+test("a plugins clone that lost objects is cloned again", async () => {
+  const cli = await import("./credits-cli.mjs");
+  const { dir, sha } = pluginsRepo();
+  const tmp = mkdtempSync(join(tmpdir(), "credits-lost-"));
+  const clone = join(tmp, "plugins.git");
+  const git = (at, ...a) => execFileSync("git", ["--git-dir", at, ...a], { encoding: "utf8" }).trim();
+  const versions = async (name) => (name.includes("zcode") ? [{ v: "0.1.1", t: 1100, head: sha.c1 }, { v: "0.1.2", t: 4500, head: "" }] : []);
+  const dist = async () => ({ packages: { "@magpie-community/opencode-catpaw-auth": { versions: { "0.2.1": { time: new Date(2100e3).toISOString() }, "0.2.2": { time: new Date(4100e3).toISOString() } } } } });
+  const opts = { src: dir, versions, dist, pause: 1 };
+  try {
+    const whole = await cli.readPlugins(clone, opts);
+    assert.equal(whole.commits.length, 4);
+    // main's clone is a whole one, before and after it is fetched again
+    await cli.readPlugins(clone, opts);
+    assert.doesNotMatch(readFileSync(join(clone, "config"), "utf8"), /promisor|partialclonefilter/i);
+    // the objects go, the refs stay
+    for (const at of [clone, join(tmp, "plugins-dist.git")]) {
+      rmSync(join(at, "objects"), { recursive: true, force: true });
+      mkdirSync(join(at, "objects"));
+      assert.deepEqual((await cli.readPlugins(clone, opts)).commits, whole.commits);
+    }
+    // a clone from before, partial for dist's sake, is made whole
+    git(clone, "config", "remote.x.partialclonefilter", "tree:0");
+    await cli.readPlugins(clone, opts);
+    assert.doesNotMatch(readFileSync(join(clone, "config"), "utf8"), /partialclonefilter/i);
+    await assert.rejects(cli.readPlugins(clone, { ...opts, versions: async () => { throw new Error("HTTP 503"); } }), (e) => e.stop && /no versions of @magpie-community/.test(e.message));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("a wall build that can't read the plugins' repository fails, which stops the deploy, and leaves the last list", async () => {
+  const { PLUGINS_GIT } = await import("./credits-cli.mjs");
+  const tmp = mkdtempSync(join(tmpdir(), "credits-stop-"));
+  try {
+    const site = join(tmp, "site");
+    mkdirSync(site);
+    for (const f of ["credits-cli.mjs", "credits.mjs", "entry.mjs", "cards.js", "groups.js", "package.json"]) writeFileSync(join(site, f), readFileSync(new URL(f, import.meta.url)));
+    const env = { ...process.env, GH_TOKEN: "none", GITHUB_TOKEN: "none", HTTPS_PROXY: "http://127.0.0.1:9", GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "a@example.com", GIT_COMMITTER_NAME: "a", GIT_COMMITTER_EMAIL: "a@example.com",
+      GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${join(tmp, "missing")}.insteadOf`, GIT_CONFIG_VALUE_0: PLUGINS_GIT };
+    for (const a of [["init", "-q", "-b", "main"], ["add", "."], ["commit", "-q", "-m", "gateway: a fix"], ["tag", "v0.1.1"]]) execFileSync("git", a, { cwd: site, env });
+    const out = join(tmp, "contributors.json");
+    writeFileSync(out, "{}");
+    const ran = spawnSync(process.execPath, [join(site, "credits-cli.mjs"), "wall", out], { cwd: site, env, encoding: "utf8" });
+    assert.equal(ran.status, 1, ran.stderr);
+    assert.equal(readFileSync(out, "utf8"), "{}");
+    assert.match(ran.stderr, /magpie-community\/plugins not read \(no clone\); no list is written/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// MiFaZhan on GitHub committed as "如是" with their own address, opened
+// issues as MiFaZhan and reported on Discord as 歧路亡羊: three people on
+// the wall until GitHub's account for the address and the profile's
+// Discord link joined them (12-08).
+const MIFA_ID = "1051074665000480848";
+const ruShi = [
+  { sha: "a1", subject: "provider: a routing group reasons when any member does (#950)", author: "如是", email: "rushi@example.com", v: "0.1.1112" },
+  { sha: "a2", subject: "gui: a ZCode account with nothing left says so (#1245)", author: "如是", email: "rushi@example.com", v: "0.1.1113" },
+  { sha: "a3", subject: "provider: Sign out… takes every account (歧路亡羊 on Discord)", author: "yetone", email: "yetoneful@gmail.com", v: "0.1.976" },
+  { sha: "a4", subject: "gui: plugins narrow by installed", author: "yetone", email: "yetoneful@gmail.com", coauthors: [{ name: "如是", email: "RuShi@Example.com" }, { name: "Claude", email: "noreply@anthropic.com" }], v: "0.1.1258" },
+];
+const ruShiAuthors = { "yetone/magpie#950": "MiFaZhan", "yetone/magpie#1245": "MiFaZhan" };
+
+test("a commit author's own address is the GitHub account GitHub names for it, and no address is written out", async () => {
+  // as before: the name they committed under, apart from the login
+  assert.deepEqual(wall(ruShi, { issueAuthors: ruShiAuthors }).map((p) => [p.name, p.github || ""]).sort(), [["MiFaZhan", "MiFaZhan"], ["如是", ""], ["歧路亡羊", ""]]);
+
+  // who GitHub is asked about: not the maintainer, an agent, a noreply
+  // address (its login is in it) or a merge's author
+  assert.deepEqual(unlinked(ruShi[0]), [{ name: "如是", email: "rushi@example.com" }]);
+  assert.deepEqual(unlinked(ruShi[2]), []);
+  assert.deepEqual(unlinked(ruShi[3]), [{ name: "如是", email: "RuShi@Example.com" }]);
+  assert.deepEqual(unlinked({ author: "Ann", email: "1+ann@users.noreply.github.com" }), []);
+  assert.deepEqual(unlinked({ author: "Ann", email: "ann@example.com", parents: 2 }), []);
+
+  // one commit asked about per name and address; GitHub's authors of it
+  // matched by address, case aside
+  const asked = [];
+  const gh = async (url, init) => {
+    asked.push(JSON.parse(init.body).query);
+    return { ok: true, json: async () => ({ data: { repository: { c0: { authors: { nodes: [{ email: "rushi@example.com", user: { login: "MiFaZhan" } }] } } } } }) };
+  };
+  const got = await commitLogins(ruShi, { fetchImpl: gh, tok: "t" });
+  assert.equal(asked.length, 1);
+  assert.match(asked[0], /object\(oid: "a1"\)/);
+  assert.doesNotMatch(asked[0], /"a2"|"a4"/);
+  assert.equal(got.logins.get(authorKey("如是", "rushi@example.com")), "MiFaZhan");
+  // what the next run reads back holds no address
+  assert.deepEqual(got.asked, { "yetone/magpie@a1": { 如是: "MiFaZhan" } });
+  assert.doesNotMatch(JSON.stringify(got.asked), /example/);
+
+  // with the profile's Discord link and the alias line: one person
+  const dj = discordJoins({ MiFaZhan: [MIFA_ID] }, [{ discord: MIFA_ID, login: "MiFaZhan", names: ["歧路亡羊"] }]);
+  const people = wall(ruShi, { issueAuthors: ruShiAuthors, commitLogins: got.logins, discord: dj.joins });
+  assert.deepEqual(people.map((p) => [p.name, p.github, p.via, p.releases.length]), [["MiFaZhan", "MiFaZhan", ["GitHub", "Discord"], 4]]);
+  assert.doesNotMatch(JSON.stringify(people), /example/);
+  // the co-author's address in another case is the same one
+  assert.equal(everyone(credit([ruShi[3]], { commitLogins: got.logins }))[0].github, "MiFaZhan");
+  // and the login is looked up for its profile
+  assert.deepEqual(logins(credit(ruShi, { commitLogins: got.logins })), ["MiFaZhan"]);
+
+  // an address GitHub ties to no account stays the name, and is not asked again
+  const none = async () => ({ ok: true, json: async () => ({ data: { repository: { c0: { authors: { nodes: [{ email: "rushi@example.com", user: null }] } } } } }) });
+  const n = await commitLogins(ruShi, { fetchImpl: none, tok: "t" });
+  assert.deepEqual(n.asked, { "yetone/magpie@a1": { 如是: "" } });
+  assert.equal(wall(ruShi, { commitLogins: n.logins }).find((p) => p.name === "如是").github, undefined);
+  let calls = 0;
+  const count = async () => { calls++; return { ok: false, status: 502 }; };
+  const again = await commitLogins(ruShi, { fetchImpl: count, tok: "t", known: got.asked });
+  assert.equal(calls, 0);
+  assert.equal(again.logins.get(authorKey("如是", "rushi@example.com")), "MiFaZhan");
+
+  // a failed read or no token: unknown, the name as written, asked again
+  const err = process.stderr.write;
+  process.stderr.write = () => true;
+  try {
+    const down = await commitLogins(ruShi, { fetchImpl: count, tok: "t" });
+    assert.equal(calls, 1);
+    assert.deepEqual([down.logins.size, down.asked], [0, {}]);
+    assert.deepEqual((await commitLogins(ruShi, { fetchImpl: gh, tok: "" })).logins.size, 0);
+    // a commit GitHub doesn't have
+    const gone = async () => ({ ok: true, json: async () => ({ data: { repository: { c0: null } } }) });
+    assert.deepEqual((await commitLogins(ruShi, { fetchImpl: gone, tok: "t" })).asked, {});
+  } finally { process.stderr.write = err; }
+});
+
+// A commit that records who someone is (an alias line, a "contributors:"
+// subject) names that person in its body, and is no change of theirs:
+// usemagpie.ai/docs/contributors listed "HeavenZhi on X is HeavenZhi on
+// GitHub" as one of HeavenZhi's, and "wxkwxk666 on X is wxk66 on GitHub"
+// as one of wxkwxk666's.
+test("a commit that only records who someone is credits no one", () => {
+  const me = { author: "yetone", email: "yetoneful@gmail.com" };
+  const heaven = { ...me, v: "0.1.6511", subject: "contributors: HeavenZhi on X is HeavenZhi on GitHub", files: ["site/contributors-aliases.txt"],
+    body: "HeavenZhi asked on X (2132681234140762280, 12-15) for their\ncontributor card to be merged with github.com/HeavenZhi. The GitHub profile's Twitter\nusername is HeavenZhi and its Social accounts list x.com/HeavenZhi, so the\nalias line joins: the contributors page's HeavenZhi entry (credited on X\nfor 15621efac2 and 8b9784a4c3) now links GitHub HeavenZhi." };
+  const wxk = { ...me, v: "0.1.6411", subject: "contributors: wxkwxk666 on X is wxk66 on GitHub", files: ["site/contributors-aliases.txt"],
+    body: "wxkwxk666 asked on X for the Check in all opt-out that wxk66 filed as\n#9907; the coordinator checked the two are one person. Like every alias\nline it joins nothing by itself: wxk66's profile today has no Twitter\nusername and no Social accounts, so the credits join once the profile\nnames the X account." };
+  // a "credits:" subject (59f69678d4's) is known by its files: only the
+  // alias list. Its body is written the way a credit is, so only the files
+  // keep it off the page.
+  const discord = { ...me, v: "0.1.6600", subject: "credits: HeavenZhi on Discord is HeavenZhi on GitHub (said in #general)", files: ["site/contributors-aliases.txt"],
+    body: "HeavenZhi on Discord asked in #general (1582240373458079815, 12-15) for their\ncontributor card to go under GitHub login HeavenZhi." };
+  const work = { ...me, v: "0.1.5509", subject: "gateway: Codex that Orca, LobeHub or Kettu runs is counted as Codex (HeavenZhi on X)" };
+  const wxkWork = { ...me, v: "0.1.6411", subject: "checkin: a provider or an account can be left out of Check in all (#9907, wxkwxk666 on X)" };
+  const per = credit([heaven, wxk, discord, work, wxkWork], { issueAuthors: { "yetone/magpie#9907": "wxk66" } });
+  assert.deepEqual(per.slice(0, 3), [[], [], []]);
+  assert.deepEqual(per[3].map((p) => p.name), ["HeavenZhi"]);
+  assert.deepEqual(per[4].map((p) => p.name).sort(), ["wxk66", "wxkwxk666"]);
+  const people = wall([heaven, wxk, discord, work, wxkWork], { issueAuthors: { "yetone/magpie#9907": "wxk66" } });
+  const rows = Object.fromEntries(people.map((p) => [p.name, p.releases.map((r) => [r.v, r.what])]));
+  assert.deepEqual(rows.HeavenZhi, [["0.1.5509", ["gateway: Codex that Orca, LobeHub or Kettu runs is counted as Codex"]]]);
+  assert.deepEqual(rows.wxkwxk666, [["0.1.6411", ["checkin: a provider or an account can be left out of Check in all"]]]);
+  // nor does it make a lone bracketed name elsewhere trusted
+  assert.deepEqual(credit([heaven, { ...me, subject: "gateway: a fix (heavenzhi)" }])[1], []);
+
+  // the alias list beside code is work, and so is a body like it under
+  // another subject with no files known
+  assert.deepEqual(credit([{ ...discord, files: ["site/contributors-aliases.txt", "site/credits.mjs"] }])[0].map((p) => p.name), ["HeavenZhi"]);
+  assert.deepEqual(credit([{ ...discord, files: undefined }])[0].map((p) => p.name), ["HeavenZhi"]);
+  // every identity file counts, and only those
+  for (const f of ["site/contributors-same.txt", "site/contributors-x.txt", "site/contributors-exclude.txt"]) assert.deepEqual(credit([{ ...discord, files: [f] }])[0], [], f);
+  assert.deepEqual(credit([{ ...discord, files: ["docs/contributors.md"] }])[0].map((p) => p.name), ["HeavenZhi"]);
+});
+
+test("the CLI's log gives an identity commit its files", async () => {
+  const cli = await import("./credits-cli.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "credits-ids-"));
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "yetone", GIT_AUTHOR_EMAIL: "yetoneful@gmail.com", GIT_COMMITTER_NAME: "yetone", GIT_COMMITTER_EMAIL: "yetoneful@gmail.com" };
+  const run = (args) => execFileSync("git", args, { cwd: dir, encoding: "utf8", env }).trim();
+  const commit = (subject, files) => {
+    for (const [f, text] of Object.entries(files)) { mkdirSync(join(dir, dirname(f)), { recursive: true }); writeFileSync(join(dir, f), text); }
+    run(["add", "-A"]);
+    run(["commit", "-q", "-m", subject]);
+    return run(["rev-parse", "HEAD"]);
+  };
+  try {
+    run(["init", "-q", "-b", "main"]);
+    const a = commit("gateway: a fix (Ann on X)", { "internal/x.go": "1", "site/contributors-same.txt": "" });
+    const b = commit("credits: Ann on Discord is ann on GitHub\n\nAnn asked in #general for it.", { "site/contributors-aliases.txt": "x" });
+    const c = commit("site: a page (Bob on X)", { "site/page.html": "p" });
+    const got = cli.log(["--reverse", "main"], join(dir, ".git"));
+    assert.deepEqual(got.map((x) => [x.sha, x.files]), [[a, ["internal/x.go", "site/contributors-same.txt"]], [b, ["site/contributors-aliases.txt"]], [c, undefined]]);
+    assert.deepEqual(credit(got).map((ps) => ps.map((p) => p.name)), [["Ann"], [], ["Bob"]]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -21,6 +21,11 @@ TAGS     = production
 # bindings still reach such a call. magpie never runs gRPC, and nothing
 # serves the /debug pages the tracing registers (lean_test.go).
 LEAN     = grpcnotrace
+# Android only: Skydive's WebRTC (pion) reads the network interfaces through
+# wlynxg/anet there, which names net.zoneCache by go:linkname. Go's linker
+# has refused that name since 1.23 unless told not to check, as anet's README
+# says to.
+ANDROIDLD = -checklinkname=0
 TARGETS  = darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 windows/arm64 android/arm64
 
 # The GUI links the platform webview through cgo, so it is built natively.
@@ -39,6 +44,7 @@ endif
 # and terminal commands, without linking GTK or Wails.
 ifeq ($(shell go env GOOS),android)
   TAGS = nogui
+  LDFLAGS += $(ANDROIDLD)
 endif
 
 .PHONY: assets-pack conpty-pair build-release build cli install test test-ui app icons release release-cli release-windows release-linux clean dev dev-once
@@ -46,12 +52,27 @@ endif
 # A release build embeds the UI's files as one zip instead of the tree
 # (internal/gui/assets_packed.go): a Windows or Linux download is the raw
 # binary, and the scripts, styles and svgs are a quarter of their size packed.
-# The zip is not kept in git; every release target makes it first.
+# The zip is not kept in git; every release target makes it first. The JSON
+# snapshots a packedassets file embeds as <name>.gz are gzipped beside
+# their tree's copy (build/datapack, ~0.9MB). The chat page's zip goes in
+# with its text as Zstandard and without the fonts no browser loads beside
+# their woff2 (build/chatpack, ~0.6MB).
 assets-pack:
 	@go run ./build/assetpack internal/gui/assets internal/gui/assets.zip
+	@go run ./build/datapack
+	@go run ./build/chatpack internal/gateway/chatpage/chat-demo-v0.1.1.zip internal/gateway/chatpage/chat-demo.packed.zip
 
-# The ConPTY a Windows release carries for Windows 10 (internal/conptypair,
-# #5205): Microsoft's, from nuget.org, checked against its pinned hashes and
+# The small program a plugin starts tui-helper and mcp-helper as
+# (internal/helperexe, MAGPIE_HELPER_EXE): the two helpers alone, without
+# the app's inits. Built for the system the release is for, just before
+# it, and embedded with -tags packedhelper beside its SHA-256.
+# -buildvcs=false: the same source at two commits is the same bytes, so
+# an update that didn't change the helpers reuses the copy written before.
+HELPER = CGO_ENABLED=0 go build $$F -trimpath -buildvcs=false -ldflags="-s -w" -o internal/helperexe/helper.bin ./internal/helperexe/cmd && \
+	{ sha256sum internal/helperexe/helper.bin 2>/dev/null || shasum -a 256 internal/helperexe/helper.bin; } | cut -c1-64 > internal/helperexe/helper.sum
+
+# The ConPTY a Windows release carries for Windows before 11 24H2
+# (internal/conptypair, #5205): Microsoft's, from nuget.org, checked against its pinned hashes and
 # embedded with -tags conptypair.
 conpty-pair:
 	@go run ./build/conpty
@@ -60,7 +81,15 @@ conpty-pair:
 # release of build/darwin/footprint-overlay.sh: with Go's own, heap Go
 # gave back stayed in Activity Monitor's Memory on macOS 27. It replaces
 # a darwin-only file, so other systems' builds are the same with it.
-OVERLAY = F=$$(sh build/darwin/footprint-overlay.sh .overlay) || exit 1;
+# overlay-go.sh: the go that takes the overlay, when go.mod's version was
+# fetched into the module cache.
+OVERLAY = P=$$(sh build/darwin/overlay-go.sh .overlay) || exit 1; export PATH="$$P$$PATH"; [ -z "$$P" ] || unset GOROOT; F=$$(sh build/darwin/footprint-overlay.sh .overlay) || exit 1;
+
+# The desktop app's release builds link the copies of Wails and go-toast
+# build/leandeps.sh makes, through its -modfile ($$M): each leaves out a
+# call of reflect that kept every exported method in the app (~9MB on
+# Windows and macOS, TestNothingKeepsEveryMethod).
+LEANDEPS = M=$$(sh build/leandeps.sh .leandeps) || exit 1;
 
 build:
 	$(OVERLAY) go build $$F -tags "$(TAGS) $(LEAN)" -trimpath -ldflags="$(LDFLAGS)" -o magpie .
@@ -69,7 +98,7 @@ cli:
 	$(OVERLAY) CGO_ENABLED=0 go build $$F -tags "nogui $(LEAN)" -trimpath -ldflags="$(LDFLAGS)" -o magpie .
 
 build-release: assets-pack
-	$(OVERLAY) go build $$F -tags "$(TAGS) packedassets $(LEAN)" -trimpath -ldflags="$(LDFLAGS)" -o magpie .
+	$(OVERLAY) $(LEANDEPS) $(HELPER) && go build $$M $$F -tags "$(TAGS) packedassets packedhelper $(LEAN)" -trimpath -ldflags="$(LDFLAGS)" -o magpie .
 
 install:
 	go install -tags "$(TAGS) $(LEAN)" -trimpath -ldflags="$(LDFLAGS)" .
@@ -92,7 +121,11 @@ test-ui:
 	@test -n "$(UI_TESTS)" || { echo "no GUI tests found under internal/gui/tests" >&2; exit 1; }
 	node --test --test-concurrency=$(UI_TEST_CONCURRENCY) --test-timeout=$(UI_TEST_TIMEOUT) --test-force-exit $(UI_TESTS)
 
-# macOS bundle: menu bar app with no Dock icon (LSUIElement).
+# macOS bundle: menu bar app with no Dock icon (LSUIElement). With
+# SKYDIVE_APP=1 it has Skydive's engine in it as an app of its own, which a
+# signed magpie then starts in place of itself (skydive.OwnApp). Sign that
+# one first, with build/darwin/skydive/skydive.entitlements.
+SKYDIVE  = "magpie.app/Contents/Helpers/magpie Skydive.app"
 app: build-release
 	@rm -rf magpie.app
 	@mkdir -p magpie.app/Contents/MacOS magpie.app/Contents/Resources
@@ -101,11 +134,18 @@ app: build-release
 	@cp build/darwin/Assets.car magpie.app/Contents/Resources/Assets.car
 	@cp THIRD_PARTY_NOTICES magpie.app/Contents/Resources/THIRD_PARTY_NOTICES
 	@sed 's/@VERSION@/$(VERSION)/' build/darwin/Info.plist > magpie.app/Contents/Info.plist
+ifdef SKYDIVE_APP
+	@mkdir -p $(SKYDIVE)/Contents/MacOS $(SKYDIVE)/Contents/Resources
+	$(OVERLAY) go build $$F -trimpath -ldflags="-s -w" -o $(SKYDIVE)/Contents/MacOS/magpie-skydive ./internal/skydive/app
+	@cp build/darwin/magpie.icns $(SKYDIVE)/Contents/Resources/magpie.icns
+	@sed 's/@VERSION@/$(VERSION)/' build/darwin/skydive/Info.plist > $(SKYDIVE)/Contents/Info.plist
+endif
 	@echo "  magpie.app"
 
 icons:
 	@go run build/icon/gen.go tray internal/gui/tray.png
 	@go run build/icon/gen.go tray-flap internal/gui/trayflap
+	@go run build/icon/gen.go tray-loop internal/gui/trayloop
 	@go run build/icon/gen.go tray-linux internal/gui/traylinux
 	@# Windows draws an app's icon to the edges of its square: the exe's
 	@# icon group (build/windows/winres.json) and the tray's .ico
@@ -140,7 +180,9 @@ release-cli: assets-pack conpty-pair
 	@$(OVERLAY) for t in $(TARGETS); do \
 		os=$${t%/*}; arch=$${t#*/}; ext=""; [ $$os = windows ] && ext=.exe; \
 		echo "  $$os/$$arch (cli)"; \
-		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build $$F -tags "nogui packedassets conptypair $(LEAN)" -trimpath -ldflags="$(LDFLAGS)" -o dist/magpie-cli-$$os-$$arch$$ext . || exit 1; \
+		ld=""; [ $$os = android ] && ld="$(ANDROIDLD)"; \
+		ht=""; if [ $$os = darwin ] || [ $$os = linux ]; then GOOS=$$os GOARCH=$$arch $(HELPER) || exit 1; ht=packedhelper; fi; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build $$F -tags "nogui packedassets conptypair $$ht $(LEAN)" -trimpath -ldflags="$(LDFLAGS) $$ld" -o dist/magpie-cli-$$os-$$arch$$ext . || exit 1; \
 	done
 
 # The desktop app for Windows: the system WebView2 needs no cgo, so both
@@ -157,10 +199,10 @@ release-windows: assets-pack conpty-pair
 	@mkdir -p dist
 	@go run github.com/tc-hib/go-winres@v0.3.3 make --in build/windows/winres.json --arch amd64,arm64 --out rsrc \
 		--file-version "$(or $(WINVER),0.0.0)" --product-version "$(or $(WINVER),0.0.0)"
-	@for arch in amd64 arm64; do \
+	@$(LEANDEPS) for arch in amd64 arm64; do \
 		echo "  windows/$$arch (app)"; \
 		CGO_ENABLED=0 GOOS=windows GOARCH=$$arch go build -trimpath -buildvcs=false -ldflags="-s -w" -o internal/update/launcher-$$arch.com ./internal/update/launcher || exit 1; \
-		CGO_ENABLED=0 GOOS=windows GOARCH=$$arch go build -tags production,comlauncher,packedassets,conptypair,$(LEAN) -trimpath -ldflags="$(LDFLAGS) -H windowsgui" -o dist/magpie-windows-$$arch.exe . || exit 1; \
+		CGO_ENABLED=0 GOOS=windows GOARCH=$$arch go build $$M -tags production,comlauncher,packedassets,conptypair,$(LEAN) -trimpath -ldflags="$(LDFLAGS) -H windowsgui" -o dist/magpie-windows-$$arch.exe . || exit 1; \
 	done; rm -f rsrc_windows_*.syso internal/update/launcher-*.com
 
 # The desktop app for Linux links GTK 3 and WebKitGTK 4.1 through cgo, so it
@@ -168,10 +210,10 @@ release-windows: assets-pack conpty-pair
 release-linux: assets-pack
 	@mkdir -p dist
 	@echo "  linux/$(shell go env GOARCH) (app)"
-	@go build -tags "$(TAGS) packedassets $(LEAN)" -trimpath -ldflags="$(LDFLAGS)" -o dist/magpie-linux-$(shell go env GOARCH) .
+	@$(LEANDEPS) $(HELPER) && go build $$M -tags "$(TAGS) packedassets packedhelper $(LEAN)" -trimpath -ldflags="$(LDFLAGS)" -o dist/magpie-linux-$(shell go env GOARCH) .
 
 clean:
-	rm -rf magpie magpie.exe magpie.app dist .overlay internal/gui/assets.zip rsrc_windows_*.syso internal/update/launcher-*.com internal/conptypair/amd64 internal/conptypair/arm64
+	rm -rf magpie magpie.exe magpie.app dist .overlay .leandeps internal/gui/assets.zip internal/*/*.json.gz internal/gateway/chatpage/chat-demo.packed.zip rsrc_windows_*.syso internal/update/launcher-*.com internal/conptypair/amd64 internal/conptypair/arm64 internal/helperexe/helper.bin internal/helperexe/helper.sum
 
 # Development: the UI is served from internal/gui/assets and the window
 # reloads itself when a file there is saved. With fswatch installed, the

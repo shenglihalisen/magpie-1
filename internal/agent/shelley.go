@@ -115,10 +115,10 @@ func shelleyCall(method, path string, body, out any) error {
 func shelleySend(sock, method, path string, body any) ([]byte, error) {
 	c := &http.Client{
 		Timeout: 3 * time.Second,
-		Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		Transport: liveTransport(&http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
 			return d.DialContext(ctx, "unix", sock)
-		}},
+		}}),
 	}
 	defer c.CloseIdleConnections()
 	var rd io.Reader
@@ -462,7 +462,7 @@ func shelley(home string) *Agent {
 			}
 			for _, m := range shelleyMine(ms) {
 				if m.ID == shelleyStr(p, "model") {
-					return wiringOff("Shelley", "custom models", func(string) (string, bool) { return m.Endpoint, m.Endpoint != "" },
+					return wiringOff("Shelley", "shelley.db", func(string) (string, bool) { return m.Endpoint, m.Endpoint != "" },
 						"endpoint", at.v1())
 				}
 			}

@@ -75,7 +75,9 @@ func ocrIn(at place) *Agent {
 		}
 		return p + "/" + m
 	}
-	writeMagpie := func(ref string) error {
+	// writeMagpie, setOwn and leave are each some of one change's edits of
+	// file, the config in onceThen.
+	writeMagpie := func(file, ref string) error {
 		kvs := []edit.KV{
 			{Path: ocrEntry + ".protocol", Value: "openai"},
 			{Path: ocrEntry + ".url", Value: at.v1()},
@@ -84,11 +86,11 @@ func ocrIn(at place) *Agent {
 		if ref != "" {
 			kvs = append(kvs, edit.KV{Path: ocrEntry + ".model", Value: ref})
 		}
-		return edit.SetJSON(path, kvs...)
+		return edit.SetJSON(file, kvs...)
 	}
 	// setOwn makes provider/model of the user's own the one in use, as
 	// `ocr config model` does: the top-level model and the entry's.
-	setOwn := func(v string) error {
+	setOwn := func(file, v string) error {
 		p, m, _ := strings.Cut(v, "/")
 		s := section(p)
 		if p == magpieID || s == "" {
@@ -98,16 +100,23 @@ func ocrIn(at place) *Agent {
 		if m != "" {
 			kvs = append(kvs, edit.KV{Path: "model", Value: m}, edit.KV{Path: s + "." + gjson.Escape(p) + ".model", Value: m})
 		}
-		return edit.SetJSON(path, kvs...)
+		return edit.SetJSON(file, kvs...)
 	}
-	leave := func() error {
-		forget(key+":provider", key+":model")
-		if err := edit.DelJSON(path, ocrEntry); err != nil {
+	// putBack sets the top-level k to v, or takes it out for "".
+	putBack := func(file, k, v string) error {
+		if v == "" {
+			return edit.DelJSON(file, k)
+		}
+		return edit.SetJSON(file, edit.KV{Path: k, Value: v})
+	}
+	leave := func(file string, then func(func())) error {
+		then(func() { forget(key+":provider", key+":model") })
+		if err := edit.DelJSON(file, ocrEntry); err != nil {
 			return err
 		}
 		// custom_providers made for magpie's alone goes with it
-		if r, ok := edit.GetJSONRaw(path, "custom_providers"); ok && strings.Join(strings.Fields(r), "") == "{}" {
-			return edit.DelJSON(path, "custom_providers")
+		if r, ok := edit.GetJSONRaw(file, "custom_providers"); ok && strings.Join(strings.Fields(r), "") == "{}" {
+			return edit.DelJSON(file, "custom_providers")
 		}
 		return nil
 	}
@@ -120,17 +129,17 @@ func ocrIn(at place) *Agent {
 		Bin: "ocr", binNot: ocrNotOurs,
 		Dir: dir, Path: path,
 		Sync: func() error {
-			if _, ok := edit.GetJSONRaw(path, ocrEntry); !ok {
+			if !edit.HasJSON(path, ocrEntry) {
 				return nil
 			}
-			return writeMagpie("")
+			return writeMagpie(path, "")
 		},
 		Check: func() string {
 			if get("provider") != magpieID {
 				return ""
 			}
-			if _, ok := edit.GetJSONRaw(path, ocrEntry); !ok {
-				return "Open Code Review's " + ocrEntry + " (config.json) is gone, so it no longer reaches magpie"
+			if !edit.HasJSON(path, ocrEntry) {
+				return keyGone("Open Code Review", path, ocrEntry)
 			}
 			return wiringOff("Open Code Review", path, func(f string) (string, bool) { return edit.GetJSON(path, ocrEntry+"."+f) },
 				"url", at.v1(), "api_key", agentKeyAt(ocrID, at.gw()))
@@ -156,19 +165,20 @@ func ocrIn(at place) *Agent {
 							key + ":model":    get("model"),
 						})
 					}
-					if err := writeMagpie(ref); err != nil {
-						return err
-					}
-					return edit.SetJSON(path, edit.KV{Path: "provider", Value: magpieID})
+					return edit.Once(path, func(file string) error {
+						if err := writeMagpie(file, ref); err != nil {
+							return err
+						}
+						return edit.SetJSON(file, edit.KV{Path: "provider", Value: magpieID})
+					})
 				}
 				if v != "" {
-					if err := setOwn(v); err != nil {
-						return err
-					}
-					if onMagpie {
-						return leave()
-					}
-					return nil
+					return onceThen(path, func(file string, then func(func())) error {
+						if err := setOwn(file, v); err != nil || !onMagpie {
+							return err
+						}
+						return leave(file, then)
+					})
 				}
 				if !onMagpie {
 					return edit.DelJSON(path, "provider", "model")
@@ -177,31 +187,33 @@ func ocrIn(at place) *Agent {
 				// come back, where OCR still has the provider
 				saved := stashLoad()
 				p, m := saved[key+":provider"], saved[key+":model"]
-				if p != "" && p != magpieID && section(p) != "" {
-					if err := edit.SetJSON(path, edit.KV{Path: "provider", Value: p}); err != nil {
+				if p == magpieID || section(p) == "" {
+					p = ""
+				}
+				return onceThen(path, func(file string, then func(func())) error {
+					if err := putBack(file, "provider", p); err != nil {
 						return err
 					}
-				} else if err := edit.DelJSON(path, "provider"); err != nil {
-					return err
-				}
-				if m != "" {
-					if err := edit.SetJSON(path, edit.KV{Path: "model", Value: m}); err != nil {
+					if err := putBack(file, "model", m); err != nil {
 						return err
 					}
-				} else if err := edit.DelJSON(path, "model"); err != nil {
-					return err
-				}
-				return leave()
+					return leave(file, then)
+				})
 			},
 			Options: func(c map[string]string) []Option {
 				return withVia(ocrOwnModels(path, c["model"]), ocrID, magpieID+"/")
 			},
-		}},
+		},
+			// how hard Open Code Review's model reasons, kept in magpie and
+			// applied by the gateway (provider.AgentEffort, Hexguu on X)
+			effortField(ocrID, func() bool { return !at.cold && get("provider") == magpieID }),
+		},
 	})
 }
 
 // ocrNotOurs turns away an `ocr` command that isn't Open Code Review's:
-// one under no folder named for it.
+// one under no folder named for it, whose launcher names none either (npm's
+// ocr.cmd in %APPDATA%\npm, bun's ocr.exe by its ocr.bunx: launches).
 func ocrNotOurs(bin string) bool {
 	for _, p := range []string{bin, evalLink(bin)} {
 		s := strings.ToLower(filepath.ToSlash(p))
@@ -209,7 +221,8 @@ func ocrNotOurs(bin string) bool {
 			return false
 		}
 	}
-	return true
+	s := strings.ToLower(launches(bin))
+	return !strings.Contains(s, "open-code-review") && !strings.Contains(s, "opencodereview")
 }
 
 // ocrOwnModels is the provider/model pairs OCR's config.json sets up of

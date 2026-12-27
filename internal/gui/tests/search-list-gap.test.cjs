@@ -68,12 +68,13 @@ const serve = (lang, full) => async (route) => {
 // the pages: where to go, the search bar, the states it is checked in, and
 // what shows its list has come. Discover's no-results line is a message,
 // not a list, and is left out.
-const libTab = (tab) => `try { localStorage.setItem("magpie.libTab", ${JSON.stringify(tab)}); } catch {}`;
+// Skills and MCP draw their market in its own part (Discover), seeded too.
+const libTab = (tab, part) => `try { localStorage.setItem("magpie.libTab", ${JSON.stringify(tab)}); ${part ? `localStorage.setItem(${JSON.stringify(part[0])}, ${JSON.stringify(part[1])});` : ""} } catch {}`;
 const PAGES = [
   { name: "Library › Subagents", view: "library", init: libTab("subagents"), bar: ".lib-safind", states: [false, true] },
   { name: "Library › Claude plugins", view: "library", init: libTab("plugins"), bar: ".lib-plfind", states: [false] },
-  { name: "Library › Skills Discover", view: "library", init: libTab("skills"), bar: ".mk-find", states: [true], ready: ".mk-card" },
-  { name: "Library › MCP Discover", view: "library", init: libTab("mcp"), bar: ".mk-find", states: [true], ready: ".mk-card" },
+  { name: "Library › Skills Discover", view: "library", init: libTab("skills", ["magpie.skillPart", "discover"]), bar: ".mk-find", states: [true], ready: ".mk-card" },
+  { name: "Library › MCP Discover", view: "library", init: libTab("mcp", ["magpie.mcpPart", "discover"]), bar: ".mk-find", states: [true], ready: ".mk-card" },
   { name: "Providers", view: "providers", bar: "#pvHead", states: [true] },
   { name: "Sessions", view: "sessions", bar: ".sm-head", states: [true] },
   { name: "Masking", view: "masking", bar: ".msk-bar", states: [true] },
@@ -82,8 +83,18 @@ const PAGES = [
 // the space from the lowest thing drawn in the bar to the first thing drawn
 // under it. Drawn: a box with a border or a background, an icon, or a line
 // of text (its own glyph box, not its element's); a field's room for a
-// finger that draws nothing is not.
-const gapUnder = (bar) => bar.evaluate((b) => {
+// finger that draws nothing is not. Found and measured in one call, once
+// no card moves: the Library draws its tab anew when a late reply comes
+// (/api/library/native), so a bar found in an earlier call can be
+// detached, with nothing under it, and the new cards rise in again.
+const gapUnder = (page, sel) => page.evaluate(async (sel) => {
+  const moving = () => document.getAnimations().filter((a) => a.playState !== "finished" && a.effect?.getTiming().iterations !== Infinity);
+  for (let i = 0; moving().length || i === 0; i++) {
+    if (i === 50) return { error: "still moving" };
+    await Promise.all([document.fonts.ready, ...moving().map((a) => a.finished.catch(() => {}))]);
+  }
+  const b = [...document.querySelectorAll(sel)].find((e) => e.getClientRects().length);
+  if (!b) return { error: "no search box" };
   const shown = (e) => { const r = e.getBoundingClientRect(), cs = getComputedStyle(e); return r.width > 0 && r.height > 0 && cs.visibility !== "hidden"; };
   const rects = (root) => {
     const out = [];
@@ -107,7 +118,7 @@ const gapUnder = (bar) => bar.evaluate((b) => {
   const bottom = Math.max(...rects(b).map((r) => r.bottom));
   const cls = next.className && typeof next.className === "string" ? "." + next.className.trim().split(/\s+/).join(".") : "";
   return { gap: top - bottom, next: next.tagName.toLowerCase() + (next.id ? "#" + next.id : "") + cls };
-});
+}, sel);
 
 for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"]) {
   for (const lang of ["en", "zh"]) {
@@ -139,9 +150,7 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
               }, pg.bar);
               if (pg.ready) await page.locator(`${pg.ready}:visible`).first().waitFor();
               // cards rise into place: measured where they come to rest
-              await page.evaluate(() => Promise.all([document.fonts.ready, ...document.getAnimations()
-                .filter((a) => a.effect?.getTiming().iterations !== Infinity).map((a) => a.finished.catch(() => {}))]));
-              const got = await gapUnder(bar);
+              const got = await gapUnder(page, pg.bar);
               const where = `${pg.name} (${full ? "with rows" : "empty"})`;
               if (got.error) wrong.push(`${where}: ${got.error}`);
               else if (Math.abs(got.gap - GAP) > 0.5) wrong.push(`${where}: ${got.gap.toFixed(2)}px to ${got.next}`);

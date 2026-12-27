@@ -195,7 +195,7 @@ type popAgentInstance struct {
 // picked for it, each once.
 func popAgentInstanceFor(gw string) popAgentInstance {
 	e := popAgentInstance{SourceID: "custom", ID: popAgentID, DisplayName: "magpie",
-		BaseURL: gateway.AgentURL(gw, "popagent") + "/v1", AuthKind: "none", ModelIDs: []string{},
+		BaseURL: keyedAgentURL(gw, "popagent") + "/v1", AuthKind: "none", ModelIDs: []string{},
 		ModelAliases: map[string]string{}, ThinkingSupport: "automatic", ImageSupport: "automatic", IsEnabled: true}
 	seen := map[string]bool{}
 	for _, m := range sharedModels("popagent") {
@@ -353,6 +353,11 @@ func popAgentParse(out []byte) (popAgentPrefs, error) {
 // takes the key out), and unpick takes its provider pick out with it.
 // Nothing is written when nothing changes.
 var popAgentWrite = func(was popAgentPrefs, doc []byte, unpick bool) error {
+	// defaults writes the user's own domain whatever HOME says, so the
+	// disconnect preview's copy would be the real one (disconnectDryRun)
+	if disconnectDryRun.Load() {
+		return errPreviewLive
+	}
 	if testing.Testing() {
 		return errors.New("PopAgent's defaults are isolated in tests")
 	}

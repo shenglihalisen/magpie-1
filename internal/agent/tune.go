@@ -74,6 +74,7 @@ const tuneLongKey = "tune.long.compact"
 type tuneLong struct {
 	CompactAt int  `json:"compactAt"`
 	Full      bool `json:"full"`
+	Default   bool `json:"default,omitempty"` // Default window, with Full
 	Set       int  `json:"set"`
 }
 
@@ -120,7 +121,7 @@ func longApply(agent string, n int) error {
 	key, a := longKey(s, agent), s.ForAgent(agent)
 	st, ok := tuneLongStashed(key)
 	if !ok {
-		st = tuneLong{CompactAt: a.CompactAt, Full: a.FullContext}
+		st = tuneLong{CompactAt: a.CompactAt, Full: a.FullContext, Default: a.FullContext && a.DefaultWindow}
 	}
 	st.Set = n
 	b, _ := json.Marshal(st)
@@ -145,7 +146,10 @@ func longUndo(agent string) error {
 		return nil
 	}
 	if key != tuneLongKey {
-		return provider.SetAgentCompact(agent, &settings.AgentCompact{At: st.CompactAt, Full: st.Full})
+		return provider.SetAgentCompact(agent, &settings.AgentCompact{At: st.CompactAt, Full: st.Full, Default: st.Default})
+	}
+	if st.Default {
+		return provider.SetDefaultWindow()
 	}
 	if st.Full {
 		return provider.SetFullContext(true)
@@ -882,6 +886,21 @@ func (settings ClaudeSettings) Cache(knob string) (TuneSetting, error) {
 		return TuneSetting{}, err
 	}
 	return tuneReadAt(spot, "claude", knob, "")
+}
+
+// Claude1MDisabled reports whether CLAUDE_CODE_DISABLE_1M_CONTEXT is turned
+// on for this computer's Claude Code (in settings.json env or the process
+// environment), capping native 1M models to 200K.
+func Claude1MDisabled(home string) bool {
+	return localClaudeSettings(home).Tune1MDisabled()
+}
+
+// Tune1MDisabled reports whether CLAUDE_CODE_DISABLE_1M_CONTEXT is turned on
+// for this Claude Code install.
+func (settings ClaudeSettings) Tune1MDisabled() bool {
+	p := tunePlace{path: settings.path, remote: settings.distro != nil, id: settings.id}
+	v := strings.TrimSpace(p.envOf("CLAUDE_CODE_DISABLE_1M_CONTEXT"))
+	return v == "1" || strings.EqualFold(v, "true")
 }
 
 // TuneRead is the package's TuneRead for this Claude Code: how its own

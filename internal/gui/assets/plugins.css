@@ -1,6 +1,6 @@
 /* Plugins: the market of provider plugins, and the ones installed. */
 #view-plugins { gap: 0; }
-.pm-head { gap: 10px; }
+#view-plugins .pm-head { gap: 10px; }
 .pm-mirror { display: inline-flex; align-items: center; gap: 7px; padding: 2px 0; background: none; border: 0; font: inherit; font-size: 12px; color: var(--muted); cursor: pointer; white-space: nowrap; }
 .pm-mirror:hover, .pm-mirror.on { color: var(--fg); }
 .pm-mirror:disabled { opacity: .6; cursor: default; }
@@ -33,6 +33,15 @@
 .pm-rectitle span { font-size: 11.5px; color: var(--muted); }
 .pm-rec { display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 10px; align-items: stretch; }
 .pm-rec.two { grid-template-columns: 1.3fr 1fr; }
+/* with Trending, three ranks: the page is too narrow for four cards in a
+   row, so the day's pick is a band over them, its facts and buttons on the
+   right; it stacks again where the cards are one under another */
+.pm-rec.four { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.pm-rec.four .pm-hero { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 24px; row-gap: 8px; }
+.pm-rec.four .pm-hero > .pm-eyebrow { grid-column: 1 / -1; }
+.pm-rec.four .pm-hero > .pm-stats { grid-column: 2; grid-row: 2; align-self: center; margin-top: 0; }
+.pm-rec.four .pm-hero > .pm-hact { grid-column: 2; grid-row: 3 / span 2; align-self: end; justify-self: end; }
+.pm-rec.four .pm-hero > .pm-hsum { -webkit-line-clamp: 2; }
 .pm-hero, .pm-rank { min-width: 0; border-radius: 14px; border: 1px solid var(--line); background: var(--card); }
 .pm-hero { display: flex; flex-direction: column; gap: 10px; padding: 16px 18px; cursor: pointer; transition: border-color .14s ease, box-shadow .14s ease; }
 .pm-hero:hover { border-color: color-mix(in srgb, var(--fg) 16%, var(--line)); box-shadow: 0 4px 14px rgba(20, 22, 30, .07); }
@@ -60,8 +69,15 @@
 .pm-rrow .pm-logo { width: 28px; height: 28px; border-radius: 8px; }
 .pm-rrow .pm-logo .ic { width: 16px; height: 16px; }
 .pm-rwho { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.pm-rwho b { font-size: 12.5px; font-weight: calc(600 + var(--ui-shift, 0)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pm-rwho span { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pm-rwho b { font-size: 12.5px; font-weight: calc(600 + var(--ui-shift, 0)); overflow: var(--line-clip, hidden); min-width: 0; text-overflow: ellipsis; white-space: nowrap; }
+.pm-rwho span { font-size: 11px; color: var(--muted); overflow: var(--line-clip, hidden); min-width: 0; text-overflow: ellipsis; white-space: nowrap; }
+/* a rank's row can run to three lines (a source under the name when two
+   share it), so its number, logo and button sit at the top with the name,
+   not centred on lines of different heights; the source stays one line */
+.pm-rank .pm-rrow { align-items: flex-start; }
+.pm-rank .pm-rnum { line-height: 28px; }
+.pm-rank .pm-rrow > .pm-act { margin-top: 1px; }
+.pm-rank .pm-rwho .pm-source { font-size: 11px; color: var(--muted); overflow: var(--line-clip, hidden); min-width: 0; text-overflow: ellipsis; white-space: nowrap; }
 .pm-rec.ghost .pm-hero, .pm-rec.ghost .pm-rank { cursor: default; gap: 10px; padding: 16px; min-height: 196px; }
 .pm-rec.ghost .sk { height: 10px; border-radius: 5px; background: var(--pill); animation: pm-pulse 1.4s linear infinite; }
 .pm-rec.ghost .sk:first-child { width: 40%; }
@@ -73,6 +89,41 @@
 .pm-bar .segs .opt em { margin-left: 5px; font-style: normal; font-size: 10.5px; color: var(--faint); font-variant-numeric: tabular-nums; }
 .pm-bar .segs .opt.on em { color: var(--muted); }
 .pm-bar .grow { flex: 1; }
+/* Discover's strip and Installed's are held at the top of the view while
+   the cards scroll under them (the owner, 12-20), under the page's own
+   held tabs when those are in the page (no sidebar); a held box is held
+   under its view's top padding. Once held they are on a frosted band from
+   the view's top to 8px under them, across the view's padding
+   (--pm-pt/--pm-pl/--pm-pr, pluginglide.js: what the view has, never
+   past it, or the view would scroll sideways), with a hairline under it.
+   The band takes the pointer, so a press on it never reaches a card under
+   it; not held it is not drawn and lets every press through. A control
+   reached with Tab stops under it, not behind it (--pm-held-h). Held only
+   once pluginglide.js keeps the band (.pm-hold): without it the strip
+   scrolls with the cards, as it did */
+#view-plugins { --pm-stick: 8px; }
+body:not(.side-nav) #view-plugins { --pm-stick: calc(var(--head-h, 0px) + 10px); }
+body.window:not(.side-nav) #view-plugins { --pm-stick: calc(var(--head-h, 0px) + 8px); }
+#view-plugins.pm-hold .pm-bar {
+  position: sticky; top: var(--pm-stick); z-index: 3;
+  margin-left: calc(-1 * var(--pm-pl, 0px)); margin-right: calc(-1 * var(--pm-pr, 0px));
+  padding-left: var(--pm-pl, 0px); padding-right: var(--pm-pr, 0px);
+}
+#view-plugins.pm-hold .pm-listhead.pm-bar {
+  padding-left: calc(var(--pm-pl, 0px) + 2px); padding-right: calc(var(--pm-pr, 0px) + 2px);
+}
+#view-plugins.pm-hold .pm-bar::before {
+  content: ""; position: absolute; z-index: -1; pointer-events: none;
+  top: calc(-1 * (var(--pm-stick) + var(--pm-pt, 0px))); bottom: -8px; left: 0; right: 0;
+  background: var(--frost, color-mix(in srgb, var(--bg) 92%, transparent));
+  -webkit-backdrop-filter: saturate(1.6) blur(16px); backdrop-filter: saturate(1.6) blur(16px);
+  box-shadow: 0 1px 0 transparent; opacity: 0; transition: opacity .18s var(--ease-out), box-shadow .18s var(--ease);
+}
+#view-plugins.pm-hold .pm-bar.stuck::before { opacity: 1; pointer-events: auto; box-shadow: 0 1px 0 var(--line-2); }
+/* the tabs' own strip is under the band then: one hairline, the band's */
+#view-plugins.pm-barheld .pm-head::before { box-shadow: none; }
+body #view-plugins.pm-hold { scroll-padding-top: calc(var(--pm-pt, 0px) + var(--pm-stick) + var(--pm-held-h, 0px) + 8px); }
+@supports not (color: color-mix(in srgb, red 50%, blue)) { #view-plugins.pm-hold .pm-bar::before { background: var(--bg); } }
 .pm-pop { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px; border: 0; border-radius: 7px; background: none; box-shadow: inset 0 0 0 1px var(--line); font: inherit; font-size: 12px; color: var(--muted); cursor: pointer; white-space: nowrap; transition: background .14s ease, color .14s ease; }
 .pm-pop b { font-weight: calc(500 + var(--ui-shift, 0)); color: var(--fg); }
 .pm-pop:hover { background: var(--pill); }
@@ -88,11 +139,13 @@
 .pm-foot .pm-trust svg { flex: none; margin-top: 2px; color: var(--green); }
 .pm-foot .pm-write { font-size: 12px; }
 @media (max-width: 1180px) {
-  .pm-rec, .pm-rec.two { grid-template-columns: 1fr 1fr; }
+  .pm-rec, .pm-rec.two, .pm-rec.four { grid-template-columns: 1fr 1fr; }
   .pm-rec .pm-hero { grid-column: 1 / -1; }
+  .pm-rec.four > .pm-rank:last-child { grid-column: 1 / -1; }
 }
 @media (max-width: 760px) {
-  .pm-rec, .pm-rec.two { grid-template-columns: 1fr; }
+  .pm-rec, .pm-rec.two, .pm-rec.four { grid-template-columns: 1fr; }
+  .pm-rec.four .pm-hero { display: flex; }
 }
 
 /* sections of cards */
@@ -108,7 +161,7 @@
    reason wrapping anywhere (a URL in it is one long word) */
 .pm-ghwarn { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 6px; padding: 0 2px; font-size: 11.5px; color: var(--muted); }
 /* its Try again reads as the button it is, beside the quiet line */
-.pm-ghwarn .text { padding: 1px 6px; margin: -1px 0; font-size: 11.5px; color: var(--accent); }
+.pm-ghwarn .text { padding: calc(1px + var(--trim, 0px)) 6px; margin: -1px 0; font-size: 11.5px; color: var(--accent); }
 .pm-ghwarn .text:hover:not(:disabled) { color: var(--accent); background: var(--accent-soft); }
 .pm-ghwarn > span, .pm-ghnone > span { overflow-wrap: anywhere; }
 
@@ -124,20 +177,39 @@
 }
 .pm-card:hover { border-color: color-mix(in srgb, var(--fg) 16%, var(--line)); box-shadow: 0 4px 14px rgba(20, 22, 30, .07); }
 .pm-card:focus-visible { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent); border-color: var(--accent); }
+/* a row or a bar has the focus while its button can't be pressed (pluginfocus.js) */
+.pm-rest:focus-visible { outline: var(--ring-w) solid var(--accent); outline-offset: calc(-1 * var(--ring-w)); border-radius: 10px; }
+.pm-foot.pm-rest:focus-visible { outline-offset: 4px; } /* bare words: room round them */
 .pm-top { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .pm-who { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.pm-name { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.pm-name b { font-size: 13px; font-weight: calc(600 + var(--ui-shift, 0)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.pm-by { display: flex; align-items: center; gap: 4px; min-width: 0; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.pm-by > span { overflow: hidden; text-overflow: ellipsis; }
+:is(#view-plugins, .pm-detail) .pm-name { display: flex; align-items: center; gap: 6px; min-width: 0; }
+:is(#view-plugins, .pm-detail) .pm-name b { font-size: 13px; font-weight: calc(600 + var(--ui-shift, 0)); white-space: nowrap; overflow: var(--line-clip, hidden); min-width: 0; text-overflow: ellipsis; }
+.pm-by { display: flex; align-items: center; gap: 4px; min-width: 0; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: var(--line-clip, hidden); text-overflow: ellipsis; }
+.pm-by > span { overflow: var(--line-clip, hidden); min-width: 0; text-overflow: ellipsis; }
+.pm-source { font-size: 11.5px; line-height: 1.4; color: var(--fg-2); overflow-wrap: anywhere; }
+/* on a card it takes the first of the summary's two lines, so a card with
+   one is as tall as those beside it (chen on Discord) */
+.pm-card > .pm-source { height: 17.4px; line-height: 17.4px; margin-bottom: -8px; flex: none; overflow: var(--line-clip, hidden); text-overflow: ellipsis; white-space: nowrap; }
+.pm-card > .pm-source ~ .pm-sum { -webkit-line-clamp: 1; min-height: 1.45em; }
 .pm-verified { display: inline-flex; align-items: center; gap: 3px; color: var(--green); font-weight: calc(500 + var(--ui-shift, 0)); }
 .pm-verified svg, .pm-dl svg { flex: none; }
 .pm-sum {
   margin: 0; font-size: 12px; line-height: 1.45; color: var(--fg-2); min-height: 2.9em;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
+/* whom its download waits for, in place of the line after it */
+.pm-hang + * { display: none; }
+.pm-by.pm-hang { display: block; }
+/* a plugin's page has the height for all of it, and a narrow one no room for
+   an empty half beside the name */
+.pm-dhead .pm-hang { white-space: normal; overflow-wrap: anywhere; }
+.pm-dhead > .grow { display: none; }
 .pm-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; min-height: 18px; }
 .pm-dl { display: inline-flex; align-items: center; gap: 3px; }
+/* a ban risk's mark (riskmark.js) is never cut or wrapped; with no room
+   beside a name on its own (a plugin's page, the week's pick) it goes under */
+:is(.pm-name, .pm-meta) > .badge.risk { flex: none; white-space: nowrap; }
+:is(.pm-dhead, .pm-htop) .pm-name { flex-wrap: wrap; row-gap: 3px; }
 .pm-ver { font: var(--code-style, normal) var(--code-weight, 400) 10.5px var(--code-font, var(--code)); font-stretch: var(--code-stretch, 100%); color: var(--muted); }
 .pm-chip { display: inline-flex; align-items: center; height: 17px; padding: 0 6px; border-radius: 5px; font-size: 10.5px; font-weight: calc(500 + var(--ui-shift, 0)); background: var(--pill); color: var(--fg-2); }
 .pm-chip.up { background: var(--accent-soft); color: var(--accent); }
@@ -147,7 +219,7 @@ button.pm-chip:disabled { cursor: default; opacity: .6; }
 .pm-mw-fail { color: var(--red); }
 /* a plugin's tools: the names on one line, the MCP server's address to copy */
 .pm-row .sub.pm-tools { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.pm-tools > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pm-tools > span { min-width: 0; overflow: var(--line-clip, hidden); text-overflow: ellipsis; white-space: nowrap; }
 .pm-tools > .copy { flex: none; width: 20px; height: 20px; }
 .pm-chip.bad { background: var(--red-soft); color: var(--red); }
 .pm-chip.moved { gap: 4px; background: var(--accent-soft); color: var(--accent); }
@@ -212,7 +284,7 @@ button.pm-chip:disabled { cursor: default; opacity: .6; }
 .pm-card.ghost { gap: 9px; pointer-events: none; border-color: color-mix(in srgb, var(--line) 70%, transparent); }
 .pm-card.ghost .sk {
   border-radius: 5px;
-  background: linear-gradient(100deg, var(--pill) 30%, color-mix(in srgb, var(--pill-hover) 70%, var(--card)) 50%, var(--pill) 70%);
+  background: linear-gradient(100deg, var(--skel, var(--pill)) 30%, var(--skel-hi, color-mix(in srgb, var(--pill-hover) 70%, var(--card))) 50%, var(--skel, var(--pill)) 70%);
   background-size: 300% 100%;
   animation: pm-sheen 1.8s cubic-bezier(.45, 0, .25, 1) infinite;
   animation-delay: calc(var(--i, 0) * 120ms);
@@ -242,10 +314,10 @@ button.pm-chip:disabled { cursor: default; opacity: .6; }
 .pm-arrive .pm-card { animation: pm-arrive .3s cubic-bezier(.23, 1, .32, 1) both; animation-delay: calc(min(var(--i, 0), 12) * 28ms); }
 @keyframes pm-arrive { from { opacity: 0; transform: translateY(4px); } }
 
-.pm-note { margin: 0; padding: 4px 2px; font-size: 12px; color: var(--muted); }
-.pm-note.bad { color: var(--red); }
-.pm-note.warn { display: flex; align-items: flex-start; gap: 6px; padding: 8px 10px; border-radius: 8px; background: var(--amber-soft); color: var(--fg); line-height: 1.5; }
-.pm-note.warn svg { flex: none; margin-top: 2px; color: var(--amber); }
+:is(#view-plugins, .pm-detail) .pm-note { margin: 0; padding: 4px 2px; font-size: 12px; color: var(--muted); }
+:is(#view-plugins, .pm-detail) .pm-note.bad { color: var(--red); }
+:is(#view-plugins, .pm-detail) .pm-note.warn { display: flex; align-items: flex-start; gap: 6px; padding: 8px 10px; border-radius: 8px; background: var(--amber-soft); color: var(--fg); line-height: 1.5; }
+:is(#view-plugins, .pm-detail) .pm-note.warn svg { flex: none; margin-top: 2px; color: var(--amber); }
 .pm-empty { margin: 24px 4px; font-size: 12.5px; color: var(--red); }
 
 /* a package the market doesn't list. It floats at the foot of the view
@@ -255,14 +327,22 @@ button.pm-chip:disabled { cursor: default; opacity: .6; }
    of the list it is back in its place, above the registry line. The strip
    is the box's ::before, which a sticky box paints over its own border, so
    the dashed border is drawn by its ::after. The strip takes the pointer, so
-   a press on it never reaches a card hidden under it */
-.pm-manual { position: sticky; bottom: 0; z-index: 2; display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-radius: 12px; border: 1px solid transparent; flex-wrap: wrap; --bleed-l: 12px; }
+   a press on it never reaches a card hidden under it. It is over the strip
+   of kinds too (.pm-bar, z-index 3 when held): with Partners and Featured
+   first, the kinds' own place can be the foot of the window (惜萱 on
+   Discord: 底部会被重叠). In its place (.rest, pluginglide.js) nothing is
+   under it, and the strip paints nothing: over a picture it is a piece of
+   the picture fixed to the window, and Chrome drew the piece of where the
+   box had stood, after a long kind gave way to one of two cards (chen on
+   Discord) */
+.pm-manual { position: sticky; bottom: 0; z-index: 4; display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-radius: 12px; border: 1px solid transparent; flex-wrap: wrap; --bleed-l: 12px; }
 body.window .pm-manual { --bleed-l: 16px; }
-.pm-manual::before { content: ""; position: absolute; z-index: -1; top: -11px; bottom: -13px; left: calc(-1 * var(--bleed-l)); right: calc(var(--bar, 0px) - 12px); background: var(--bg); }
+.pm-manual::before { content: ""; position: absolute; z-index: -1; top: -11px; bottom: -13px; left: calc(-1 * var(--bleed-l)); right: calc(var(--bar, 0px) - 12px); background: var(--ground); }
+.pm-manual.rest::before { background: none; }
 .pm-manual::after { content: ""; position: absolute; inset: -1px; pointer-events: none; border-radius: inherit; border: 1px dashed var(--line); }
 /* a card reached with Tab stops above the box, not under it */
 #view-plugins { scroll-padding-bottom: 76px; }
-.pm-mlabel { font-size: 12px; color: var(--muted); }
+.pm-mlabel { min-width: 0; overflow-wrap: anywhere; font-size: 12px; color: var(--muted); }
 .pm-registry { display: flex; align-items: center; gap: 8px; padding: 4px 12px 0; flex-wrap: wrap; font-size: 12px; min-width: 0; }
 .pm-reg-url { min-width: 0; overflow-wrap: anywhere; font-size: 12px; }
 .pm-reg-from { color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
@@ -286,11 +366,37 @@ body.window .pm-manual { --bleed-l: 16px; }
 .pm-listhead { margin: 0 0 -10px; padding: 0 2px; }
 /* with Discover's kinds and Origin (plugins.js drawInstalled): wraps when narrow */
 .pm-listhead.pm-bar { height: auto; min-height: 26px; }
+/* plugins switched off, folded below the ones on, spaced as Providers'
+   Turned off is (14px over it, 6px under) inside the body's 18px gap */
+.pm-offhead { margin: -4px 0 -12px; padding: 0 2px; flex: none; }
+.pm-offhead .note { font-size: 11px; color: var(--faint); }
 /* the plugins with an update, above the list: the sidebar's dot, named */
-.pm-updates { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; padding: 9px 10px 9px 12px; border-radius: 10px; background: var(--accent-soft); font-size: 12px; line-height: 1.35; }
+.pm-updates { position: relative; display: flex; align-items: center; gap: 10px; margin: 0 0 12px; padding: 9px 10px 9px 12px; border-radius: 10px; background: var(--accent-soft); font-size: 12px; line-height: 1.35; }
 .pm-updates .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .pm-updates .pm-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
 .pm-updates .pm-up { flex: none; }
+/* 30-day idle provider plugins banner: quiet monochrome surface, hairline border */
+.pm-idle { display: flex; flex-direction: column; gap: 8px; margin: 0 0 12px; padding: 9px 10px 9px 12px; border-radius: 10px; background: var(--card-2); border: 1px solid var(--line-2); font-size: 12px; line-height: 1.35; }
+.pm-idle-top { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; }
+.pm-idle-top .grow { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; color: var(--fg-2); }
+.pm-idle .pm-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+.pm-idle-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.pm-idle .pm-act.danger { color: var(--red); }
+.pm-idle .pm-idle-keep { margin-inline-end: 10px; }
+.pm-idle-ask { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line-2); }
+.pm-idle-list { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
+.pm-idle-item { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 7px; cursor: pointer; }
+.pm-idle-item:hover { background: var(--card); }
+.pm-idle-item input { flex: none; margin: 0; }
+.pm-idle-who { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; min-width: 0; flex: 1; }
+.pm-idle-name { font-weight: calc(500 + var(--ui-shift, 0)); color: var(--fg); overflow-wrap: anywhere; }
+.pm-idle-meta { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.pm-idle-loses { flex-basis: 100%; color: var(--fg-2); }
+.pm-idle-foot { display: flex; align-items: center; gap: 6px; }
+.pm-idle-foot .grow { flex: 1; }
+/* Update all's progress, by plugins done, along the bar's flat bottom edge */
+.pm-prog { position: absolute; left: 10px; right: 10px; bottom: 0; height: 2px; background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.pm-prog i { display: block; height: 100%; background: var(--accent); transform-origin: left; transition: transform .25s linear; }
 .pm-list .row { min-height: 54px; padding: 8px 10px 8px 12px; gap: 11px; cursor: default; transition: background .14s var(--ease); }
 .pm-list .row:hover { background: var(--card-2); }
 .pm-list .row + .row { border-top: 1px solid var(--line-2); }
@@ -298,9 +404,10 @@ body.window .pm-manual { --bleed-l: 16px; }
 .pm-row .pm-logo .ic { width: 18px; height: 18px; }
 .pm-row .who { flex: 1 1 150px; min-width: 0; }
 .pm-row .name { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 7px; font-size: 13px; font-weight: calc(500 + var(--ui-shift, 0)); }
-.pm-row .name > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.pm-row .name > span:first-child { min-width: 0; overflow: var(--line-clip, hidden); text-overflow: ellipsis; }
 .pm-row .sub { display: flex; align-items: center; flex-wrap: wrap; gap: 0 2px; margin-top: 2px; font-size: 11.5px; color: var(--muted); }
-.pm-row .sub.bad { color: var(--red); display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pm-row .sub.bad { color: var(--red); display: block; white-space: nowrap; overflow: var(--line-clip, hidden); min-width: 0; text-overflow: ellipsis; }
+.pm-row .sub.bad.whole { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
 .pm-row .sub .sep { color: var(--faint); }
 .pm-sub { display: inline-flex; align-items: center; gap: 5px; }
 .pm-sub .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); }
@@ -370,6 +477,15 @@ body.window .pm-manual { --bleed-l: 16px; }
 .pm-md pre code { padding: 0; background: none; font-size: 11.5px; line-height: 1.35; white-space: pre; } /* close enough for a box drawn in │ and ─ to join */
 .pm-md blockquote { margin: 0 0 9px; padding: 7px 11px; border-radius: 8px; background: var(--card-2); color: var(--fg-2); }
 .pm-md hr { border: 0; border-top: 1px solid var(--line-2); margin: 12px 0; }
+/* math (mdmath.js): a display one is a line of its own that scrolls
+   sideways when wider than the page, never the page itself */
+.pm-md .pm-math { overflow-wrap: normal; }
+.pm-md .pm-math.display { display: block; overflow-x: auto; overflow-y: hidden; margin: 0 0 9px; padding: 2px 0; }
+.pm-md .pm-math math { font-size: 1.1em; }
+/* a diagram (mdmermaid.js): a picture of its own size, down to the
+   README's width, and scrolled when that would make it too small to read */
+.pm-md .pm-diagram { margin: 0 0 10px; overflow-x: auto; overflow-y: hidden; }
+.pm-md .pm-diagram img { display: block; max-width: 100%; height: auto; }
 .pm-table { overflow-x: auto; margin: 0 0 10px; }
 .pm-md table { border-collapse: collapse; font-size: 12px; }
 .pm-md th, .pm-md td { padding: 5px 9px; border: 1px solid var(--line-2); text-align: left; vertical-align: top; }
@@ -388,7 +504,7 @@ body.window .pm-manual { --bleed-l: 16px; }
   body.web .pm-act::before { content: ""; position: absolute; left: 0; right: 0; top: -9px; bottom: -9px; }
 }
 @media (max-width: 560px) {
-  .pm-head { flex-wrap: wrap; }
+  #view-plugins .pm-head { flex-wrap: wrap; }
   .pm-find { width: 100%; order: 3; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -396,9 +512,6 @@ body.window .pm-manual { --bleed-l: 16px; }
   .pm-card.ghost .sk, .pm-rec.ghost .sk, .pm-ghlook, .pm-ghlook .dots i, .pm-arrive .pm-card { animation: none; }
   .pm-ghlook .dots i { opacity: .5; }
 }
-/* Discover's own menus use the app's: plugins' .pm-name and .pm-note don't reach them */
-.proto-menu.pm-srcmenu .pm-name, .proto-menu.pm-sortmenu .pm-name { display: block; }
-.proto-menu.pm-srcmenu .pm-note:empty, .proto-menu.pm-sortmenu .pm-note:empty { display: none; }
 .proto-menu.pm-srcmenu .pm-item:last-child { margin-top: 4px; box-shadow: 0 -1px 0 var(--line-2); }
 .pm-like { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 9px; border: 0; border-radius: 7px; background: var(--pill); color: var(--fg-2); font: inherit; font-size: 11.5px; font-variant-numeric: tabular-nums; cursor: pointer; transition: background .15s ease, color .15s ease, transform .12s cubic-bezier(.23, 1, .32, 1); }
 .pm-like:disabled { cursor: default; opacity: .55; }
@@ -406,19 +519,41 @@ body.window .pm-manual { --bleed-l: 16px; }
 .pm-like.on svg path { fill: currentColor; }
 .pm-like:not(:disabled):active { transform: scale(.97); }
 @media (hover: hover) and (pointer: fine) { .pm-like:not(:disabled):hover { background: var(--pill-hover); color: var(--fg); } }
+.pm-share { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 9px; border: 0; border-radius: 7px; background: var(--pill); color: var(--fg-2); font: inherit; font-size: 11.5px; cursor: pointer; transition: background .15s ease, color .15s ease, transform .12s cubic-bezier(.23, 1, .32, 1); }
+.pm-share:active { transform: scale(.97); }
+.pm-share.done { background: var(--green-soft); color: var(--green); }
+@media (hover: hover) and (pointer: fine) { .pm-share:hover { background: var(--pill-hover); color: var(--fg); } .pm-share.done:hover { background: var(--green-soft); color: var(--green); } }
+@media (prefers-reduced-motion: reduce) { .pm-share:active { transform: none; } }
 
-/* Partners (partnerSection): the sponsors whose product is a plugin, a
-   quiet list of rows at the top of Discover, each its logo, its name and
-   tagline, its site and its one button */
+/* Partners (partnerSection): the sponsors whose product is a plugin, one
+   strip at the top of Discover split evenly among them, however many
+   there are (yetone: 这里的样式有点丑; design A), each its logo, its name
+   with its site's host beside it, its tagline, and its one button. A
+   hairline parts them: each cell draws one on its right and top, and the
+   strip clips the ones on its own edge. A last row they don't fill has no
+   cells to draw the rest of the line over it, so the last cell draws that
+   line whole (yetone: 这里的分割线怎么缺胳膊少腿的). */
 .pm-partners .pm-sechead { align-items: center; }
-.pm-plist { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 2px 12px; padding: 6px; border-radius: 14px; border: 1px solid var(--line); background: var(--card); }
-.pm-prow { min-width: 0; }
-.pm-prow .pm-logo { width: 32px; height: 32px; border-radius: 9px; }
-.pm-prow .pm-logo .ic { width: 18px; height: 18px; }
-.pm-psite { flex: none; display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 7px; background: none; color: var(--faint); cursor: pointer; transition: color .15s ease, background .15s ease; }
-.pm-psite:focus-visible { outline: none; color: var(--fg); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent); }
+.pm-plist { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); position: relative; isolation: isolate; border-radius: 14px; border: 1px solid var(--line); background: var(--card); overflow: hidden; }
+.pm-prow { min-width: 0; gap: 12px; padding: 14px 16px; border-radius: 0; box-shadow: 1px 0 0 var(--line), 0 -1px 0 var(--line); }
+/* as wide as the strip, which it is placed in; as high as the cell's top,
+   where it would stand in the cell (its padding and the line up) */
+.pm-prow:last-child::before { content: ""; position: absolute; left: 0; right: 0; height: 1px; align-self: flex-start; margin-top: -15px; background: var(--line); pointer-events: none; }
+/* under the line the cell before it draws on it */
+.pm-prow:hover { z-index: -1; background: color-mix(in srgb, var(--pill) 60%, transparent); }
+.pm-prow:focus-visible { box-shadow: 1px 0 0 var(--line), 0 -1px 0 var(--line), inset 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); }
+.pm-prow .pm-logo { width: 36px; height: 36px; border-radius: 10px; }
+.pm-prow .pm-logo .ic { width: 20px; height: 20px; }
+.pm-prow .pm-rwho { gap: 2px; }
+.pm-prow .pm-rwho b { font-size: 13px; }
+.pm-prow .pm-rwho > span { font-size: 11.5px; }
+.pm-pname { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.pm-psite { flex: 0 1 auto; min-width: 0; display: inline-flex; align-items: center; gap: 3px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--faint); font: inherit; font-size: 11.5px; line-height: 1.3; cursor: pointer; transition: color .15s ease; }
+.pm-psite i { font-style: normal; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.pm-psite svg { flex: none; }
+.pm-psite:focus-visible { outline: none; color: var(--fg); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent); }
 @media (hover: hover) and (pointer: fine) {
-  .pm-psite:hover { color: var(--fg); background: var(--pill); }
+  .pm-psite:hover { color: var(--fg); }
 }
 
 /* what each version changed (pluginchanges.js, plugins#1736): an update's
@@ -436,3 +571,9 @@ body.window .pm-manual { --bleed-l: 16px; }
 .pm-chg .pm-md { font-size: 12px; line-height: 1.5; margin-top: 2px; }
 .pm-chg .pm-md :is(h3, h4, h5, h6) { font-size: 12px; font-weight: calc(600 + var(--ui-shift, 0)); margin: 6px 0 2px; }
 .pm-chg .pm-md > :last-child { margin-bottom: 0; }
+/* an installed plugin an advisory calls malware: over every tab of the page */
+.pm-mal { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 10px; margin: 0 0 12px; padding: 9px 10px 9px 12px; border-radius: 10px; background: var(--red-soft); color: var(--red); font-size: 12px; line-height: 1.35; }
+.pm-mal b { font-weight: calc(600 + var(--ui-shift, 0)); overflow-wrap: anywhere; }
+.pm-mal p { grid-column: 1 / -1; margin: 0; color: var(--fg-2); overflow-wrap: anywhere; }
+.pm-mal .text { color: var(--red); }
+.pm-act.bad { color: var(--red); }

@@ -22,7 +22,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { webkit } = require("playwright");
-const { babelParse } = require("playwright/lib/transform/babelBundle");
+const { babelParse } = require("./playwright.cjs").installed("playwright/lib/transform/babelBundle");
 
 const assets = path.resolve(__dirname, "../assets");
 // the page's scripts, the built-in plugins' under plugins/ among them, as
@@ -150,15 +150,16 @@ test("compat.js is the first of the page's own scripts", async () => {
   // the pointer comes over the sidebar, whatsnew.js when release notes
   // open, claudemode.js when a Claude provider's editor opens, ctxtext.js
   // when a context window part is opened, resetask.js when a Codex reset's
-  // Use is pressed, quotaall.js when a provider has two accounts, quotatable.js when the Usage page's table is picked,
+  // Use is pressed, wallfolder.js when the background image folder opens,
+  // quotaall.js when a provider has two accounts, quotatable.js when the Usage page's table is picked,
   // quitask.js when a Quit asks first, proxies.js when Settings draws its saved proxies, checkinnow.js when Settings' Check
   // in now for one account is pressed, autobackup.js when Settings draws
   // Sync, scrollends.js on the window's first scroll, profilerename.js
   // when a saved profile's Rename is pressed, keyspend.js when the
   // provider editor draws a key's row, syncfiles.js when Sync's server form,
   // Export or Import opens, agentcompact.js when an agent sheet holds Long
-  // conversations, balfound.js when the editor draws a relay's balance
-  // with no Balance URL, passerrors.js when it draws a key provider's
+  // conversations, agentrows.js when an agent's Details or sheet opens, balfound.js when the editor draws a relay's balance
+  // with no Balance URL or a custom one's Account balance, passerrors.js when it draws a key provider's
   // Errors, tlscerts.js when it draws the certificate rows,
   // keybalance.js when it draws a key whose vendor tells no
   // balance, modellimits.js when it draws a model's row, notices.js when
@@ -174,6 +175,7 @@ test("compat.js is the first of the page's own scripts", async () => {
   // plugincounts.js (Discover's counts) when the Plugins page loads;
   // navicons.js (the sidebar lists' marks) with the first list drawn;
   // autoswitchtip.js when a provider's accounts draw their switch;
+  // codexticks.js when a provider's accounts draw a Codex account not in use;
   // codexprojects.js when the open Codex app shows fewer projects;
   // pipecheck.js when Settings draws Models; relaycheck.js on Usage › Model
   // speed's first Check… press;
@@ -194,6 +196,8 @@ test("compat.js is the first of the page's own scripts", async () => {
   // navorder.js once a page order is kept, or Settings › Sidebar pages draws;
   // tzshim.js inside boot.js, after bootPrefs, when a time zone is set;
   // passkeys.js when Settings draws Network and sharing in a browser;
+  // vendor/temml/temml.min.js, by a script element mdmath.js adds when a
+  // README first has math;
   // the checks above
   // still read them. A file some script imports (import("./x.js")) is
   // loaded on demand too: headerpresets.js, navpages.js and pasteread.js
@@ -213,7 +217,12 @@ test("compat.js is the first of the page's own scripts", async () => {
       for (const node of babelParse(code, f, false).program.body) record(node.source?.value);
     }
   }
-  for (const f of await scripts()) if (!lazy.has(f) && !["webfonts.js", "cfgblocked.js", "signsheets.js", "ruleedit.js", "ratewindows.js", "traywindows.js", "autoresetown.js", "registry.js", "navlamp.js", "whatsnew.js", "claudemode.js", "ctxtext.js", "resetask.js", "quotaall.js", "quotatable.js", "quitask.js", "checkinnow.js", "proxies.js", "autobackup.js", "scrollends.js", "profilerename.js", "settingshints.js", "keyspend.js", "syncfiles.js", "agentcompact.js", "agentwindow.js", "balfound.js", "passerrors.js", "tlscerts.js", "keybalance.js", "modellimits.js", "notices.js", "videogen.js", "provlinks.js", "setfeats.js", "pageshare.js", "panelfirst.js", "panelarrange.js", "modelfind.js", "agentsmanager.js", "agentsuffix.js", "phonetabs.js", "pluginmd.js", "bark.js", "acctexport.js", "plugincounts.js", "navicons.js", "autoswitchtip.js", "codexprojects.js", "pipecheck.js", "relaycheck.js", "addfloat.js", "plugingrid.js", "plugininstalled.js", "rotfig.js", "ompadvisor.js", "kimisub.js", "agentspeed.js", "claudemagpie.js", "keyrates.js", "maximages.js", "qianwenplan.js", "qianfanplan.js", "agymove.js", "updatetrust.js", "currencyprefs.js", "appearance.js", "mirroredit.js", "navorder.js", "instancename.js", "tzshim.js", "passkeys.js"].includes(f)) assert(all.includes(f), f + " is not loaded by index.html, and no script imports it");
+  // A window with a page of its own loads its scripts there
+  // (plugins/skydive/window.html).
+  for (const f of (await fs.readdir(assets, { recursive: true })).map((f) => f.split(path.sep).join("/")).filter((f) => f.endsWith(".html") && f !== "index.html")) {
+    for (const m of (await read(f)).matchAll(/<script\s+src="([^"]+)"/g)) lazy.add(m[1].startsWith("/") ? m[1].slice(1) : path.posix.join(path.posix.dirname(f), m[1]));
+  }
+  for (const f of await scripts()) if (!lazy.has(f) && !["webfonts.js", "cfgblocked.js", "signsheets.js", "ruleedit.js", "ratewindows.js", "traywindows.js", "autoresetown.js", "registry.js", "navlamp.js", "whatsnew.js", "claudemode.js", "ctxtext.js", "resetask.js", "wallfolder.js", "quotaall.js", "quotatable.js", "quitask.js", "checkinnow.js", "proxies.js", "autobackup.js", "scrollends.js", "profilerename.js", "settingshints.js", "keyspend.js", "syncfiles.js", "agentcompact.js", "agentwindow.js", "balfound.js", "passerrors.js", "tlscerts.js", "keybalance.js", "modellimits.js", "notices.js", "videogen.js", "provlinks.js", "setfeats.js", "pageshare.js", "panelfirst.js", "panelarrange.js", "modelfind.js", "agentsmanager.js", "agentsuffix.js", "phonetabs.js", "pluginmd.js", "bark.js", "acctexport.js", "plugincounts.js", "navicons.js", "autoswitchtip.js", "codexprojects.js", "pipecheck.js", "relaycheck.js", "addfloat.js", "plugingrid.js", "plugininstalled.js", "rotfig.js", "ompadvisor.js", "kimisub.js", "agentspeed.js", "claudemagpie.js", "keyrates.js", "maximages.js", "qianwenplan.js", "qianfanplan.js", "agymove.js", "updatetrust.js", "currencyprefs.js", "appearance.js", "mirroredit.js", "navorder.js", "instancename.js", "tzshim.js", "passkeys.js", "vendor/temml/temml.min.js"].includes(f)) assert(all.includes(f), f + " is not loaded by index.html, and no script imports it");
 });
 
 test("the styles hold up in Safari 15.0", async () => {
@@ -313,11 +322,12 @@ test("with Safari 15.0's built-ins, the panel and the window draw every page", a
           await page.waitForTimeout(150);
         }
         await page.locator("#profBtn").click();
-        await page.locator("#save").click();
+        await page.locator("#save").click(); // profilesave.js is imported then
+        await page.locator(".profiles.naming > .chip-input").waitFor().catch(() => {});
         assert(await page.locator(".profiles.naming > .chip-input").isVisible(), "Save current opens the name field");
       } else {
         for (const v of ["providers", "gateway", "routing", "usage", "sessions", "library", "agents"]) {
-          await page.locator(`#nav [data-view="${v}"]`).click();
+          await page.locator(`#nav button[data-view="${v}"]`).click();
           await page.locator(`#view-${v}`).waitFor();
           await page.waitForTimeout(200);
         }

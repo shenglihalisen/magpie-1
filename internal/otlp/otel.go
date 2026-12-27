@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yetone/magpie/internal/netguard"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/sessions"
 	"github.com/yetone/magpie/internal/settings"
@@ -113,7 +114,7 @@ func newOTelExporter() *otelExporter {
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &otelExporter{queue: make(chan otelItem, otelQueueSize), stop: make(chan struct{}), done: make(chan struct{}), ctx: ctx, cancel: cancel,
 		last: time.Now(), moved: netproxy.Watch(), client: &http.Client{Timeout: 3 * time.Second,
-			Transport:     &http.Transport{Proxy: netproxy.Func, MaxIdleConnsPerHost: 2, IdleConnTimeout: 90 * time.Second},
+			Transport:     &http.Transport{Proxy: netproxy.Func, MaxIdleConnsPerHost: 2, IdleConnTimeout: 90 * time.Second, DialContext: netguard.Dial(nil), ForceAttemptHTTP2: true},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	rand.Read(e.salt[:])
 	return e
@@ -126,6 +127,13 @@ func (x *Exporter) enabled() bool {
 	}
 	config, err := settings.OTelExport()
 	return err == nil && config.Enabled
+}
+
+// transcriptTells is whether an agent's own transcript holds its calls of
+// this kind: its turns, and omp's requests for a title, each of which it
+// keeps as a model_usage entry (sessions' traces read it).
+func transcriptTells(agent, kind string) bool {
+	return kind == "" || agent == "omp" && kind == "title"
 }
 
 // Ledger offers a usage row. One of a request the gateway sent as spans
@@ -147,7 +155,7 @@ func (x *Exporter) Ledger(r Record) {
 	if session == "" {
 		session = r.Session
 	}
-	if r.Local && r.CallerKeyID == "" && r.Via == "" && r.Kind == "" && e.sessionObserved(r.Agent, session, config) {
+	if r.Local && r.CallerKeyID == "" && r.Via == "" && transcriptTells(r.Agent, r.Kind) && e.sessionObserved(r.Agent, session, config) {
 		return
 	}
 	e.offerWith(r, nil, config)

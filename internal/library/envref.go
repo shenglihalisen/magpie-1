@@ -157,6 +157,12 @@ func (f *mcpFile) refsOf() envSyntax {
 		// url, headers, command, args and env, "" for an unset one
 		// (crates/atomcode-capabilities/src/mcp/config.rs expand_env_vars)
 		return envSyntax{refDollar, refDollar}
+	case fmtFx:
+		// fx expands ${NAME} and ${NAME:-default} in a server's command,
+		// args, env and headers as it loads mcp.json (not its url), and
+		// leaves out a server with one unset and no default, with a note
+		// (project_config.zig expandProfileConfigs, expandWorkspaceConfig)
+		return envSyntax{refDollar, refDollar}
 	case fmtFreehand:
 		// FreeHand takes ${NAME} in env and headers from the environment,
 		// an unset one as nothing (freehand/mcp.py expand)
@@ -184,6 +190,11 @@ func (f *mcpFile) refsOf() envSyntax {
 		// (#1435): the server got the token, and with the variable unset
 		// dsh left the server out, saying its config is invalid.
 		return envSyntax{refDsh, refDsh}
+	case fmtAnte:
+		// Ante fills ${NAME} and ${NAME:-default} in command, each of args,
+		// env and headers values and url as a server connects, and fails a
+		// server with one unset and no default (docs.antigma.ai, extend/mcp)
+		return envSyntax{refDollar, refDollar}
 	case fmtKiro:
 		// Kiro expands ${VARIABLE_NAME} in mcp.json as it reads it
 		// (kiro.dev/docs/mcp/configuration), the ones its Mcp Approved Env
@@ -222,12 +233,17 @@ func (f *mcpFile) refsOf() envSyntax {
 	// Alma
 	// 0.4.164 JSON.parses mcp.json and hands a command its env and a url
 	// its headers as written (out/main/index.js createStdioTransport,
-	// connectRemoteServer). OpenClaw expands ${NAME} anywhere in
+	// connectRemoteServer). Juggler hands a command its own environment
+	// and env as written, and a url its headers (cmd/juggler/mcp
+	// manager.go, v0.8.5: no ${...} expanded). OpenClaw expands ${NAME} anywhere in
 	// openclaw.json as it loads it, but an unset or empty one fails the
 	// whole file, every setting with it (docs/gateway/configuration.md),
 	// so a server that references one isn't written there. Devin's docs name ${env:NAME} for OAuth
 	// fields only (extensibility/mcp/configuration.mdx), so its headers
-	// and env aren't known to read one.
+	// and env aren't known to read one. DeepTutor fills only its own
+	// ${secret:server/field}, from its secrets store, and passes ${NAME}
+	// on as written (v1.7.7 services/mcp/manager.py _materialize,
+	// secrets.py).
 	return envSyntax{}
 }
 

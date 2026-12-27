@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -61,9 +62,15 @@ import (
 // pick would restart it.
 var CodexAppRoute func() (route string, out, known bool)
 
+// CodexRouteOut ends a CodexAppRoute route while out is true: the rest is
+// Codex's config alone, so a takeover's end that left the config as it
+// was is told apart (codexAppStep's quietEnd).
+const CodexRouteOut = "out\n"
+
 // CodexAppDesk is set by the agent package: when magpie named its model
 // list for the Codex app in Codex's config (model_catalog_json beside the
-// ChatGPT sign-in), zero while it names none or the time isn't known. The
+// ChatGPT sign-in, or magpie's own list with magpie Codex's provider),
+// zero while it names none or the time isn't known. The
 // app-server reads model_catalog_json only as it starts and never again
 // (codex-rs app-server model_catalog.rs reloads on an account change
 // alone), and the app keeps one app-server for every window, so an app
@@ -145,8 +152,8 @@ var CodexNoAccount func() bool
 
 // CodexTakeoverOff is set by the agent package: whether the user has
 // turned off magpie's takeover of Codex's used-up account (AppOutOff):
-// its sign-in set to Always ChatGPT, as the takeover note's Keep on
-// ChatGPT does, or Codex not connected. The takeover ending while it says
+// its sign-in set to anything but ChatGPT, magpie at the limit (ChatGPT,
+// as the takeover note's Keep on ChatGPT does), or Codex not connected. The takeover ending while it says
 // so is the user's change, and the Codex app's app-server is restarted
 // for it as for a Connect, Restart the Codex app to follow off too: the
 // one the takeover started answers account/read with no account, so the
@@ -278,7 +285,38 @@ var (
 	codexTurnRunning   = func(home string, now, since time.Time) bool { return codexTurnOpen(home, now, since) }
 	codexSessionsQuiet = func(home string, now time.Time, d time.Duration) bool { return codexSessionsQuietFor(home, now, d) }
 	codexServerStart   = proc.Started
+	codexConfigWritten = func(home string) (time.Time, error) {
+		fi, err := os.Stat(filepath.Join(home, "config.toml"))
+		if err != nil {
+			return time.Time{}, err
+		}
+		return fi.ModTime(), nil
+	}
 )
+
+// codexReadTakeover is the app-servers of pids that started after Codex's
+// config.toml was last written: at magpie's first look on a used-up
+// account, they read the takeover magpie is in as they started, and need
+// no end. After magpie restarts (an update, a quit and open) mid-takeover,
+// those are mostly the app-servers the previous magpie already restarted
+// for it, and ending one again brought up the ChatGPT app's "hit a snag"
+// page (#5550, bitssly on X a minute after a self-update; #6140). magpie
+// writes config.toml only when its bytes change (edit.WriteAtomic), so a
+// start that writes nothing new keeps its time. An app-server whose start
+// or the config's time can't be read is not among them.
+func codexReadTakeover(home string, pids []int) map[int]bool {
+	written, err := codexConfigWritten(home)
+	if err != nil || written.IsZero() {
+		return nil
+	}
+	read := map[int]bool{}
+	for _, p := range pids {
+		if t, err := codexServerStart(p); err == nil && t.After(written) {
+			read[p] = true
+		}
+	}
+	return read
+}
 
 // codexServersSince is when the oldest of the app-servers pids started: a
 // turn started before it can't be running in any of them. It is zero,
@@ -553,10 +591,17 @@ func codexAppStep(ctx context.Context, now time.Time, busy func() (int, time.Tim
 	c.Lock()
 	switched := c.switched
 	wasOut := c.seen && c.out
+	wasRoute := c.route
 	c.Unlock()
+	// the takeover ended with Codex's config as it was, on a provider that
+	// takes no ChatGPT account: the sign-in made Always magpie while magpie
+	// served Codex (#6140). The app-servers the takeover started read no
+	// account, as Always magpie has them, so nothing is restarted, and
+	// nothing says the app is still on the takeover's (CodexAppBack)
+	quietEnd := wasOut && !out && strings.TrimSuffix(wasRoute, CodexRouteOut) == route && codexNoAccount()
 	// the takeover ending now: by the user's hand (CodexTakeoverOff), or
 	// by the reset, which is magpie's own change
-	offByHand := wasOut && !out && CodexTakeoverOff != nil && CodexTakeoverOff()
+	offByHand := wasOut && !out && !quietEnd && CodexTakeoverOff != nil && CodexTakeoverOff()
 	// an account switch is nothing to an app-server on a provider that
 	// takes no ChatGPT account (CodexNoAccount): it is forgotten, and a
 	// route change later restarts it all the same
@@ -569,7 +614,10 @@ func codexAppStep(ctx context.Context, now time.Time, busy func() (int, time.Tim
 	c.Lock()
 	// at the first look only a used-up account's app-servers are ended:
 	// what the others read before magpie started isn't known
-	changed := !c.seen && out || c.seen && c.route != route || c.switched
+	changed := !c.seen && out || c.seen && c.route != route && !quietEnd || c.switched
+	if quietEnd && !c.switched {
+		log.Printf("codex: Codex's sign-in is now Always magpie while magpie served it; the Codex app's app-server is left running, on no ChatGPT account as before")
+	}
 	// magpie becoming Codex's provider for the used-up account: the
 	// app-servers are on that account, and a turn left open on it when
 	// quota ran out mid-turn would hold their restart, and the app's grey
@@ -658,12 +706,26 @@ func codexAppStep(ctx context.Context, now time.Time, busy func() (int, time.Tim
 		default:
 			c.why = "where Codex's config sends it changed"
 		}
+		// the first look on a used-up account: those started under the
+		// takeover already read it (codexReadTakeover)
+		var read map[int]bool
+		first := into && !c.seen && !c.switched
+		c.Unlock()
+		if first {
+			read = codexReadTakeover(home, pids)
+		}
+		c.Lock()
 		c.spent = c.spent || into
 		c.seen, c.route, c.out, c.switched, c.auto = true, route, out, false, false
 		c.changedAt = now
 		c.stale, c.stuck = map[int]int{}, false
 		for _, p := range pids {
-			c.stale[p] = 0
+			if !read[p] {
+				c.stale[p] = 0
+			}
+		}
+		if len(read) > 0 {
+			log.Printf("codex: the Codex app's app-server %v started under magpie's takeover and is left running", slices.Sorted(maps.Keys(read)))
 		}
 		c.Unlock()
 	}
@@ -1009,9 +1071,46 @@ const sessionTurnTail = 512 << 10
 
 // sessionTurnMarks are the session lines that start and end a turn.
 var (
+	sessionEventMsg    = []byte(`"type":"event_msg"`)
 	sessionTurnStarted = []byte(`"type":"task_started"`)
 	sessionTurnEnds    = [][]byte{[]byte(`"type":"task_complete"`), []byte(`"type":"turn_aborted"`)}
 )
+
+// isSessionTurnEvent reports whether the mark at file offset off sits inside an
+// actual event_msg rollout line (not inside another rollout line's payload).
+// Reading only the line's prefix before off avoids truncating on huge
+// last_agent_message fields that follow the mark.
+func isSessionTurnEvent(f *os.File, off int64) bool {
+	const before = 512
+	from := max(off-before, 0)
+	var buf [before]byte
+	b := buf[:off-from]
+	n, err := f.ReadAt(b, from)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false
+	}
+	b = b[:n]
+	if nl := bytes.LastIndexByte(b, '\n'); nl >= 0 {
+		b = b[nl+1:]
+	}
+	return bytes.Contains(b, sessionEventMsg)
+}
+
+// lastSessionMark finds the last index in b of mark that belongs to an
+// event_msg rollout line in f (where b starts at file offset from).
+func lastSessionMark(f *os.File, from int64, b, mark []byte) int {
+	for end := len(b); end > 0; {
+		i := bytes.LastIndex(b[:end], mark)
+		if i < 0 {
+			return -1
+		}
+		if isSessionTurnEvent(f, from+int64(i)) {
+			return i
+		}
+		end = i
+	}
+	return -1
+}
 
 // sessionTurnOpen is whether the session file at path ends inside a turn
 // started at since or later. A file that can't be read, or a turn whose
@@ -1046,10 +1145,10 @@ func sessionTurnOpen(path string, since time.Time) bool {
 		if _, err := f.ReadAt(b, from); err != nil && !errors.Is(err, io.EOF) {
 			return true
 		}
-		started := bytes.LastIndex(b, sessionTurnStarted)
+		started := lastSessionMark(f, from, b, sessionTurnStarted)
 		ended := -1
 		for _, m := range sessionTurnEnds {
-			ended = max(ended, bytes.LastIndex(b, m))
+			ended = max(ended, lastSessionMark(f, from, b, m))
 		}
 		switch {
 		case started < 0 && ended < 0:

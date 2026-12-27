@@ -2,9 +2,11 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -156,7 +158,7 @@ func TestPluginLoginToAnAccount(t *testing.T) {
 func fakeCoHome(t *testing.T) context.Context {
 	t.Helper()
 	bun := testenv.Bun(t)
-	home := t.TempDir()
+	home := testenv.TempDir(t)
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
@@ -204,6 +206,11 @@ func TestPluginLoginInstallsItsCLIFirst(t *testing.T) {
 		installed = append(installed, id)
 		if fail == nil {
 			missing = ""
+			if f := provider.InstallProgress(ctx); f != nil {
+				for _, done := range []int64{0, 50_000_000, 56_000_000, 113_215_689} {
+					f(done, 113_215_689)
+				}
+			}
 		}
 		return fail
 	}
@@ -219,8 +226,14 @@ func TestPluginLoginInstallsItsCLIFirst(t *testing.T) {
 	}
 	fail = nil
 	piped(t, "2", "2", "team", "good")
-	if out, err := said(t, func() error { return pluginCmd([]string{"plugin", "login", "fakeco"}) }); err != nil {
+	out, err := said(t, func() error { return pluginCmd([]string{"plugin", "login", "fakeco"}) })
+	if err != nil {
 		t.Fatalf("%v: %s", err, out)
+	}
+	// how far the download is, a line a tenth (tmr11235 on X: magpie
+	// in Docker, OpenCode's 113 MB)
+	if !strings.Contains(out, "0 B of 113 MB") || !strings.Contains(out, "50 MB of 113 MB") || strings.Contains(out, "56 MB") || !strings.Contains(out, "113 MB of 113 MB") {
+		t.Fatalf("the install's progress isn't told: %s", out)
 	}
 	if len(installed) != 2 || installed[1] != "fakeco" {
 		t.Fatalf("installed %v", installed)
@@ -279,5 +292,39 @@ func TestPluginLoginSaysItIsSwitchedOff(t *testing.T) {
 	}
 	if row := lineWith(out, "fakeco"); !strings.Contains(row, "switched off") || !strings.Contains(row, "magpie provider on fakeco") {
 		t.Errorf("magpie providers, off: %q", row)
+	}
+}
+
+// magpie plugin login --account signs in to that account again when its
+// vendor named it another way since (WorkBuddy's nickname, where it was
+// named by its phone): the sign-in is that account's, under the name it
+// had, and the row it was added as twice before goes (Yanzhongixuy on X).
+func TestPluginLoginToAnAccountRenamed(t *testing.T) {
+	t.Setenv("FAKE_SAME", "1")
+	ctx := fakeCoHome(t)
+	noBrowser(t)
+	old := map[string]any{
+		"fakeco":        map[string]any{"type": "oauth", "refresh": "r-dead1", "access": "a", "expires": 0, "accountId": "17100571056", "uid": "u1"},
+		"fakeco#bbbbbb": map[string]any{"type": "oauth", "refresh": "r-31", "access": "a", "expires": 0, "accountId": "31@fake", "uid": "u1"},
+	}
+	b, _ := json.Marshal(old)
+	if err := os.WriteFile(plugin.AuthPath(), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plugin.Providers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	piped(t, "2", "2", "nick/u1", "good")
+	out, err := said(t, func() error {
+		return pluginCmd([]string{"plugin", "login", "fakeco", "--account", "31@fake", "--no-open"})
+	})
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	var m map[string]map[string]any
+	b, _ = os.ReadFile(plugin.AuthPath())
+	json.Unmarshal(b, &m)
+	if len(m) != 1 || m["fakeco#bbbbbb"]["refresh"] != "r-nick/u1" || m["fakeco#bbbbbb"]["accountId"] != "31@fake" {
+		t.Fatalf("saved %v", m)
 	}
 }

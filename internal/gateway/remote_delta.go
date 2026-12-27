@@ -72,6 +72,12 @@ type itemMark struct {
 	typ, id, callID string
 	sum             itemSum
 	known           bool
+	// turnless is sum without the item's metadata, where that is a
+	// turn_id alone (codexWithoutTurnID); zero where it isn't
+	turnless itemSum
+	// said is what a reasoning item with its text in it says
+	// (codexSaid), which the client's copy may carry in another shape
+	said codexSaid
 }
 
 // remoteSent is one turn sent a remote magpie and answered.
@@ -85,9 +91,9 @@ type remoteSent struct {
 }
 
 func (t *remoteSent) size() int {
-	n := len(t.input)*sha256.Size + len(t.output)*(64+sha256.Size) + len(t.id)
+	n := len(t.input)*sha256.Size + len(t.output)*(64+3*sha256.Size) + len(t.id)
 	for _, m := range t.output {
-		n += len(m.typ) + len(m.id) + len(m.callID)
+		n += len(m.typ) + len(m.id) + len(m.callID) + len(m.said.texts)*sha256.Size
 	}
 	return n
 }
@@ -109,16 +115,21 @@ func newRemoteSentStore() *remoteSentStore {
 
 // match is the newest turn kept under key that items continue: its input
 // digests the first items' own, then items of its output's content, types
-// and ids, and at least one item after them. n is how many items it covers.
-func (s *remoteSentStore) match(key string, sums []itemSum, items []json.RawMessage) (best *remoteSent, n int) {
+// and ids (with magpie's placeholder reasoning passed over, when placed:
+// marksTaken), and at least one item after them. n is how many items it
+// covers.
+func (s *remoteSentStore) match(key string, sums []itemSum, items []json.RawMessage, placed bool) (best *remoteSent, n int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, t := range s.m[key] {
 		if s.now().Sub(t.at) > prevTTL {
 			continue
 		}
-		c := len(t.input) + len(t.output)
-		if c >= len(items) || c <= n || !sumsEqual(sums[:len(t.input)], t.input) || !marksMatch(t.output, items[len(t.input):c]) {
+		if len(t.input)+len(t.output) >= len(items) || !sumsEqual(sums[:len(t.input)], t.input) {
+			continue
+		}
+		c, ok := marksTaken(t.output, items[len(t.input):], placed)
+		if c += len(t.input); !ok || c >= len(items) || c <= n {
 			continue
 		}
 		best, n = t, c
@@ -236,7 +247,12 @@ func markOf(item []byte) itemMark {
 		}
 	}
 	sum, known := codexSocketItem(item)
-	return itemMark{typ: r[0].String(), id: r[1].String(), callID: r[2].String(), sum: sum, known: known}
+	m := itemMark{typ: r[0].String(), id: r[1].String(), callID: r[2].String(), sum: sum, known: known}
+	if bare, ok := codexWithoutTurnID(item); ok {
+		m.turnless, _ = codexSocketItem(bare)
+	}
+	m.said = codexSaidOf(item)
+	return m
 }
 
 // marksMatch is whether items are the reply's output as the client gave
@@ -247,21 +263,56 @@ func marksMatch(want []itemMark, items []json.RawMessage) bool {
 	if len(want) != len(items) {
 		return false
 	}
-	for i, w := range want {
-		if !w.known {
-			return false
+	n, ok := marksTaken(want, items, false)
+	return ok && n == len(items)
+}
+
+// marksTaken is how many of items, from the first, are the reply's output
+// as the client gave it back (each as markMatches has it); false when
+// they aren't. When placed, magpie's placeholder reasoning ahead of an
+// item of the reply that isn't reasoning is passed over: this magpie gave
+// the step the reply made with no reasoning one to lead with
+// (withReasoningText, placedNoReasoning), so a reply of a call alone never
+// matched and every turn after went whole (#10684).
+func marksTaken(want []itemMark, items []json.RawMessage, placed bool) (int, bool) {
+	n := 0
+	for _, w := range want {
+		if placed && w.typ != "reasoning" && n+1 < len(items) && placedNoReasoning(items[n]) {
+			n++
 		}
-		// The ids first: they are cheap, and rule out most turns before
-		// any item is decoded for its digest.
-		r := gjson.GetManyBytes(items[i], "type", "id", "call_id")
-		if r[0].String() != w.typ || r[2].String() != w.callID || w.id != "" && r[1].String() != "" && r[1].String() != w.id {
-			return false
+		if n >= len(items) || !markMatches(w, items[n]) {
+			return 0, false
 		}
-		if got := markOf(items[i]); !got.known || got.sum != w.sum {
-			return false
-		}
+		n++
 	}
-	return true
+	return n, true
+}
+
+// markMatches is whether item is the reply's output item w as the client
+// gave it back.
+func markMatches(w itemMark, item json.RawMessage) bool {
+	if !w.known {
+		return false
+	}
+	// The ids first: they are cheap, and rule out most turns before
+	// any item is decoded for its digest.
+	r := gjson.GetManyBytes(item, "type", "id", "call_id")
+	if r[0].String() != w.typ || r[2].String() != w.callID || w.id != "" && r[1].String() != "" && r[1].String() != w.id {
+		return false
+	}
+	// Codex replays an item without the metadata.turn_id its
+	// upstream gave it (#10297): that one-way absence matches, a
+	// turn_id that differs or metadata of its own doesn't.
+	got := markOf(item)
+	if !got.known {
+		return false
+	}
+	// A reasoning item's text comes back in the shape magpie gives
+	// it on each side (codexSaid): to this magpie's client as the
+	// other magpie made it, and to the other magpie with
+	// withReasoningText's copy of it, when its model wants it back.
+	return got.sum == w.sum || w.turnless != (itemSum{}) && got.sum == w.turnless && codexNoMetadata(item) ||
+		codexSaysAgain(w.said, item)
 }
 
 // remoteTurn is one Responses request to a remote magpie, as passthrough
@@ -271,6 +322,8 @@ type remoteTurn struct {
 	key, route string
 	sums       []itemSum
 	from       *remoteSent
+	// placed: withReasoningText gave a step its placeholder reasoning
+	placed bool
 }
 
 type keepTurnKey struct{}
@@ -294,7 +347,7 @@ func remoteTurnFor(r *http.Request, p provider.Provider, body []byte) *remoteTur
 		return nil
 	}
 	route := prevRoute(p)
-	t := &remoteTurn{key: route + "\x00" + prevScope(r), route: route, sums: make([]itemSum, len(items))}
+	t := &remoteTurn{key: route + "\x00" + prevScope(r), route: route, sums: make([]itemSum, len(items)), placed: placedReasoning(r.Context())}
 	for i, it := range items {
 		t.sums[i] = sha256.Sum256(it)
 	}
@@ -311,7 +364,7 @@ func (t *remoteTurn) delta(body []byte) ([]byte, bool) {
 	if !ok || len(items) != len(t.sums) {
 		return body, false
 	}
-	from, n := remoteTurns.match(t.key, t.sums, items)
+	from, n := remoteTurns.match(t.key, t.sums, items, t.placed)
 	if from == nil {
 		return body, false
 	}
@@ -351,19 +404,21 @@ func (t *remoteTurn) refused() {
 // read, if it completed.
 func (t *remoteTurn) tee(rc io.ReadCloser, ctype string) (io.ReadCloser, func()) {
 	sp := &spool{limit: prevReplyMax, pattern: "magpie-remoteturn-*"}
-	tr := &teeBody{ReadCloser: rc, sp: sp, ctype: ctype}
+	tr := &teeBody{ReadCloser: rc, ctype: ctype}
+	tr.ev = newReplyEvents(sp, func() string { return tr.ctype })
 	return tr, func() {
 		defer sp.discard()
 		tr.mu.Lock()
 		defer tr.mu.Unlock()
-		if sp.cut() {
+		tr.ev.end()
+		if tr.ev.cut() {
 			return
 		}
-		reply, err := sp.read()
-		if err != nil || len(reply) == 0 {
+		reply, size, err := sp.open()
+		if err != nil || size == 0 {
 			return
 		}
-		id, output, ok := prevReply(tr.ctype, reply)
+		id, output, ok := prevReplyIn(tr.ctype, reply, size)
 		if !ok {
 			return
 		}
@@ -378,14 +433,14 @@ func (t *remoteTurn) tee(rc io.ReadCloser, ctype string) (io.ReadCloser, func())
 type teeBody struct {
 	io.ReadCloser
 	mu    sync.Mutex
-	sp    *spool
+	ev    *replyEvents
 	ctype string
 }
 
 func (b *teeBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	b.mu.Lock()
-	b.sp.add(p[:n])
+	b.ev.add(p[:n])
 	b.mu.Unlock()
 	return n, err
 }

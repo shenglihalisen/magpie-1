@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"html"
 	"image"
 	"image/jpeg"
@@ -341,7 +342,7 @@ func realBrowser(t *testing.T) (srv, site *httptest.Server) {
 	t.Helper()
 	srv, site, _ = realBrowserFrom(t, func(srv *httptest.Server) string {
 		ext := t.TempDir()
-		if err := browserext.Write(ext, srv.URL); err != nil {
+		if err := browserext.Write(ext, srv.URL, ""); err != nil {
 			t.Fatal(err)
 		}
 		return ext
@@ -382,6 +383,17 @@ func realBrowserFrom(t *testing.T, ext func(*httptest.Server) string) (srv, site
 			return
 		case "/human":
 			io.WriteString(w, humanFixture)
+			return
+		case "/long":
+			// a page long enough that a click's change is a small part of
+			// it, so the answer is what changed
+			var b strings.Builder
+			b.WriteString(`<!doctype html><title>Long</title><h1>Long page</h1><button onclick="document.getElementById('said').textContent = 'added ' + ++n">Add one</button><p role="status" id="said"></p><ul>`)
+			for i := 1; i <= 30; i++ {
+				fmt.Fprintf(&b, `<li><a href="#s%d">Section %d</a></li>`, i, i)
+			}
+			b.WriteString(`</ul><script>let n = 0</script>`)
+			io.WriteString(w, b.String())
 			return
 		case "/refused":
 			w.WriteHeader(http.StatusForbidden)
@@ -566,6 +578,39 @@ func TestBrowserToolActionsInARealBrowser(t *testing.T) {
 	ok("browser", map[string]any{"action": "tab_close"}, "Closed t")
 }
 
+// In a real browser: after the page is read, a click answers with what
+// changed, not the page again; a run finds a button, clicks it and ends
+// with the change; a stale ref comes with the page as it is now.
+func TestBrowserChangesAndRunInARealBrowser(t *testing.T) {
+	srv, site := realBrowser(t)
+	_, ok := browserCaller(t, srv, "e2e-diff")
+	ok("browser", map[string]any{"action": "tab_new", "url": site.URL + "/long"}, "Long page")
+	page := ok("browser", map[string]any{"action": "snapshot"}, "Section 30")
+	r := regexp.MustCompile(`button "Add one" \[ref=(e\d+)\]`).FindStringSubmatch(page)
+	if r == nil {
+		t.Fatalf("no button in:\n%s", page)
+	}
+	out := ok("browser", map[string]any{"action": "click", "ref": r[1]}, "Changed since you last read this page", "added 1")
+	if strings.Contains(out, "Section 17") {
+		t.Errorf("the click's answer sent the page again:\n%s", out)
+	}
+	out = ok("browser", map[string]any{"action": "run", "code": `
+		const [b] = await browser.find("Add one");
+		await browser.click(b.ref);
+		const said = await browser.click(b.ref);
+		return {ref: b.ref, said: said.split("\n")[0]};
+	`}, `"ref": "`+r[1]+`"`, "The page after the code:", "added 3")
+	if strings.Contains(out, "Section 17") {
+		t.Errorf("the run's answer sent the page again:\n%s", out)
+	}
+	m, _ := browserCaller(t, srv, "e2e-diff")
+	got := m("browser", map[string]any{"action": "click", "ref": "e9999"})
+	if !got.Result.IsError || len(got.Result.Content) == 0 || !strings.Contains(got.Result.Content[0].Text, "STALE_REF") || !strings.Contains(got.Result.Content[0].Text, "The page now") {
+		t.Errorf("a stale ref's failure: %+v", got.Result.Content)
+	}
+	ok("browser", map[string]any{"action": "tab_close"}, "Closed t")
+}
+
 // Agents leave the user's tab alone (the owner, 11-03: Magpie Browser
 // "老是会代替掉用户正在浏览的网页"; 11-04: "你到底彻底修复了没啊"): a call
 // that names no tab works in a new one, behind the tab the user is looking
@@ -707,7 +752,7 @@ func TestBrowserOlderExtensionsFolderWritten(t *testing.T) {
 	realBrowserFrom(t, func(srv *httptest.Server) string {
 		t.Setenv("MAGPIE_ADDR", srv.Listener.Addr().String())
 		dir := browserext.Dir()
-		if err := browserext.Write(dir, srv.URL); err != nil {
+		if err := browserext.Write(dir, srv.URL, ""); err != nil {
 			t.Fatal(err)
 		}
 		man = filepath.Join(dir, "manifest.json")

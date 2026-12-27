@@ -131,6 +131,9 @@ type rated struct {
 	maker bool
 	small bool // its id says it is a small model
 	tiny  bool
+	// review: Amazon Bedrock may refuse the account it: until its data
+	// retention mode is changed, or as one found since (AWSMayRefuse)
+	review bool
 }
 
 // templateModels are the models a template may be made of: every model
@@ -150,14 +153,15 @@ func ratedIn(entries []Entry) []rated {
 			continue
 		}
 		r := rated{e: e}
-		if pr, ok := MakerPrice(e.Model); ok {
+		if pr, ok := makerPriceIn(*s, e.Provider.ID, e.Model); ok {
 			r.out, r.maker = pr.Output, true
-		} else if pr, ok := priceOf(s, *e.Provider, true, e.Model, time.Time{}); ok {
+		} else if pr, ok := priceOf(*s, *e.Provider, true, e.Model, time.Time{}); ok {
 			// without a rate window's rate (#2463): a template weighs how
 			// strong a model is, which the hour it is made in doesn't change
 			r.out = pr.Output
 		}
 		r.small, r.tiny = sizeOf(e.Model)
+		r.review = e.Provider.AWSMayRefuse(e.Model)
 		out = append(out, r)
 	}
 	return out
@@ -165,7 +169,10 @@ func ratedIn(entries []Entry) []rated {
 
 // strongest are the models ranked strongest first: a known maker's
 // before the rest, those priced as a flagship before the rest, a small one
-// last; within each the newest, then the dearest. A model past tooDear is
+// last; within each the newest, then the dearest, one Amazon Bedrock may
+// refuse (rated.review) after those it answers: a group following a
+// template is made again as models are listed, and its strong model would
+// have moved to one the account can't be served. A model past tooDear is
 // left out.
 func strongest(ms []rated) []rated {
 	var out []rated
@@ -179,6 +186,7 @@ func strongest(ms []rated) []rated {
 			-cmp.Compare(btoi(a.maker), btoi(b.maker)),
 			-cmp.Compare(btoi(a.out >= frontierOut), btoi(b.out >= frontierOut)),
 			cmp.Compare(btoi(a.small), btoi(b.small)),
+			cmp.Compare(btoi(a.review), btoi(b.review)),
 			-cmp.Compare(a.e.Released, b.e.Released),
 			-cmp.Compare(a.out, b.out))
 	})
@@ -234,10 +242,15 @@ func btoi(b bool) int {
 
 // Templates are every template as the user's models make it now.
 func Templates() []Template {
-	ms, ds := templateModels(), OfferedDeciders(nil)
+	return templatesOf(templateModels(), OfferedDeciders(nil))
+}
+
+// templatesOf are every template made of ms, ds.
+func templatesOf(ms []rated, ds []Entry) []Template {
+	r := rankTemplates(ms, ds)
 	out := make([]Template, 0, len(TemplateKinds))
 	for _, k := range TemplateKinds {
-		out = append(out, templateOf(k, ms, ds))
+		out = append(out, r.of(k))
 	}
 	return out
 }
@@ -273,8 +286,36 @@ var TemplateIDs = map[string]string{TemplateSmart: "smart-split", TemplateThrift
 // templateOf is the template kind made of ms, its classifier a decider of
 // ds when there is one.
 func templateOf(kind string, ms []rated, ds []Entry) Template {
+	return rankTemplates(ms, ds).of(kind)
+}
+
+// templateRanks are the models templates are made of, ranked once for
+// all of them: each of the six sorted the whole list again (strongest,
+// cheapest), ~1 MB of every load of the Routing page.
+type templateRanks struct {
+	ms, strong []rated
+	ds         []Entry
+	cheap      []rated
+	cheaped    bool
+}
+
+func rankTemplates(ms []rated, ds []Entry) *templateRanks {
+	return &templateRanks{ms: ms, ds: ds, strong: strongest(ms)}
+}
+
+// cheapest is cheapest(ms, best), best being every template's strong[0].
+func (r *templateRanks) cheapest(best rated) []rated {
+	if !r.cheaped {
+		r.cheap, r.cheaped = cheapest(r.ms, best), true
+	}
+	return r.cheap
+}
+
+// of is templateOf of the ranked models.
+func (r *templateRanks) of(kind string) Template {
+	ms, ds := r.ms, r.ds
 	t := Template{Kind: kind, Group: Group{Name: TemplateNames[kind], ID: TemplateIDs[kind], Routing: Ordered}}
-	strong := strongest(ms)
+	strong := r.strong
 	if len(strong) == 0 {
 		t.Why, t.Need = "no model to make it of: add a provider first", NeedProvider
 		return t
@@ -327,7 +368,7 @@ func templateOf(kind string, ms []rated, ds []Entry) Template {
 		t.Group.Routing = Rotate
 		return t
 	}
-	cheap := cheapest(ms, best)
+	cheap := r.cheapest(best)
 	if len(cheap) == 0 {
 		t.Why, t.Need, t.Of = "no model cheap beside "+cmp.Or(best.e.Name, best.e.Model)+" to send the easy turns to", NeedCheap, cmp.Or(best.e.Name, best.e.Model)
 		return t
@@ -428,7 +469,7 @@ func followTemplate(g Group, ms []rated, ds []Entry) Group {
 	g.SetClassifiers(t.Group.Classifiers())
 	// what named the members it had: a change to any of them made the
 	// picks the user's, so these are empty while it follows
-	g.Match, g.Placed, g.Off, g.Fast, g.Ultra, g.Weights, g.EffortMaps = nil, nil, nil, nil, nil, nil, nil
+	g.Match, g.Placed, g.Off, g.Fast, g.Ultra, g.Standard, g.Weights, g.WeightTenths, g.Caps, g.EffortMaps, g.GroupEfforts = nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
 	return g
 }
 
@@ -482,13 +523,15 @@ func followsAfter(g Group, own []string, stored []Group, entries []Entry) string
 // are the same.
 func picksOf(g Group) string {
 	b, _ := json.Marshal(struct {
-		Members, Match, Off, Fast, Ultra, Classifiers []string
-		Routing                                       string
-		Rules                                         []Rule
-		Weights                                       map[string]int
-		EffortMaps                                    map[string]map[string]string
-	}{nonEmpty(g.Members), nonEmpty(g.Match), nonEmpty(g.Off), nonEmpty(g.Fast), nonEmpty(g.Ultra), nonEmpty(g.Classifiers()),
-		g.Routing, nonEmptyRules(g.Rules), nonEmptyMap(g.Weights), nonEmptyMap(g.EffortMaps)})
+		Members, Match, Off, Fast, Ultra, Standard, Classifiers []string
+		Routing                                                 string
+		Rules                                                   []Rule
+		Weights                                                 map[string]float64
+		Caps                                                    map[string]int
+		EffortMaps                                              map[string]map[string]string
+		GroupEfforts                                            map[string]string
+	}{nonEmpty(g.Members), nonEmpty(g.Match), nonEmpty(g.Off), nonEmpty(g.Fast), nonEmpty(g.Ultra), nonEmpty(g.Standard), nonEmpty(g.Classifiers()),
+		g.Routing, nonEmptyRules(g.Rules), nonEmptyMap(joinWeights(g.Weights, g.WeightTenths)), nonEmptyMap(g.Caps), nonEmptyMap(g.EffortMaps), nonEmptyMap(g.GroupEfforts)})
 	return string(b)
 }
 

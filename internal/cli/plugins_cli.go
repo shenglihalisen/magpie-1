@@ -1,31 +1,37 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"io"
+	"math"
 	"os"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/gateway"
+	"github.com/yetone/magpie/internal/library"
 	"github.com/yetone/magpie/internal/middleware"
 	"github.com/yetone/magpie/internal/plugin"
-	"github.com/yetone/magpie/internal/pluginrt"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/skillscan"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 	"golang.org/x/term"
 )
 
 const pluginUsage = `usage: magpie plugin [list] [--json]
        magpie plugin add <name | npm | git | path> install a community plugin by its name (workbuddy, think-tags, Qoder), an OpenCode provider plugin, a pi package or a gateway hook/middleware (opencode-gemini-auth, pi-antigravity, github:owner/repo, ./my-plugin.js, ./alias.middleware.js, ./recall.hooks.ts); npm:<name> is npm's package of a name a community plugin goes by
+       magpie plugin add --yes <name | npm | git | path> install one the plugin check warns of without asking; its warnings are still said
        magpie plugin rm <name>                     remove one
-       magpie plugin update                        install the newest version of each
+       magpie plugin update                        install the newest version of each one that is on
        magpie plugin on|off <name>                 turn one on or off
        magpie plugin autoupdate <name> [on|off|default] show or set whether magpie updates it by itself (default: the magpie community's do, anyone else's wait for you)
        magpie plugin options <name> [<json> | off] show or set what a plugin is handed: the switches it declares for its provider (as its editor's Plugin options), else a middleware's ctx.options
@@ -37,6 +43,116 @@ const pluginUsage = `usage: magpie plugin [list] [--json]
        magpie plugin preset essentials|all         start the built-in plugins from the Essentials preset, or from all of them
        magpie plugin registry [<url> | default]   show the npm registry plugins are installed from and npm is asked of, and where it comes from; or set one (an http:// or https:// address) before your .npmrc's, .bunfig.toml's and the 国内镜像 switch's, default to drop it
        magpie plugin dump [--json]                 what plugins.yml comes to: each built-in plugin, its config, and the layer each value is from`
+
+// addedRisk is what `magpie plugin add` says the vendor of the plugin just
+// added may do to an account, before one is signed in (qtwaiter on X), ""
+// for nothing: of a subscription magpie warns about itself, magpie's words.
+func addedRisk(spec string) string {
+	id, note := provider.PluginAddRisk(spec)
+	return cmp.Or(signInRisks[id], note)
+}
+
+// sayWaits prints each host a plugin's download has been waiting for a
+// while (waiting, plugin.WaitingFor), once, until the func it gives is called.
+func sayWaits(waiting func() map[string]string) (stop func()) {
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		said := map[string]bool{}
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-quit:
+				return
+			case <-tick.C:
+			}
+			for _, host := range waiting() {
+				if !said[host] {
+					said[host] = true
+					fmt.Println(muted.Render("Waiting for " + host + "…"))
+				}
+			}
+		}
+	}()
+	return func() { close(quit); <-done }
+}
+
+// takeYes is args without --yes and -y, and whether one was there.
+func takeYes(args []string) (rest []string, yes bool) {
+	rest = slices.DeleteFunc(slices.Clone(args), func(a string) bool { return a == "--yes" || a == "-y" })
+	return rest, len(rest) < len(args)
+}
+
+// addChecked installs the plugin spec as the Plugins page's Install does:
+// one new here whose package the plugin check warns of isn't installed,
+// and no code of it runs, until the user has seen what was found and says
+// so. Without a terminal to ask on it is refused, and --yes (yes) installs
+// it; the warnings are said either way. Another version of a plugin
+// installed already isn't held.
+func addChecked(ctx context.Context, spec string, yes bool) (plugin.Entry, error) {
+	seen := 0
+	if yes {
+		seen = math.MaxInt
+	}
+	for {
+		var held *skillscan.Report
+		said := sayWaits(plugin.WaitingFor)
+		e, err := provider.AddPlugin(library.HoldPackage(ctx, seen, &held), spec)
+		said()
+		h := (*plugin.CheckHeld)(nil)
+		if held == nil || !errors.As(err, &h) {
+			if err == nil && yes {
+				if r, err := library.ScanPackage(plugin.Target(e.Spec)); err == nil && r.Warns() > 0 {
+					fmt.Println(amber.Render("!"), "the plugin check warns of its files (local rules, which can be wrong):")
+					sayWarnings(r)
+				}
+			}
+			return e, err
+		}
+		fmt.Println(amber.Render("!"), h.Spec, muted.Render("not installed:"), "the plugin check warns of its files (local rules, which can be wrong):")
+		sayWarnings(held)
+		if !promptTerminal(int(os.Stdin.Fd())) {
+			return e, fmt.Errorf("%s is not installed; if you trust it after reading the warnings, run magpie plugin add --yes %s", h.Spec, quoteArg(spec))
+		}
+		if !sayYes(ctx, "Install it anyway? [y/N] ") {
+			return e, fmt.Errorf("%s is not installed", h.Spec)
+		}
+		// what is fetched now may not be what was just read: one that
+		// warns of more is held again
+		seen = held.Warns()
+	}
+}
+
+// sayWarnings is each warning of a check, for a question about them all.
+func sayWarnings(r *skillscan.Report) {
+	for _, f := range r.Findings {
+		if f.Level == skillscan.Warn {
+			printFinding(f)
+		}
+	}
+	if r.More > 0 {
+		fmt.Println(muted.Render(fmt.Sprintf("    and %d more", r.More)))
+	}
+}
+
+// sayYes asks q, and is whether the answer is y or yes. Ctrl+C, which a
+// command with an interruptContext takes itself, is a no.
+func sayYes(ctx context.Context, q string) bool {
+	fmt.Print(q)
+	answer := make(chan string, 1)
+	go func() {
+		line, _ := stdin().ReadString('\n')
+		answer <- strings.ToLower(strings.TrimSpace(line))
+	}()
+	select {
+	case a := <-answer:
+		return a == "y" || a == "yes"
+	case <-ctx.Done():
+		fmt.Println()
+		return false
+	}
+}
 
 // pluginCmd: `magpie plugin …` — OpenCode's provider plugins and pi's
 // packages, which sign in to a subscription and carry its requests
@@ -53,13 +169,14 @@ func pluginCmd(args []string) error {
 	case "list", "ls", "--json":
 		return listPlugins(ctx, sub == "--json" || len(rest) > 0 && rest[0] == "--json")
 	case "add", "install":
-		if len(rest) != 1 {
+		rest, yes := takeYes(rest)
+		if len(rest) != 1 || strings.HasPrefix(rest[0], "-") {
 			return errors.New(pluginUsage)
 		}
 		if !plugin.IsPath(rest[0]) && !plugin.HasBun() {
 			fmt.Println(muted.Render("Downloading Bun " + plugin.BunInUse() + ", which plugins run on…"))
 		}
-		e, err := provider.AddPlugin(ctx, rest[0])
+		e, err := addChecked(ctx, rest[0], yes)
 		if err != nil {
 			return err
 		}
@@ -67,6 +184,9 @@ func pluginCmd(args []string) error {
 		// a community plugin's name (workbuddy, WorkBuddy) stood for it
 		if typed := strings.TrimSpace(rest[0]); !plugin.IsPath(typed) && !plugin.IsGit(typed) && !strings.HasPrefix(typed, "npm:") && plugin.Name(typed) != plugin.Name(e.Spec) {
 			fmt.Println(faint.Render("  " + strconv.Quote(plugin.Name(typed)) + " is magpie's community plugin " + plugin.Name(e.Spec)))
+		}
+		if risk := addedRisk(e.Spec); risk != "" {
+			fmt.Println(bold.Render("!"), risk)
 		}
 		// a deprecated built-in it serves, not signed in to, is its now
 		provider.HandOver(ctx, false)
@@ -88,10 +208,13 @@ func pluginCmd(args []string) error {
 		}
 		return nil
 	case "update", "upgrade":
-		if err := plugin.Update(ctx); err != nil {
+		said := sayWaits(plugin.WaitingFor)
+		err := plugin.Update(ctx)
+		said()
+		if err != nil {
 			return err
 		}
-		fmt.Println(green.Render("✓"), "plugins updated")
+		sayUpdated(plugin.Load().Plugins)
 		provider.HandOver(ctx, false)
 		return listPlugins(ctx, false)
 	case "on", "off":
@@ -160,9 +283,10 @@ func pluginCmd(args []string) error {
 		if len(rest) == 2 {
 			method = rest[1]
 		}
-		// agy-cli's risk, as `accounts add` says it (WdBlink_ on X)
+		// agy-cli's risk, as `accounts add` says it (WdBlink_ on X), and
+		// the one a plugin declares for its provider (#9171), by magpie's id
 		if pp, err := pluginProvider(ctx, rest[0]); err == nil {
-			if err := askRisk(pp.ID); err != nil {
+			if err := askRisk(provider.PluginID(pp.ID)); err != nil {
 				return err
 			}
 		}
@@ -204,11 +328,7 @@ func pluginCmd(args []string) error {
 		if len(rest) != 1 {
 			return errors.New(pluginUsage)
 		}
-		if err := pluginrt.SetPreset(rest[0]); err != nil {
-			return err
-		}
-		fmt.Println(green.Render("✓"), "built-in plugins start from", rest[0])
-		return builtinCmd(nil)
+		return presetCmd(rest[0])
 	case "registry":
 		if len(rest) > 1 {
 			return errors.New(pluginUsage)
@@ -331,6 +451,9 @@ func listPlugins(ctx context.Context, asJSON bool) error {
 		}
 		if p, _ := plugin.PrivacyModels(plugin.Target(e.Spec)); p != nil {
 			fmt.Println("  " + muted.Render("local privacy models"))
+		}
+		if r, _ := plugin.PrivacyRules(plugin.Target(e.Spec)); r != nil {
+			fmt.Println("  " + muted.Render("privacy rules"))
 		}
 		for _, p := range ps {
 			if p.Spec != e.Spec {
@@ -621,6 +744,46 @@ var pluginSignInCLI = struct {
 	install func(ctx context.Context, id string) error
 }{provider.PluginCLIMissing, provider.InstallPluginCLI}
 
+// installTicker prints how far a CLI's download is, a line each tenth
+// of it (each 10 MB when its size isn't known), so `magpie plugin login`
+// in a container's log shows it moving (tmr11235 on X).
+func installTicker(w io.Writer) func(done, total int64) {
+	var mu sync.Mutex
+	step := int64(-1)
+	return func(done, total int64) {
+		mu.Lock()
+		defer mu.Unlock()
+		at := done / (10 * 1000 * 1000)
+		if total > 0 {
+			at = done * 10 / total
+		}
+		if at == step {
+			return
+		}
+		step = at
+		if total > 0 {
+			fmt.Fprintf(w, "  %s of %s\n", sizeText(done), sizeText(total))
+		} else {
+			fmt.Fprintf(w, "  %s\n", sizeText(done))
+		}
+	}
+}
+
+// sizeText is n bytes as the GUI writes them (fmtBytes in app.js).
+func sizeText(n int64) string {
+	units := []string{"B", "KB", "MB", "GB", "TB"}
+	f := float64(n)
+	i := 0
+	for f >= 1000 && i < len(units)-1 {
+		f /= 1000
+		i++
+	}
+	if i > 0 && f < 10 {
+		return fmt.Sprintf("%.1f %s", f, units[i])
+	}
+	return fmt.Sprintf("%.0f %s", f, units[i])
+}
+
 // pluginLogin signs in to a plugin's provider as OpenCode's `auth login`
 // does: the method, its questions, then a browser (and a code pasted
 // back) or a key.
@@ -641,23 +804,24 @@ type loginOpts struct {
 	account string
 }
 
-// pluginAccount is the account of pp that name names: its user, as the
-// accounts list names it, or its key. An error lists them when none is.
-func pluginAccount(pp plugin.Provider, name string) (string, error) {
+// pluginAccount is the account of pp that name names (its user, as the
+// accounts list names it, or its key): that user and its key. An error
+// lists them when none is.
+func pluginAccount(pp plugin.Provider, name string) (string, string, error) {
 	var users []string
 	for _, a := range pp.Accounts {
 		user := provider.PluginUser(plugin.Saved{Provider: pp.ID, Account: a.Key})
 		if strings.EqualFold(user, name) || a.Key == name {
-			return user, nil
+			return user, a.Key, nil
 		}
 		if user != "" {
 			users = append(users, user)
 		}
 	}
 	if len(users) == 0 {
-		return "", fmt.Errorf("%s has no account %q: none is signed in", pp.Name, name)
+		return "", "", fmt.Errorf("%s has no account %q: none is signed in", pp.Name, name)
 	}
-	return "", fmt.Errorf("%s has no account %q: its accounts are %s", pp.Name, name, strings.Join(users, ", "))
+	return "", "", fmt.Errorf("%s has no account %q: its accounts are %s", pp.Name, name, strings.Join(users, ", "))
 }
 
 func pluginLoginAs(ctx context.Context, name, method string, o loginOpts) error {
@@ -668,9 +832,11 @@ func pluginLoginAs(ctx context.Context, name, method string, o loginOpts) error 
 	if len(pp.Methods) == 0 {
 		return fmt.Errorf("%s's plugin has no way to sign in", pp.Name)
 	}
-	target := ""
+	// target is the account as the list names it, again its key: the
+	// sign-in is kept there when it is that account, under that name
+	target, again := "", ""
 	if o.account != "" {
-		if target, err = pluginAccount(pp, o.account); err != nil {
+		if target, again, err = pluginAccount(pp, o.account); err != nil {
 			return err
 		}
 	}
@@ -704,7 +870,7 @@ func pluginLoginAs(ctx context.Context, name, method string, o loginOpts) error 
 		if name := pluginSignInCLI.missing(pp.ID); name != "" {
 			fmt.Println(amber.Render("!"), name, "isn't installed here: "+pp.Name+" signs in through it. Installing it, as its vendor's installer does…")
 			// through the proxy the sign-in and the provider's requests take
-			if err := pluginSignInCLI.install(provider.Via(ctx, provider.PluginID(pp.ID)), pp.ID); err != nil {
+			if err := pluginSignInCLI.install(provider.WithInstallProgress(provider.Via(ctx, provider.PluginID(pp.ID)), installTicker(os.Stdout)), pp.ID); err != nil {
 				return err
 			}
 			fmt.Println(green.Render("✓"), name, "installed")
@@ -752,11 +918,11 @@ func pluginLoginAs(ctx context.Context, name, method string, o loginOpts) error 
 				return err
 			}
 		}
-		if saved, err = plugin.APIKey(ctx, pp.ID, m, inputs, key, plugin.NewAccount); err != nil {
+		if saved, err = plugin.APIKeyAgain(ctx, pp.ID, m, inputs, key, again); err != nil {
 			return err
 		}
 	} else {
-		a, err := plugin.Authorize(ctx, pp.ID, m, inputs, plugin.NewAccount)
+		a, err := plugin.AuthorizeAgain(ctx, pp.ID, m, inputs, again)
 		if err != nil {
 			return err
 		}
@@ -999,6 +1165,29 @@ func sayAgentBack(a *agent.Agent) {
 	fmt.Println(faint.Render("  " + a.Name + " is disconnected from magpie, back to what it had before; with the plugin back, connecting it (its switch on the Agents page) puts back the model it was on"))
 }
 
+// sayUpdated says what magpie plugin update went through: the plugins that
+// are on. The ones turned off stay at their versions (plugin.Update).
+func sayUpdated(es []plugin.Entry) {
+	off := 0
+	for _, e := range es {
+		if e.Off {
+			off++
+		}
+	}
+	if off > 0 && off == len(es) {
+		fmt.Println("nothing to update: every plugin is off")
+		return
+	}
+	fmt.Println(green.Render("✓"), "plugins updated")
+	switch off {
+	case 0:
+	case 1:
+		fmt.Println(faint.Render("  1 is off and stays at its version"))
+	default:
+		fmt.Println(faint.Render(fmt.Sprintf("  %d are off and stay at their versions", off)))
+	}
+}
+
 // registryFrom says where the npm registry in use came from.
 func registryFrom(r plugin.RegistryInUse) string {
 	switch r.From {
@@ -1035,9 +1224,14 @@ func pluginAutoUpdate(name string, set []string) error {
 		return fmt.Errorf("no plugin %q", name)
 	}
 	e := l.Plugins[i]
+	// the choice, else magpie's default, on or off the plugin: a turned
+	// off one said off whatever was set (jjiabdhhdhjiann on X)
 	state, how := "off", "you update it"
-	if plugin.AutoUpdates(e) {
+	if plugin.AutoUpdateWanted(e) {
 		state, how = "on", "magpie updates it by itself within the hour"
+		if e.Off {
+			how = "magpie updates it by itself within the hour once it is turned on; it is off now"
+		}
 	}
 	if e.AutoUpdate == "" {
 		how += ", magpie's default"

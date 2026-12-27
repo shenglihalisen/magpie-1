@@ -62,21 +62,31 @@ func TestPlaceholderNotePlaces(t *testing.T) {
 		{"anthropic message no system", provider.Anthropic, `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"mail ` + ph + `"}]}]}`, "system", "messages"},
 		{"anthropic prefill", provider.Anthropic, `{"model":"m","system":[{"type":"text","text":"S"}],"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"Dear ` + ph + `,"}]}`, "system.1.text", "messages"},
 		{"anthropic tool result", provider.Anthropic, `{"model":"m","system":"S","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"` + ph + `"}]}]}`, "messages.0.content.1.text", "system"},
+		{"anthropic empty system", provider.Anthropic, `{"model":"m","system":[ ],"messages":[{"role":"user","content":"mail ` + ph + `"}]}`, "system.0.text", "messages"},
+		{"anthropic messages no list", provider.Anthropic, `{"model":"m","system":"S","messages":"mail ` + ph + `"}`, "system", "messages"},
 		{"chat system", provider.Chat, `{"model":"m","messages":[{"role":"user","content":"u"},{"role":"system","content":"S ` + ph + `"}]}`, "messages.1.content", "messages.0"},
 		{"chat developer parts", provider.Chat, `{"model":"m","messages":[{"role":"developer","content":[{"type":"text","text":"S ` + ph + `"}]},{"role":"user","content":"u"}]}`, "messages.0.content.1.text", "messages.1"},
 		{"chat tools no system", provider.Chat, `{"model":"m","tools":[{"type":"function","function":{"name":"f","description":"` + ph + `"}}],"messages":[{"role":"user","content":"u"}]}`, "messages.0.content", "tools"},
 		{"chat translator", provider.Chat, `{"model":"m","messages":[{"role":"system","content":"Translate to Chinese."},{"role":"user","content":"Julien ` + ph + ` stayed there"}]}`, "messages.0.content", "messages.1"},
 		{"chat user no system", provider.Chat, `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"Translate: ` + ph + `"}]}]}`, "messages.0.content", "model"},
 		{"chat tool output", provider.Chat, `{"model":"m","messages":[{"role":"system","content":"S"},{"role":"user","content":"u"},{"role":"tool","tool_call_id":"c","content":"` + ph + `"}]}`, "messages.2.content", "messages.0"},
+		{"chat function output", provider.Chat, `{"model":"m","messages":[{"role":"system","content":"S"},{"role":"user","content":"u"},{"role":"function","name":"f","content":"` + ph + `"},{"role":"tool","tool_call_id":"c","content":"` + ph + `"}]}`, "messages.2.content", "messages.3"},
+		{"chat two systems", provider.Chat, `{"model":"m","messages":[{"role":"system","content":"S"},{"role":"user","content":"u ` + ph + `"},{"role":"system","content":"T"}]}`, "messages.0.content", "messages.2"},
+		{"chat tools no messages", provider.Chat, `{"model":"m","tools":[{"type":"function","function":{"name":"f","description":"` + ph + `"}}],"messages":[ ]}`, "messages.0.content", "tools"},
 		{"responses instructions", provider.Responses, `{"model":"m","instructions":"You are a coding agent. ` + ph + `","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"u"}]}]}`, "input.0.content.0.text", "input.1"},
 		{"responses item", provider.Responses, `{"model":"m","instructions":"I","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"u"}]},{"type":"function_call","call_id":"a","name":"f","arguments":"{}"},{"type":"function_call","call_id":"b","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"a","output":"` + ph + `"},{"type":"function_call_output","call_id":"b","output":"x"},{"type":"message","role":"user","content":[{"type":"input_text","text":"next"}]}]}`, "input.5.content.0.text", "input.4"},
 		{"responses user message", provider.Responses, `{"model":"m","instructions":"I","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"u"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"mail ` + ph + `"}]}]}`, "input.2.content.0.text", "input.1"},
+		{"responses outputs together", provider.Responses, `{"model":"m","input":[{"type":"function_call","call_id":"a","name":"f","arguments":"{}"},{"type":"function_call","call_id":"b","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"a","output":"` + ph + `"},{"type":"function_call_output","call_id":"b","output":"o"},{"type":"message","role":"user","content":"u"}]}`, "input.4.content.0.text", "input.3"},
+		{"responses developer message", provider.Responses, `{"model":"m","input":[{"type":"message","role":"user","content":"u"},{"type":"message","role":"developer","content":"D ` + ph + `"}]}`, "input.1.content.0.text", "input.0"},
 		{"responses text", provider.Responses, `{"model":"m","instructions":"I","input":"hello ` + ph + `"}`, "input.0.content.0.text", "instructions"},
 		{"gemini system", provider.Gemini, `{"systemInstruction":{"parts":[{"text":"S ` + ph + `"}]},"contents":[{"role":"user","parts":[{"text":"u"}]}]}`, "systemInstruction.parts.1.text", "contents"},
 		{"gemini snake", provider.Gemini, `{"system_instruction":{"parts":[{"text":"S ` + ph + `"}]},"contents":[]}`, "system_instruction.parts.1.text", "contents"},
 		{"gemini content", provider.Gemini, `{"systemInstruction":{"parts":[{"text":"S"}]},"contents":[{"role":"user","parts":[{"text":"u"}]},{"role":"model","parts":[{"text":"ok"}]},{"role":"user","parts":[{"text":"` + ph + `"}]}]}`, "systemInstruction.parts.1.text", "contents"},
 		{"gemini content no system", provider.Gemini, `{"contents":[{"role":"user","parts":[{"text":"` + ph + `"}]}]}`, "systemInstruction.parts.0.text", "contents"},
 		{"gemini function response", provider.Gemini, `{"systemInstruction":{"parts":[{"text":"S"}]},"contents":[{"role":"user","parts":[{"text":"u"}]},{"role":"model","parts":[{"functionCall":{"name":"f","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"name":"f","response":{"out":"` + ph + `"}}}]}]}`, "contents.2.parts.1.text", "systemInstruction"},
+		{"gemini model function response", provider.Gemini, `{"systemInstruction":{"parts":[{"text":"S"}]},"contents":[{"role":"user","parts":[{"text":"u"}]},{"role":"model","parts":[{"functionCall":{"name":"f","args":{}}}]},{"role":"model","parts":[{"functionResponse":{"name":"f","response":{"out":"` + ph + `"}}}]}]}`, "systemInstruction.parts.1.text", "contents"},
+		{"gemini model function response no system", provider.Gemini, `{"contents":[{"role":"user","parts":[{"text":"u"}]},{"role":"model","parts":[{"functionCall":{"name":"f","args":{}}}]},{"role":"model","parts":[{"functionResponse":{"name":"f","response":{"out":"` + ph + `"}}}]}]}`, "systemInstruction.parts.0.text", "contents"},
+		{"gemini model snake function_response", provider.Gemini, `{"system_instruction":{"parts":[{"text":"S"}]},"contents":[{"role":"user","parts":[{"text":"u"}]},{"role":"model","parts":[{"function_call":{"name":"f","args":{}}}]},{"role":"model","parts":[{"function_response":{"name":"f","response":{"out":"` + ph + `"}}}]}]}`, "system_instruction.parts.1.text", "contents"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -111,9 +121,10 @@ func TestPlaceholderNotePlaces(t *testing.T) {
 		t.Fatalf("input text lost: %s", out)
 	}
 	// with no placeholder, or none it can place, it is left as it was
-	for _, b := range []string{`not json`, `[1]`, `{"model":"m","input":[{"type":"message","role":"user","content":"hi"}]}`, `{"model":"m"}`} {
+	broken := `{"model":"m","instructions":"I","input":"hello ` + ph
+	for _, b := range []string{`not json`, broken + `"`, broken + strings.Repeat(" a long prompt", 4000) + `"`, `[1]`, `{"model":"m","input":[{"type":"message","role":"user","content":"hi"}]}`, `{"model":"m"}`} {
 		if out := withPlaceholderNote(provider.Responses, []byte(b)); string(out) != b {
-			t.Errorf("%s became %s", b, out)
+			t.Errorf("%.200s became %.200s", b, out)
 		}
 	}
 	plain := `{"model":"m","system":"S","messages":[{"role":"user","content":"Values like {{NAME_ab12cd34}}"}]}`
@@ -196,6 +207,66 @@ func TestMaskedRequestTold(t *testing.T) {
 	b3 := sent(`{"model":"fake/m1","max_tokens":10,"system":"Be brief.","messages":[{"role":"user","content":"hello"}]}`)
 	if strings.Contains(string(b3), placeholderNote) || gjson.GetBytes(b3, "system").String() != "Be brief." {
 		t.Fatalf("told with nothing masked: %s", b3)
+	}
+}
+
+// #10836 (Alger2020): Antigravity CLI sends Gemini functionResponse turns with
+// role "model". Masking a secret in that output must put the placeholder note
+// in systemInstruction rather than appending a text part to the trailing model
+// turn, which Gemini /v1beta upstreams reject with 400.
+func TestGeminiModelFunctionResponseMasked(t *testing.T) {
+	const key = "sk-proj-abcdEFGH1234ijklMNOP5678qrst"
+	var mu sync.Mutex
+	var got []byte
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		got = b
+		mu.Unlock()
+		contents := gjson.GetBytes(b, "contents").Array()
+		if len(contents) > 0 {
+			last := contents[len(contents)-1]
+			if last.Get("role").String() == "model" && last.Get("parts.#.text").Exists() {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				io.WriteString(w, `{"error":{"message":"Requests ending with a model turn are not supported.","code":400}}`)
+				return
+			}
+		}
+		const reply = `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1}}`
+		if strings.Contains(r.URL.Path, "streamGenerateContent") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "data: "+reply+"\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, reply)
+	}))
+	defer up.Close()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	if err := provider.Save(provider.Provider{ID: "fake", Name: "Fake", Key: "k", Models: []string{"gemini-4-neon"}, Gemini: up.URL + "/v1beta"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := settings.Save(settings.Settings{Redact: true}); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"systemInstruction":{"parts":[{"text":"Be brief."}]},"contents":[{"role":"user","parts":[{"text":"call get_val"}]},{"role":"model","parts":[{"functionCall":{"name":"get_val","args":{}}}]},{"role":"model","parts":[{"functionResponse":{"name":"get_val","response":{"result":"tok=` + key + `"}}}]}]}`
+	code, resp := post(t, "/v1beta/models/fake/gemini-4-neon:streamGenerateContent?alt=sse", body)
+	if code != http.StatusOK {
+		t.Fatalf("status %d: %s", code, resp)
+	}
+	mu.Lock()
+	sent := got
+	mu.Unlock()
+	if strings.Contains(string(sent), key) || !strings.Contains(string(sent), "{{API_KEY_") {
+		t.Fatalf("not masked: %s", sent)
+	}
+	if !strings.HasSuffix(gjson.GetBytes(sent, "systemInstruction.parts.1.text").String(), placeholderNote) {
+		t.Fatalf("note not in systemInstruction: %s", sent)
+	}
+	if len(gjson.GetBytes(sent, "contents.2.parts").Array()) != 1 {
+		t.Fatalf("model functionResponse turn mutated: %s", sent)
 	}
 }
 

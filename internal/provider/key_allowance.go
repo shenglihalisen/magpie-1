@@ -149,12 +149,14 @@ func accountPlanWindows(ctx context.Context, q Provider) (keyReading, error) {
 		}
 		c = stepPlanQuota(q.Via(ctx), q, stepPlanSessionFor(q))
 	case "qianwen":
-		if !QianwenSignedIn(q.ID) {
+		// the key's own account's sign-in, else the provider's
+		if _, _, ok := qianwenSessionOf(q); !ok {
 			return keyReading{}, nil
 		}
 		c = qianwenPlanQuota(q.Via(ctx), q)
 	case "qianfan":
-		if !QianfanSignedIn(q.ID) {
+		// the key's own account's sign-in, else the provider's
+		if _, _, ok := qianfanSessionOf(q); !ok {
 			return keyReading{}, nil
 		}
 		c = qianfanPlanQuota(q.Via(ctx), q)
@@ -213,7 +215,8 @@ func KeyAllowance(p Provider) (Allowance, bool) {
 	if !e.loading && time.Since(e.at) > age && (e.refused || !readsAsked()) {
 		e.loading = true
 		gen := c.gen
-		goRead(func() { readKeyAllowance(p, id, gen) })
+		asked := p // a copy of its own: p itself, some 3 KB, would be made on the heap by every call
+		goRead(func() { readKeyAllowance(asked, id, gen) })
 	}
 	return e.a, len(e.a) > 0
 }
@@ -236,7 +239,7 @@ func readKeyAllowance(p Provider, id string, gen int) {
 	now := time.Now()
 	var a Allowance
 	if err == nil {
-		a = keyAllowanceOf(p, r.ws, now) // before the lock: it reads p's list
+		a = keyAllowanceRead(p, SubscriptionQuota{Windows: r.ws}, now, true) // before the lock: it reads p's list
 	}
 	c.Lock()
 	e := c.m[id]
@@ -252,6 +255,8 @@ func readKeyAllowance(p Provider, id string, gen int) {
 	if err == nil {
 		r.at, r.seq = now, seq
 		e.read = r
+	} else {
+		e.a = e.a.unread() // held by its pace no longer than an hour
 	}
 	if e.stale {
 		e.stale, e.loading, e.at = false, true, time.Time{}
@@ -271,8 +276,8 @@ func readKeyAllowance(p Provider, id string, gen int) {
 
 // keep has the key go by a, read at now, and says whether a window it
 // was full in (at share, as routing counts it full) is full no more, or
-// till sooner — its limit raised, its usage reset, or the window started
-// again — and whether one stands started again in fact, its reset gone
+// till sooner (by more than resetDrift, a reset read a little off) — its
+// limit raised, its usage reset, or the window started again — and whether one stands started again in fact, its reset gone
 // by or a new, later cycle (what the vendor itself timed waits for,
 // #2718); and, when not renewed, whether one reads clearly roomier than
 // before (Allowance.eased).
@@ -280,7 +285,7 @@ func (e *keyAllowance) keep(a Allowance, share float64, now time.Time) (renewed,
 	old, wasAt := e.a, e.aAt
 	was := old.Full("", share, now)
 	e.a, e.aAt = a, now
-	if was.After(a.Full("", share, now)) {
+	if was.Sub(a.Full("", share, now)) > resetDrift {
 		renewed = true
 	}
 	started = a.startedAgain(old, wasAt, share, now)
@@ -379,9 +384,15 @@ func keyCardTag(p Provider) string {
 			}
 			return keyTag("stepfun", p.ID)
 		case "qianwen":
-			return keyTag("qianwen", p.ID)
+			// the sign-in it is read with: its own account's, if it has
+			// one (qianwenPlanQuotas)
+			account, _, _ := qianwenSessionOf(p)
+			return qianwenCardTag(account)
 		case "qianfan":
-			return keyTag("qianfan", p.ID)
+			// the sign-in it is read with: its own account's, if it has
+			// one (qianfanPlanQuotas)
+			entry, _, _ := qianfanSessionOf(p)
+			return qianfanCardTag(entry)
 		}
 	}
 	if _, ok := planQuotaSourceOf(p); ok && !sub2APIKeyLimits(p) {
@@ -393,6 +404,13 @@ func keyCardTag(p Provider) string {
 // keyAllowanceOf is the allowance routing goes by from ws, p's key's
 // windows read at now: each counts the models that draw on it (paidOnly).
 func keyAllowanceOf(p Provider, ws []QuotaWindow, now time.Time) Allowance {
+	return keyAllowanceRead(p, SubscriptionQuota{Windows: ws}, now, false)
+}
+
+// keyAllowanceRead is keyAllowanceOf of q, a reading of p's key: with
+// keep one just made, kept for the next to be judged by (aheadWindows).
+func keyAllowanceRead(p Provider, q SubscriptionQuota, now time.Time, keep bool) Allowance {
+	ws := aheadWindows(q, paceWho(p.ID, keyID(p.Key)), now, keep)
 	return allowanceOf(p.paidOnly(ws), now)
 }
 
@@ -466,7 +484,7 @@ func lastKeyAllowance(p Provider) Allowance {
 	if !ok || len(q.Windows) == 0 {
 		return nil
 	}
-	return keyAllowanceOf(p, q.Windows, time.Now())
+	return keyAllowanceRead(p, q, time.Now(), false)
 }
 
 // noteKeyAllowance keeps the windows the key's card just read, for
@@ -475,7 +493,7 @@ func noteKeyAllowance(p Provider, ws []QuotaWindow, now time.Time) {
 	if !readsKeyWindows(p) {
 		return
 	}
-	a := keyAllowanceOf(p, ws, now)
+	a := keyAllowanceRead(p, SubscriptionQuota{Windows: ws}, now, true)
 	c := &keyAllowances
 	c.Lock()
 	if c.m == nil {

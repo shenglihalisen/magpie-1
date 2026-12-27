@@ -12,6 +12,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -89,7 +91,9 @@ func iconFromURL(ctx context.Context, c *http.Client, raw, name string, check fu
 }
 
 // faviconSites are the https origins to look on for base's icon: its host
-// with its port, then each domain above it down to two labels.
+// with its port, then each domain above it down to the registrable one
+// (SiteOf). Never one above that: x.com.cn's icon isn't com.cn's, nor is
+// a.vercel.app's Vercel's.
 func faviconSites(base string) ([]string, error) {
 	u, err := url.Parse(strings.TrimSpace(base))
 	if err != nil || u.Hostname() == "" {
@@ -100,21 +104,39 @@ func faviconSites(base string) ([]string, error) {
 		return nil, errors.New("the base URL is on this computer or the local network; its icon can't be fetched")
 	}
 	sites := []string{"https://" + u.Host}
-	if host != u.Host {
-		sites = append(sites, "https://"+host)
+	if p := u.Port(); p != "" {
+		sites = append(sites, "https://"+strings.TrimSuffix(u.Host, ":"+p))
 	}
-	if strings.Trim(host, "0123456789.") != "" && !strings.Contains(host, ":") { // not an IP
-		labels := strings.Split(host, ".")
-		for i := 1; len(labels)-i >= 2; i++ {
-			sites = append(sites, "https://"+strings.Join(labels[i:], "."))
+	if site := SiteOf(host); site != "" { // none for an IP
+		// only while h is below site, so it ends whatever the host is:
+		// SiteOf reads past a full-width space that h still has
+		for h := strings.TrimSuffix(strings.ToLower(host), "."); strings.HasSuffix(h, "."+site); {
+			_, h, _ = strings.Cut(h, ".")
+			sites = append(sites, "https://"+h)
 		}
 	}
 	return sites, nil
 }
 
-// favicon tries each site in turn; check vets a picture's URL before it is
-// fetched (iconURL; tests pass one that lets a local server through).
+// favicon is siteFavicon with name's letters, or the panel's own name's,
+// for a panel with no logo of its own.
 func favicon(ctx context.Context, c *http.Client, sites []string, name string, check func(string) (string, error)) (string, error) {
+	icon, err := siteFavicon(ctx, c, sites, check)
+	if panel := (*plainPanel)(nil); errors.As(err, &panel) {
+		return letterIcon(cmp.Or(strings.TrimSpace(name), panel.name))
+	}
+	return icon, err
+}
+
+// plainPanel is siteFavicon's answer for a new-api or one-api panel with no
+// logo of its own: name is what it, or its domain, is called.
+type plainPanel struct{ name string }
+
+func (p *plainPanel) Error() string { return "the site has no icon of its own" }
+
+// siteFavicon tries each site in turn; check vets a picture's URL before it
+// is fetched (iconURL; tests pass one that lets a local server through).
+func siteFavicon(ctx context.Context, c *http.Client, sites []string, check func(string) (string, error)) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var last error
@@ -138,7 +160,7 @@ func favicon(ctx context.Context, c *http.Client, sites []string, name string, c
 		for _, cand := range cands {
 			if data, ok := strings.CutPrefix(cand, "data:"); ok {
 				if b := dataURI(data); b != nil {
-					if icon, err := StoreIcon(b); err == nil {
+					if icon, err := StoreIcon(shrinkIcon(b)); err == nil {
 						return icon, nil
 					}
 				}
@@ -157,7 +179,7 @@ func favicon(ctx context.Context, c *http.Client, sites []string, name string, c
 		}
 		if panel {
 			// the panel's own icon would look like every other relay's
-			return letterIcon(cmp.Or(strings.TrimSpace(name), panelName(sysName), siteLabel(site)))
+			return "", &plainPanel{cmp.Or(panelName(sysName), siteLabel(site))}
 		}
 		if ctx.Err() != nil {
 			break
@@ -273,15 +295,46 @@ func letterIcon(name string) (string, error) {
 const iconUA = "magpie"
 
 var (
-	linkTag  = lazyre.New(`(?is)<link\b[^>]*>`)
-	tagAttr  = lazyre.New(`(?is)\b(rel|href|sizes|type)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
-	headDone = lazyre.New(`(?i)</head>|<body\b`)
+	linkTag = lazyre.New(`(?is)<link\b[^>]*>`)
+	// an attribute after a space: data-base-href is not href (github.com's
+	// SVG icon names one after its href)
+	tagAttr   = lazyre.New(`(?is)\s(rel|href|sizes|type)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
+	headDone  = lazyre.New(`(?i)</head>|<body\b`)
+	comment   = lazyre.New(`(?s)<!--.*?-->`)
+	iconSize  = lazyre.New(`(?i)\b(\d{1,4})x(\d{1,4})\b`)
+	nameSized = lazyre.New(`(?i)(\d{2,4})x(\d{2,4})\.[a-z]+$`)
 )
 
+// The home page is read up to pageMax bytes and for at most pageWait: a
+// site whose page never ends, or comes a byte at a time, still leaves time
+// for its /favicon.ico and the domains above it. A var so a test can
+// shorten the wait.
+const pageMax = 512 << 10
+
+var pageWait = 10 * time.Second
+
+// wantSide is the size, in pixels, a site's picture is wanted at: the window
+// draws an icon at 20 to 64 points and a bigger picture is sent scaled
+// down (iconSide), so the smallest at least this big is sharpest for its
+// weight, and a smaller one is blurred up to it.
+const wantSide = 64
+
+// iconLink is one picture a page names as its icon.
+type iconLink struct {
+	href string
+	body bool // named after the page's <head>
+	svg  bool
+	side int // its size, when the page or its file name says; 0 when not
+}
+
 // pageIcons are the pictures a site's home page names as its icon, the
-// likeliest to look good first: an SVG, then the larger apple-touch-icon,
-// then the rest in page order.
+// likeliest to look good first (gaubeebangeel on X): those in its <head>
+// before any named later; among them an SVG, then by size (sideRank), then
+// any whose size neither the page nor its file name says, in page order. An
+// apple-touch-icon with no sizes is 180px, as Apple has it.
 func pageIcons(ctx context.Context, c *http.Client, site string) []string {
+	ctx, cancel := context.WithTimeout(ctx, pageWait)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, site+"/", nil)
 	if err != nil {
 		return nil
@@ -296,13 +349,16 @@ func pageIcons(ctx context.Context, c *http.Client, site string) []string {
 	if res.StatusCode != http.StatusOK {
 		return nil
 	}
-	b, _ := io.ReadAll(io.LimitReader(res.Body, 512<<10))
-	html := string(b)
+	// what arrived before the wait ran out is still read
+	b, _ := io.ReadAll(io.LimitReader(res.Body, pageMax))
+	html := comment.ReplaceAllString(string(b), "")
+	head := len(html)
 	if i := headDone.FindStringIndex(html); i != nil {
-		html = html[:i[0]]
+		head = i[0]
 	}
-	var svg, touch, rest []string
-	for _, tag := range linkTag.FindAllString(html, -1) {
+	var links []iconLink
+	for _, at := range linkTag.FindAllStringIndex(html, -1) {
+		tag := html[at[0]:at[1]]
 		attrs := map[string]string{}
 		for _, m := range tagAttr.FindAllStringSubmatch(tag, -1) {
 			attrs[strings.ToLower(m[1])] = m[2] + m[3] + m[4]
@@ -331,16 +387,77 @@ func pageIcons(ctx context.Context, c *http.Client, site string) []string {
 			}
 			href = res.Request.URL.ResolveReference(ref).String()
 		}
-		switch {
-		case attrs["type"] == "image/svg+xml" || strings.HasSuffix(strings.ToLower(strings.SplitN(href, "?", 2)[0]), ".svg"):
-			svg = append(svg, href)
-		case isTouch:
-			touch = append(touch, href)
-		default:
-			rest = append(rest, href)
+		l := iconLink{href: href, body: at[0] >= head}
+		path := strings.ToLower(strings.SplitN(strings.SplitN(href, "?", 2)[0], "#", 2)[0])
+		switch typ := strings.ToLower(strings.TrimSpace(attrs["type"])); {
+		case typ == "image/svg+xml", strings.HasPrefix(path, "data:image/svg+xml"),
+			!strings.HasPrefix(path, "data:") && strings.HasSuffix(path, ".svg"):
+			l.svg = true
+		}
+		l.side = nearestSide(attrs["sizes"])
+		if l.side == 0 && !strings.HasPrefix(path, "data:") {
+			if m := nameSized.FindStringSubmatch(path); m != nil && m[1] == m[2] {
+				l.side, _ = strconv.Atoi(m[1])
+			}
+		}
+		if l.side == 0 && isTouch && !isIcon {
+			l.side = 180
+		}
+		links = append(links, l)
+	}
+	slices.SortStableFunc(links, func(a, b iconLink) int {
+		if a.body != b.body {
+			return boolCmp(a.body, b.body)
+		}
+		if a.svg != b.svg {
+			return boolCmp(b.svg, a.svg)
+		}
+		if (a.side == 0) != (b.side == 0) {
+			return boolCmp(a.side == 0, b.side == 0)
+		}
+		return cmp.Compare(sideRank(a.side), sideRank(b.side))
+	})
+	out := make([]string, 0, len(links))
+	for _, l := range links {
+		if !slices.Contains(out, l.href) {
+			out = append(out, l.href)
 		}
 	}
-	return append(append(svg, touch...), rest...)
+	return out
+}
+
+// nearestSide is the best size a sizes attribute names (by sideRank), 0
+// when it names none ("any", or nothing).
+func nearestSide(sizes string) int {
+	best := 0
+	for _, m := range iconSize.FindAllStringSubmatch(sizes, -1) {
+		w, _ := strconv.Atoi(m[1])
+		h, _ := strconv.Atoi(m[2])
+		if side := max(w, h); side > 0 && (best == 0 || sideRank(side) < sideRank(best)) {
+			best = side
+		}
+	}
+	return best
+}
+
+// sideRank orders a picture's sizes best first: the smallest at least
+// wantSide, then the smaller ones, largest first.
+func sideRank(side int) int {
+	if side >= wantSide {
+		return side
+	}
+	return 1<<20 - side
+}
+
+// boolCmp orders false before true.
+func boolCmp(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return 1
+	}
+	return -1
 }
 
 // dataURI decodes what follows "data:" in a data URI, nil when it isn't one.

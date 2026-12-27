@@ -7,6 +7,7 @@ const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
 const { fixture } = require("./fixtures/caller-keys.cjs");
 const { I18N } = require("./strings.cjs").strings();
+const { clickUnset } = require("./fixtures/key-badge.cjs");
 const say = (lang, key) => lang === "en" ? key : I18N[lang][key];
 const assets = path.resolve(process.env.MAGPIE_ASSETS || path.join(__dirname, "../assets"));
 
@@ -50,7 +51,7 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
         const add = page.locator(".editor.new");
         await add.locator(".add-models").waitFor();
         await add.locator('input[type="url"][placeholder="https://…/v1"]').first().fill("http://relay.test/v1");
-        await add.locator(".add-models .detect-row button").click();
+        await add.locator(".add-models .fetch-models").click();
         const preview = add.locator(".add-models-list");
         await preview.locator(".rgroup").nth(1).waitFor();
         assert.deepEqual(await preview.locator(".rgroup").evaluateAll((groups) => groups.map((group) => [group.querySelector(".rkind").textContent, [...group.querySelectorAll(".mchip")].map((chip) => chip.textContent)])), [
@@ -66,6 +67,9 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
         await discard.waitFor({ state: "visible" });
         await discard.locator("button").last().click();
         await add.waitFor({ state: "detached" });
+        // the discarded form goes back to the catalog it was opened from
+        // (1b08870280); Back to added shows the list again
+        await page.locator("#pvBack").click();
         await page.locator(".row.provider", { hasText: "Audio relay" }).first().click();
         for (const [label, name, id, api] of [["Speech to text", "whisper-1", "whisper-1", "/v1/audio/transcriptions"], ["Text to speech", "My voice", "read-aloud", "/v1/audio/speech"]]) {
           const row = page.locator(".editor label", { hasText: say(lang, label) });
@@ -74,17 +78,18 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
           assert.equal((await content.locator(".mchip").textContent()).trim(), name);
           assert.match(await content.textContent(), new RegExp(api));
           assert.match(await content.textContent(), new RegExp("relay/" + id));
-          assert.equal(await content.locator("button").count(), 0, "audio rows must not pretend to change chat picks");
+          // ticked as an image model is (provider-api-model-ticks), not a chat pick
+          assert.equal(await content.locator(".mchips.apimodels button.mchip").getAttribute("aria-pressed"), "true");
         }
-        assert.equal(await page.locator(".editor .mchips:not(.still) .mchip", { hasText: "whisper-1" }).count(), 0);
+        assert.equal(await page.locator(".editor .mchips:not(.still):not(.apimodels) .mchip", { hasText: "whisper-1" }).count(), 0);
         const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
         assert.equal(overflow, false);
         await page.locator(".editor:not(.new) > .bar .ed-cancel").click();
         await page.locator(".editor:not(.new)").waitFor({ state: "detached" });
         await page.locator('#nav button[data-view="gateway"]').click();
-        await page.locator("#gatewayKeys .acc[data-key=\"work\"] .key-models").waitFor();
         const badge = page.locator('#gatewayKeys .acc[data-key="work"] .key-models');
-        await badge.click().catch((e) => assert.fail(e.message + "\nPage errors: " + JSON.stringify(errors)));
+        await badge.waitFor({ state: "attached" });
+        await clickUnset(page.locator('#gatewayKeys .acc[data-key="work"]'), badge).catch((e) => assert.fail(e.message + "\nPage errors: " + JSON.stringify(errors)));
         const menu = page.locator(".proto-menu");
         const search = menu.locator("input");
         await search.fill("read-aloud");

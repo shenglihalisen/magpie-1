@@ -7,10 +7,12 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/gwmw"
 	"github.com/yetone/magpie/internal/maskrec"
+	"github.com/yetone/magpie/internal/redact"
 )
 
 // Masked is what masking swapped in a request, for the Routing page and
@@ -20,6 +22,7 @@ type Masked struct {
 	N        int            `json:"n"`
 	Distinct int            `json:"distinct"`
 	Warned   int            `json:"warned,omitempty"` // places a value went as written, the user told
+	Unread   int            `json:"unread,omitempty"` // images sent as written, their text not read
 	Kinds    map[string]int `json:"kinds,omitempty"`  // different values by kind
 	By       map[string]int `json:"by,omitempty"`     // different values by finder
 	// Key is a string in JSON: nanoseconds are past what a JS number
@@ -55,15 +58,19 @@ func (h *maskHits) add(o maskHits) {
 	h.unread += o.unread
 }
 
-// sentOf is a masked body as noteMasked takes it: copied only for a
-// record that keeps it. With nothing masked no record is made, and one
+// sentOf is a masked body as noteMasked takes it: body itself, read in
+// place, never copied. With nothing masked no record is made, and one
 // over maskrec.SentMax keeps none of it, so a 45 MiB Codex turn was
-// copied whole on every request for nothing (#4004).
+// copied whole on every request for nothing (#4004). A record that
+// keeps it reads it only while noteMasked runs: snipsOf clones each
+// snip, and maskrec.Hold keeps the body compressed, nothing of the
+// string. So nothing of body outlives the call, which
+// TestMaskedSentOutlivesNoBody holds.
 func sentOf(h maskHits, body []byte) string {
 	if h.n == 0 && len(h.hits) == 0 || len(body) > maskrec.SentMax {
 		return ""
 	}
-	return string(body)
+	return unsafe.String(unsafe.SliceData(body), len(body))
 }
 
 // noteMasked records what masking swapped in a request that went to a
@@ -89,9 +96,14 @@ func noteMaskedUntil(r *http.Request, what string, h maskHits, sent string, rout
 		rec.Agent, rec.Session = callerOf(r).agent, sessionOf(r.Header)
 	}
 	rec.Values = valuesOf(h.hits)
-	rec.Snips = snipsOf(sent, h.hits)
 	rec.Took = h.took.Microseconds()
-	rec.Sent = sent
+	// Show request content off (request_text.go): the record keeps
+	// neither the text around a value nor the request as sent, which the
+	// Masking page would show of what requests said
+	if !HidesRequestText() {
+		rec.Snips = snipsOf(sent, h.hits)
+		rec.Sent = sent
+	}
 	rec, done := maskrec.Hold(rec)
 	if h.key != nil {
 		*h.key = rec.Key
@@ -105,6 +117,10 @@ func noteMaskedUntil(r *http.Request, what string, h maskHits, sent string, rout
 	for _, v := range rec.Values {
 		if v.Action == "warn" {
 			m.Warned += v.N
+			continue
+		}
+		if v.Action == gwmw.Unread {
+			m.Unread += v.N
 			continue
 		}
 		m.Distinct++
@@ -168,7 +184,7 @@ func noteBlocked(h maskHits) {
 func valuesOf(hits []gwmw.Hit) []maskrec.Value {
 	var out []maskrec.Value
 	for _, x := range hits {
-		out = append(out, maskrec.Value{Placeholder: x.Placeholder, Kind: x.Kind, By: x.By, Head: x.Head, Len: x.Len, Action: x.Action})
+		out = append(out, maskrec.Value{Placeholder: x.Placeholder, Kind: x.Kind, By: x.By, Head: x.Head, Len: x.Len, Action: x.Action, Image: x.Image})
 	}
 	return out
 }
@@ -188,11 +204,15 @@ func snipsOf(sent string, hits []gwmw.Hit) map[string]string {
 	t := strings.TrimSpace(sent)
 	inJSON := t != "" && (t[0] == '{' || t[0] == '[')
 	out := map[string]string{}
+	first := firstPlaces(sent, hits)
 	for _, x := range hits {
-		if _, ok := out[x.Placeholder]; ok || len(out) >= 200 {
+		if _, ok := out[x.Placeholder]; ok || len(out) >= 200 || x.Placeholder == "" { // "": an unread image
 			continue
 		}
-		i := strings.Index(sent, x.Placeholder)
+		i, ok := first[x.Placeholder]
+		if !ok {
+			i = bodyIndex(eventBytes(sent), x.Placeholder)
+		}
 		if i < 0 {
 			continue
 		}
@@ -233,6 +253,31 @@ func snipsOf(sent string, hits []gwmw.Hit) map[string]string {
 		out[x.Placeholder] = strings.Clone(s)
 	}
 	return out
+}
+
+// firstPlaces are where sent first has each of hits' placeholders, -1 for one
+// it has not. They are found in one pass, which ends at the last of them: a
+// search for each read the conversation from its start once a value. A
+// stand-in written another way (a key's, an address's) isn't among them.
+func firstPlaces(sent string, hits []gwmw.Hit) map[string]int {
+	first, left := map[string]int{}, 0
+	for _, x := range hits {
+		if _, ok := first[x.Placeholder]; !ok && x.Placeholder != "" && redact.PlaceholderLen(x.Placeholder) == len(x.Placeholder) {
+			first[x.Placeholder] = -1
+			left++
+		}
+	}
+	for w := placeholdersOf(eventBytes(sent)); left > 0; {
+		i, size := w.next()
+		if i < 0 {
+			break
+		}
+		if at, ok := first[sent[i:i+size]]; ok && at < 0 {
+			first[sent[i:i+size]] = i
+			left--
+		}
+	}
+	return first
 }
 
 // snipWith is a snip in out that shows p, the first one in sorted order.

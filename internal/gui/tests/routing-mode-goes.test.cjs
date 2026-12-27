@@ -59,8 +59,8 @@ function serve(lang, scene) {
 // the words, as each language says them
 const lone = {
   en: "Only one account or key is on for this, so routing has nothing to choose between. Turn on a second in the provider's editor, and how it routes is set under Several accounts or keys below.",
-  zh: "这里只开了一个账号或 Key，路由没有可选的。在供应商的编辑页再开一个，路由方式就在下面的「多账号 / 多 Key」里设置。",
-  "zh-TW": "這裡只開了一個帳號或 Key，路由沒有可選的。在供應商的編輯頁再開一個，路由方式就在下面的「多帳號 / 多 Key」裡設定。",
+  zh: "此处只启用了一个账号或密钥，无需选择。在供应商编辑页启用更多后，可在「多账号 / 多密钥」中设置路由方式。",
+  "zh-TW": "此處只啟用了一個帳號或金鑰，無需選擇。在供應商編輯頁啟用更多後，可在「多帳號 / 多金鑰」中設定路由方式。",
   ja: "有効なアカウントやキーが 1 つだけなので、ルーティングに選択肢はありません。プロバイダの編集画面で 2 つ目を有効にすると、ルーティングは下の「複数のアカウントやキー」で設定できます。",
   de: "Hier ist nur ein Konto oder Schlüssel aktiv, also hat die Weiterleitung keine Wahl. Aktiviere im Editor des Anbieters ein zweites; wie weitergeleitet wird, legst du dann unten unter „Mehrere Konten oder Schlüssel“ fest.",
 };
@@ -142,6 +142,28 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await page.evaluate(() => document.activeElement?.closest(".rt-pool")?.dataset.provider), "relay");
         assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("on")), true);
         assert.equal((await page.evaluate(() => document.activeElement.textContent)).trim(), smart[lang]);
+        // lit as a Plugins row looked for is: green ring on a green ground,
+        // its corners the list's inside its border, so the list's rounded
+        // top doesn't cut it (chen on Discord: a black ring, clipped), and
+        // reduced motion keeps it, a colour
+        const lit = await pool.evaluate((p) => {
+          const cs = getComputedStyle(p), ls = getComputedStyle(p.parentElement);
+          const probe = document.createElement("i");
+          probe.style.cssText = "background: var(--green-soft); color: var(--green)";
+          document.body.append(probe);
+          const ps = getComputedStyle(probe), want = { ground: ps.backgroundColor, ring: ps.color };
+          probe.remove();
+          return { name: cs.animationName, ground: cs.backgroundColor, ring: cs.boxShadow, want, first: p === p.parentElement.firstElementChild,
+            corners: [cs.borderTopLeftRadius, cs.borderTopRightRadius, cs.borderBottomLeftRadius, cs.borderBottomRightRadius].map(parseFloat),
+            inner: parseFloat(ls.borderTopLeftRadius) - parseFloat(ls.borderTopWidth) };
+        });
+        assert.equal(lit.name, "pm-lit");
+        assert.equal(lit.first, true, "the pool is the list's first row, under its rounded top");
+        assert.equal(lit.ground, lit.want.ground);
+        assert.ok(lit.ring.includes(lit.want.ring) && lit.ring.includes("inset"), lit.ring);
+        assert.deepEqual(lit.corners, [lit.inner, lit.inner, lit.inner, lit.inner]);
+        // and unlit once it has faded
+        await page.waitForFunction(() => !document.querySelector('.rt-pool[data-provider="relay"]')?.classList.contains("rt-found"));
 
         // a press held over the head's redraw is still a click (#2151): the
         // chip is not written over under the pointer, which WebKit takes
@@ -162,6 +184,28 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.keyboard.press("Enter");
         await page.waitForFunction(() => document.querySelector('.rt-pool[data-provider="relay"]')?.classList.contains("rt-found"));
         assert.equal(await inView(), true);
+        // a group row lit green lets the green ground show through its model-id
+        // chip (code.mdl) until the highlight fades, then restores --card-2 (chen on Discord)
+        const gRow = page.locator('#view-groups .rt-group[data-id="g0"]');
+        await gRow.waitFor({ state: "attached" });
+        const mdlLit = await gRow.evaluate((row) => {
+          const mdl = row.querySelector(".nm code.mdl");
+          const probe = document.createElement("i");
+          probe.style.background = "var(--card-2)";
+          document.body.append(probe);
+          const card2 = getComputedStyle(probe).backgroundColor;
+          probe.remove();
+          const before = getComputedStyle(mdl).backgroundColor;
+          row.classList.add("rt-found");
+          void row.offsetWidth;
+          const cs = getComputedStyle(mdl);
+          return { before, card2, anim: cs.animationName, bgDuring: cs.backgroundColor };
+        });
+        assert.equal(mdlLit.before, mdlLit.card2, "group id chip starts on --card-2");
+        assert.equal(mdlLit.anim, "rt-found-mdl");
+        assert.equal(mdlLit.bgDuring, "rgba(0, 0, 0, 0)", "group id chip is transparent while row is lit green");
+        await gRow.evaluate((row) => row.classList.remove("rt-found"));
+
         // nothing is drawn wider than the window
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
         assert.deepEqual(errors, []);

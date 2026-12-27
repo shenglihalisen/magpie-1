@@ -11,12 +11,13 @@ window.panelCompact = kept("panelCompact", false);
 window.panelCard = (q, first) => (panelCompact ? compactCard(q, first) : panelQuotaCard(q, first));
 
 // compactToggle is the foot's pill that turns it on and off, kept for the
-// next time the panel opens
+// next time the panel opens. Like the rings' Used/Left, it names the way
+// the cards are drawn now and its tip says what a click does (zyh6036 on
+// X: grey or black text alone didn't say whether it was on)
 window.compactToggle = () => {
-  const b = el("button", "pq-more pq-compact", t("Minimal"));
+  const b = el("button", "pq-more pq-compact", t(panelCompact ? "Minimal" : "Detailed"));
   b.type = "button";
-  b.title = t("Show each window on one line");
-  b.setAttribute("aria-pressed", String(panelCompact));
+  b.title = t(panelCompact ? "Show the details of each window" : "Show each window on one line");
   b.onclick = () => {
     panelCompact = !panelCompact;
     keep("panelCompact", panelCompact);
@@ -88,11 +89,12 @@ function compactRow(w, q) {
     const fill = track.appendChild(el("i"));
     fill.style.width = quotaFill(w) + "%";
     elapsedMark(track, w);
-    const reset = at && !idle(w, q) ? (at <= Date.now() ? t("Reset time passed") : resetClock(at) + " · " + untilText(at)) : "";
+    markerMark(track, w);
+    const reset = at && !idle(w, q) ? (at <= Date.now() ? t("Reset time passed") : resetClock(at) + " · " + untilText(at)) : at ? "" : noResetText(w);
     cells.push(track, el("b", "pc-pct", quotaFill(w) + "%"), el("span", "pc-reset", reset));
   }
   const tip = winName(w) + " · " + quotaText(w)
-    + (w.resetsAt ? "\n" + resetTip(new Date(w.resetsAt)) + (new Date(w.resetsAt) > Date.now() ? " · " + untilText(new Date(w.resetsAt)) : "") : "")
+    + (w.resetsAt ? "\n" + resetTip(new Date(w.resetsAt)) + (new Date(w.resetsAt) > Date.now() ? " · " + untilText(new Date(w.resetsAt)) : "") : noResetText(w) && "\n" + noResetText(w))
     + (elapsedTip(w) && "\n" + elapsedTip(w))
     + (w.members ? "\n\n" + poolTip(w) : "");
   for (const c of cells) c.title = tip;
@@ -125,6 +127,13 @@ function compactCard(q, first) {
     const e = el("span", "pq-sub err pc-wide", quotaError(q.error, q));
     e.title = q.error;
     card.append(e);
+    // a plan's web sign-in: the words are its button (quotafix.js)
+    quotaFixAt(q, e);
+    return card;
+  }
+  // nothing told, or only windows left out (besideShown, page.js)
+  if (quotaSilent(q)) {
+    card.append(el("span", "pq-sub pc-wide", t("No allowance reported")));
     return card;
   }
   if (q.asOf) card.classList.add("stale");

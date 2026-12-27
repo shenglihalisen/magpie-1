@@ -1,15 +1,19 @@
 package gui
 
 import (
+	"crypto/rand"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yetone/magpie/internal/edit"
@@ -50,7 +54,7 @@ func wallpaperType(b []byte) (string, error) {
 // from it.
 func lookKey(s settings.Settings) string {
 	w := ""
-	if s.Wallpaper != 0 {
+	if s.Wallpaper != 0 && !s.WallpaperOff {
 		w = strconv.FormatInt(s.Wallpaper, 10)
 	}
 	return s.Accent + "," + w + s.Contrast
@@ -75,7 +79,7 @@ func lookCSS(s settings.Settings) string {
 	var b strings.Builder
 	if c, ok := parseHex(s.Accent); ok {
 		light := accentVars(c, false) + ";" + tintVars(c, lightSurfaces, false)
-		dark := accentVars(c, true) + ";" + tintVars(c, darkSurfaces, true) + ";" + popVar(c)
+		dark := accentVars(c, true) + ";" + tintVars(c, darkSurfaces, true) + ";" + popVar(c) + ";" + keptVars(darkKept)
 		fmt.Fprintf(&b, "html:not(.omarchy):root{%s}\n", light)
 		fmt.Fprintf(&b, "@media (prefers-color-scheme: dark){html:not(.omarchy):root:not([data-theme=\"light\"]){%s}}\n", dark)
 		fmt.Fprintf(&b, "html:not(.omarchy):root[data-theme=\"dark\"]{%s}\n", dark)
@@ -87,9 +91,15 @@ func lookCSS(s settings.Settings) string {
 		fmt.Fprintf(&b, "@media (prefers-color-scheme: dark){html:not(.omarchy):root:not([data-theme=\"light\"]) body.panel{%s}}\n", darkP)
 		fmt.Fprintf(&b, "html:not(.omarchy):root[data-theme=\"dark\"] body.panel{%s}\n", darkP)
 	}
-	if s.Wallpaper != 0 {
+	if s.Wallpaper != 0 && !s.WallpaperOff {
 		if fi, err := os.Stat(settings.WallpaperPath()); err == nil && fi.Mode().IsRegular() {
 			b.WriteString(wallCSS(s))
+			// the text inked again for the picture's own ends (wallink.go)
+			if tone, ok := wallToneFile(settings.WallpaperPath(), s.Wallpaper); ok {
+				if ink := wallInkCSS(s, tone); ink != "" {
+					b.WriteString(wallSupports + ink + "}\n")
+				}
+			}
 		}
 	}
 	// Increase contrast comes after the accent, in rules of the same
@@ -134,29 +144,137 @@ func wallShow(s settings.Settings) int {
 // colour, or the page would read through them as it scrolls under.
 // TestWallOverlaysStayOpaque finds every such rule in the stylesheets.
 var wallOpaque = []string{
-	".dragging", ".thumb", ".qt .qt-sub", ".led-spd thead th", ".heat-grid .wd", ".sess-menu .sc-top",
-	"#view-providers .pv-sel", ".mnhead", ".snip-wrap > .copy", ".cc-tip", ".mask-tip", ".action-confirm",
-	".update-hide", ".status.lift", ".ctx-spark .at", ".ctx-tile", ".lib-pickbar", ".lib-ag.profiles .cnt",
-	".msk-ctip", ".msk-hub", ".xq-divider span", ".xq-box", ".xq-bok", ".rt-gedit > .bar", ".rt-cx",
+	".dragging", ".thumb", ".led-spd thead th", ".heat-grid .wd", ".sess-menu .sc-top",
+	"#view-providers .pv-sel", "#view-groups .rt-gsel", ".mnhead", ".snip-wrap > .copy", ".cc-tip", ".mask-tip", ".action-confirm",
+	".update-hide", ".status.lift", ".ctx-spark .at", ".ctx-tile", ".lib-pickbar", ".lib-subbar", ".lib-ag.profiles .cnt",
+	".msk-ctip", ".msk-hub", ".rt-gedit > .bar", ".rt-cx",
+	".rt-gedit > .ehead.stuck",
 }
+
+// wallGlass are the masking demo's boxes (redact.css), drawn in --card over
+// the card it plays in: nothing scrolls under them, so they are glass, not
+// blocks of the card's whole colour (chen on Discord). What the last of
+// them says once the browser is signed in lies over the form it signed in
+// with, which demo.js fades out.
+var wallGlass = []string{".xq-box", ".xq-divider span", ".xq-bok"}
+
+// wallBars are the bars of wallOpaque that stay in sight while a page's rows
+// scroll under them. (.lib-subbar has its own glass.)
+const wallBars = ".rt-gedit>.bar,#view-groups .rt-gsel,#view-providers .pv-sel,.lib-pickbar"
 
 // wallCSS draws s's picture behind the window's pages: under a veil of
 // the theme's background (one colour, the top layer), and under the cards
 // too, which keep wallPane of their colour. The body's colour is still the
-// theme's, which Windows' title bar is painted from (tintTitleBar).
+// theme's, which Windows' title bar is painted from (tintTitleBar). The
+// page's ground is --ground, fixed to the window, so what hides what
+// scrolls under it (the Providers page's add bar, a stuck head's --frost)
+// paints the same picture under the same veil, not a band of the theme's
+// colour over it (Antony Starr on Discord); TestWallGroundsFollowThePicture
+// finds such a rule left on --bg.
 // Increase contrast keeps the cards whole and the veil at magpie's own at
 // least, as the system's Increase Contrast makes its panes opaque.
+const (
+	// Interactive rows/tiles over wallpaper that used opaque --pill/--pill-hover
+	// on hover: lift to frosted glass with a subtle inner border (chen on Discord).
+	wallHoverRows = ".pm-rrow:hover:not(:focus-visible),.pm-pop:hover:not(:focus-visible),.pm-act.ghost:hover:not(:disabled)," +
+		".sv-strip:hover,.sv-group:hover,.call:hover," +
+		".row.sess:hover,.led-rank .rk:hover,.chart .bar:hover,.sess-bar:hover,.sess-skill:hover,.sess-weeks .bar:hover," +
+		".ctx-row:hover,.ctx-sess-row:hover,.ctx-vi-head:hover," +
+		"button.row.lib-hubfolded:hover,button.row.lib-mcpsrv:hover,button.row.lib-mcpfailrow:hover,.lib-memstats .ms-tile:hover,.lib-pick:hover:not(.dim)," +
+		".msk-row:hover,.msk-vrow:hover:not(:focus-visible),.msk-facet:hover,.md-row:hover,.mo-node:not(:disabled):hover,.mr-shape.known:hover," +
+		".editor.importapps .approw:hover:not(.dim)"
+	// Interactive controls/tiles that carry their own box-shadow (grid dividers,
+	// button rings) or compact chrome: frosted glass background without replacing
+	// their box-shadow.
+	wallHoverControls = ".pm-prow:hover,.pm-act:not(.primary):not(.done):not(.go):hover:not(:disabled)," +
+		".pm-link:hover,.pm-like:not(:disabled):hover,.pm-share:not(.done):hover," +
+		".icon:hover,.text:not(.action):not(.danger):hover,.fold:hover,.field:hover:not(:disabled),.use:not(.add):hover," +
+		".ag-handle:hover,.ag-show:hover,.ag-acc:hover,.ag-up:hover,.ag-link:hover,.ag-quiet:not(.red):hover,.ag-models:hover," +
+		".kpi .kpi-pick:hover,.row.stat .us-more:hover,.subscription-head .us-more:hover,.sess-pick:hover,.sess-resume:hover," +
+		".quota-acct-fold:hover,.quota-refresh:hover,.acct-eye:hover,.copy:hover,.key-edit:hover," +
+		".lib-ag:not(.blocked):hover,.lib-calls:hover,.lib-health:hover," +
+		".rt-read:hover,.rt-ghist-v:hover,.rt-op:hover," +
+		".row.sm-sess .sm-speed:hover,.sess-nav:not(:disabled):hover,.sess-steps > summary:hover,.ctx-fold:hover,.uf-goal:not(.on):hover"
+)
+
 func wallCSS(s settings.Settings) string {
 	const body = "html:not(.omarchy) body:not(.panel)"
 	show := wallShow(s)
 	var b strings.Builder
 	b.WriteString(wallSupports)
-	fmt.Fprintf(&b, "%s{--wall-veil:%s;--wall-card:var(--card);--wall-card-2:var(--card-2);background:linear-gradient(var(--wall-veil),var(--wall-veil)),url(\"/api/appearance/wallpaper?v=%d\") center/cover no-repeat var(--bg)}\n", body, wallVeil(show), s.Wallpaper)
+	fmt.Fprintf(&b, "%s{--wall-veil:%s;--wall-card:var(--card);--wall-card-2:var(--card-2);--wall-hover:color-mix(in srgb,var(--wall-card) 48%%,color-mix(in srgb,var(--fg) 12%%,transparent));--wall-hover-ring:inset 0 0 0 1px color-mix(in srgb,var(--fg) 14%%,transparent);--wall-hover-blur:blur(14px) saturate(1.35);--ground:linear-gradient(var(--wall-veil),var(--wall-veil)),url(\"api/appearance/wallpaper?v=%d\") center/cover fixed no-repeat var(--bg);--frost:var(--ground);background:var(--ground)}\n", body, wallVeil(show), s.Wallpaper)
 	fmt.Fprintf(&b, "%s .sidebar{background:transparent}\n", body)
-	fmt.Fprintf(&b, "%[1]s .view{--card:color-mix(in srgb,var(--wall-card) %[2]d%%,transparent);--card-2:color-mix(in srgb,var(--wall-card-2) %[2]d%%,transparent)}\n", body, wallPane)
+	// the sidebar's Routing savings card (.sv-side) lets the picture through
+	// like the page's cards (chen on Discord), while the sidebar's own chrome
+	// (the active row pill, dragged row and the card's corner ×) keeps --card;
+	// jump/save highlights (--lit-bg, pm-lit/flash) use a translucent light
+	// green over the picture rather than opaque --green-soft (chen on Discord)
+	// .qt .qt-sub stays sticky over scrolling table cells without going solid
+	// black: --qt-sub-bg paints translucent --card over fixed --ground, so it
+	// hides cells underneath while matching .qt-wrap pixel for pixel (chen A12).
+	fmt.Fprintf(&b, "%[1]s :is(.view,.sidebar .sv-side){--card:color-mix(in srgb,var(--wall-card) %[2]d%%,transparent);--card-2:color-mix(in srgb,var(--wall-card-2) %[2]d%%,transparent);--qt-sub-bg:linear-gradient(var(--card),var(--card)),var(--ground);--lit-bg:color-mix(in srgb,var(--green) 24%%,transparent)}\n", body, wallPane)
+	// sidebar active pill over wallpaper: soft frosted glass instead of solid
+	// opaque dark/light block (chen on Discord)
+	fmt.Fprintf(&b, "%s.side-nav :is(#nav:not(.hl-on) button[data-view].on,#prefs.on,#nav>.nav-top-hl:not([hidden])){background:color-mix(in srgb,var(--wall-card) 48%%,color-mix(in srgb,var(--fg) 8%%,transparent));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--fg) 14%%,transparent),var(--seg-edge);backdrop-filter:blur(12px) saturate(1.3);-webkit-backdrop-filter:blur(12px) saturate(1.3)}\n", body)
+	// Add provider tile hover over wallpaper: frosted glass that keeps white
+	// provider names crisp without falling back to flat dark --pill (chen A16)
+	fmt.Fprintf(&b, "%s #addSheet .tile:hover:not(.on){background:color-mix(in srgb,var(--wall-card) 68%%,color-mix(in srgb,var(--fg) 12%%,transparent));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--fg) 14%%,transparent);backdrop-filter:blur(16px) saturate(1.3);-webkit-backdrop-filter:blur(16px) saturate(1.3)}\n", body)
+	// Hover surfaces over wallpaper: frosted glass instead of solid opaque
+	// --pill/--pill-hover blocks, leaving non-hovered surfaces as-is (chen on Discord)
+	fmt.Fprintf(&b, "%s.side-nav :is(#nav:not(.hl-on) button[data-view]:hover:not(.on),#prefs:hover:not(.on),.side-gw:hover,.sv-side:hover){background:var(--wall-hover);box-shadow:var(--wall-hover-ring);backdrop-filter:var(--wall-hover-blur);-webkit-backdrop-filter:var(--wall-hover-blur)}\n", body)
+	fmt.Fprintf(&b, "%s .view :is(%s){background:var(--wall-hover);box-shadow:var(--wall-hover-ring);backdrop-filter:var(--wall-hover-blur);-webkit-backdrop-filter:var(--wall-hover-blur)}\n", body, wallHoverRows)
+	fmt.Fprintf(&b, "%s .view :is(%s){background:var(--wall-hover);backdrop-filter:var(--wall-hover-blur);-webkit-backdrop-filter:var(--wall-hover-blur)}\n", body, wallHoverControls)
 	fmt.Fprintf(&b, "%s .view :is(%s){--card:var(--wall-card);--card-2:var(--wall-card-2)}\n", body, strings.Join(wallOpaque, ","))
+	// a bar held over the rows that scroll by (a routing group's title and
+	// its Save, the bars over picked rows): the card's whole colour was a
+	// block over the picture, black in the dark theme, so it is frosted glass
+	// (chen on Discord). The Linux app draws no backdrop-filter, and glass
+	// without one lets the rows read through it: there the card is laid over
+	// the picture itself, which hides them.
+	fmt.Fprintf(&b, "%s{--wall-bar:color-mix(in srgb,var(--wall-card) 56%%,transparent);--wall-bar-blur:blur(18px) saturate(1.35)}\n", body)
+	fmt.Fprintf(&b, "%[1]s.linux{--wall-bar:linear-gradient(color-mix(in srgb,var(--wall-card) %[2]d%%,transparent),color-mix(in srgb,var(--wall-card) %[2]d%%,transparent)),var(--ground);--wall-bar-blur:none}\n", body, wallPane)
+	fmt.Fprintf(&b, "%[1]s .view :is(%[2]s),%[1]s .view .rt-gedit>.ehead.stuck::before{background:var(--wall-bar);backdrop-filter:var(--wall-bar-blur);-webkit-backdrop-filter:var(--wall-bar-blur)}\n", body, wallBars)
+	// the masking demo's boxes. The label on its dashed line stays whole in
+	// the Linux app, which blurs nothing: the dashes would strike it through.
+	fmt.Fprintf(&b, "%[1]s{--wall-glass:color-mix(in srgb,var(--wall-card) 56%%,transparent)}\n%[1]s .view :is(%[2]s){background:var(--wall-glass);backdrop-filter:var(--wall-bar-blur);-webkit-backdrop-filter:var(--wall-bar-blur)}\n", body, strings.Join(wallGlass[:2], ","))
+	fmt.Fprintf(&b, "%[1]s .view %[2]s{background:none}\n%[1]s.linux .view .xq-divider span{background:var(--wall-card)}\n", body, wallGlass[2])
+	// a provider's row under the pointer a shade darker, as a routing group's
+	// is: a page's card is glass here, and nothing said which row it was on
+	// (chen on Discord)
+	fmt.Fprintf(&b, "%s .view:not(.pv-lifting) .row.provider:hover:not(.dragging){background:var(--card-2)}\n", body)
+	// the Gateway page's model picked for the snippets: glass, not a block of
+	// the accent over the picture (chen on Discord)
+	fmt.Fprintf(&b, "%s .view .row.model.selected{background:var(--wall-hover);box-shadow:var(--wall-hover-ring);backdrop-filter:var(--wall-hover-blur);-webkit-backdrop-filter:var(--wall-hover-blur)}\n", body)
+	// menus, a field's hint, the scroll capsule and the Library's save bar:
+	// frosted glass, not their near-solid ground, black over the picture in
+	// the dark theme (chen on Discord). What they draw in --pill inside is
+	// light ink instead. A dragged row, and what stays at a menu's edge while
+	// its list scrolls by, stay solid: a blur inside a blurred menu blurs
+	// nothing, and the rows read through. A menu with such an edge is less
+	// clear, so the edge is no black box in it. The Linux app blurs nothing at
+	// all, so its menus stay the card's colour (app.css).
+	fmt.Fprintf(&b, "%[1]s{--wall-pop:color-mix(in srgb,var(--wall-card) 64%%,transparent);--wall-ink:color-mix(in srgb,var(--fg) 10%%,transparent);--wall-ink-2:color-mix(in srgb,var(--fg) 17%%,transparent)}\n", body)
+	fmt.Fprintf(&b, "%[1]s:not(.linux) :is(.pop,.set-hint,.view-ends,.lib-savebar){--pop-bg:var(--wall-pop);--pill:var(--wall-ink);--pill-hover:var(--wall-ink-2)}\n%[1]s:not(.linux) .pop.sess-menu{background:var(--pop-bg)}\n%[1]s:not(.linux) .pop:has(.sc-top,.pm-go){--pop-bg:color-mix(in srgb,var(--wall-pop) 45%%,var(--wall-card))}\n", body)
+	fmt.Fprintf(&b, "%[1]s:not(.linux) .pop :is(.sc-top,.pm-item.pm-go){background:var(--wall-card)}\n%[1]s:not(.linux) .pop .pm-item.pm-go:is(:hover,:focus){background:linear-gradient(var(--pill),var(--pill)),var(--wall-card)}\n%[1]s:not(.linux) .pop .am-or.dragging{background:var(--wall-card)}\n", body)
+	// the arrow of the models' menu is its outer half: laid over the menu, two
+	// layers of glass drew the whole square
+	fmt.Fprintf(&b, "%[1]s .pop.am-pop::before{clip-path:polygon(-1px -1px,88%% -1px,-1px 88%%)}\n%[1]s .pop.am-pop.up::before{clip-path:polygon(calc(100%% + 1px) 12%%,calc(100%% + 1px) calc(100%% + 1px),12%% calc(100%% + 1px))}\n", body)
+	// what a page draws while it loads: the same glass, not grey blocks; the
+	// group market's are large enough to need the blur (chen on Discord)
+	fmt.Fprintf(&b, "%[1]s{--wall-skel:color-mix(in srgb,var(--wall-card) 34%%,var(--wall-ink));--wall-skel-hi:color-mix(in srgb,var(--wall-card) 34%%,var(--wall-ink-2))}\n%[1]s .view{--skel:var(--wall-skel);--skel-hi:var(--wall-skel-hi)}\n", body)
+	// the Library's light runs over one ground of theirs, not over two layers
+	fmt.Fprintf(&b, "%[1]s .view .lib-skel .skeleton{background-image:linear-gradient(90deg,transparent 25%%,var(--skel-hi) 45%%,transparent 65%%)}\n", body)
+	fmt.Fprintf(&b, "%[1]s .view .rt-gal-skflow .skeleton{backdrop-filter:var(--wall-hover-blur);-webkit-backdrop-filter:var(--wall-hover-blur)}\n", body)
+	// the Routing stage's idle wires (routing.css .rt-wires path) in the dark
+	// theme: --line is a dark grey drawn for an opaque card, near black over
+	// the picture seen through the cards, so they are drawn in light ink
+	// instead (chen on Discord). Wires in flight (.live, .lit) keep their
+	// agent's colour; the light theme keeps --line.
+	const wire = "--rt-wire:color-mix(in srgb,var(--fg) 55%,transparent)"
+	fmt.Fprintf(&b, "@media (prefers-color-scheme: dark){html:not(.omarchy):root:not([data-theme=\"light\"]) body:not(.panel) .rt-wires{%s}}\n", wire)
+	fmt.Fprintf(&b, "html:not(.omarchy):root[data-theme=\"dark\"] body:not(.panel) .rt-wires{%s}\n", wire)
 	if s.Contrast != settings.ContrastNormal {
-		more := fmt.Sprintf("%[1]s{--wall-veil:%[2]s}\n%[1]s .view{--card:var(--wall-card);--card-2:var(--wall-card-2)}\n", body, wallVeil(min(show, settings.WallpaperShowSelf)))
+		more := fmt.Sprintf("%[1]s{--wall-veil:%[2]s;--wall-hover:var(--pill);--wall-hover-ring:none;--wall-hover-blur:none;--wall-pop:var(--pop-bg);--wall-ink:var(--pill);--wall-ink-2:var(--pill-hover);--wall-skel:var(--pill);--wall-skel-hi:var(--pill-hover)}\n%[1]s,%[1]s.linux{--wall-bar:var(--wall-card);--wall-bar-blur:none;--wall-glass:var(--wall-card)}\n%[1]s :is(.view,.sidebar .sv-side){--card:var(--wall-card);--card-2:var(--wall-card-2);--lit-bg:var(--green-soft)}\n%[1]s.side-nav :is(#nav:not(.hl-on) button[data-view].on,#prefs.on,#nav>.nav-top-hl:not([hidden])){background:var(--wall-card);box-shadow:var(--seg-edge);backdrop-filter:none;-webkit-backdrop-filter:none}\n%[1]s #addSheet .tile:hover:not(.on){background:var(--pill);box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none}\n%[1]s .view .row.model.selected{background:var(--sel)}\n", body, wallVeil(min(show, settings.WallpaperShowSelf)))
 		if s.Contrast == "" {
 			more = "@media (prefers-contrast: more){\n" + more + "}\n"
 		}
@@ -296,6 +414,15 @@ type surface struct {
 var (
 	lightSurfaces = []surface{{"--bg", lightBg}, {"--card-2", rgb{0xf9, 0xf9, 0xfb}}, {"--pill", rgb{0xf1, 0xf1, 0xf4}}, {"--pill-hover", lightPick}, {"--seg-track", rgb{0xe6, 0xe6, 0xeb}}, {"--line", rgb{0xe3, 0xe3, 0xe8}}, {"--line-2", rgb{0xec, 0xec, 0xf0}}}
 	darkSurfaces  = []surface{{"--bg", darkBg}, {"--card", darkCard}, {"--card-2", rgb{0x1f, 0x1f, 0x23}}, {"--pill", rgb{0x2d, 0x2d, 0x33}}, {"--pill-hover", rgb{0x36, 0x36, 0x3d}}, {"--line", rgb{0x33, 0x33, 0x39}}, {"--line-2", rgb{0x2c, 0x2c, 0x32}}}
+	// darkKept are the tokens the light rule tints that the dark theme
+	// draws translucent, so they take the tinted page's hue as they are:
+	// the dark rules set them back to app.css's own. The light rule is on
+	// :root in both themes, and a token it sets that the dark rules don't
+	// is the light one's in the dark theme too (CNYellowMaster on X: with
+	// an accent picked, Sessions' agent tabs sat on a pale grey strip in
+	// the dark theme). TestDarkRulesSetEveryLightToken holds the two lists
+	// together.
+	darkKept = []kept{{"--seg-track", "rgba(255, 255, 255, .035)"}}
 	// --pop-bg, a menu's ground, is translucent: rgba(38, 38, 43, .96)
 	darkPop            = rgb{38, 38, 43}
 	lightPanelSurfaces = []surface{{"--bg", rgb{0xf2, 0xf2, 0xf5}}, {"--card-2", rgb{0xf8, 0xf8, 0xfa}}, {"--pill-hover", rgb{0xf4, 0xf4, 0xf7}}, {"--skel", rgb{0xee, 0xee, 0xf2}}, {"--skel-hi", rgb{0xe2, 0xe2, 0xe8}}}
@@ -414,15 +541,40 @@ func tintVars(c rgb, surfaces []surface, dark bool) string {
 	return strings.Join(parts, ";")
 }
 
+// kept is a token a theme's rule sets as app.css draws it, untinted.
+type kept struct{ name, value string }
+
+// keptVars are ks as app.css draws them.
+func keptVars(ks []kept) string {
+	parts := make([]string, 0, len(ks))
+	for _, k := range ks {
+		parts = append(parts, k.name+":"+k.value)
+	}
+	return strings.Join(parts, ";")
+}
+
 // popVar is the dark theme's menu ground, tinted as its other grounds are.
 func popVar(c rgb) string {
 	p := ground(darkPop, c, true)
 	return fmt.Sprintf("--pop-bg:rgba(%d,%d,%d,.96)", int(math.Round(p[0])), int(math.Round(p[1])), int(math.Round(p[2])))
 }
 
+var wallpaperMu sync.Mutex
+
+// wallpaperExts are the file extensions read when picking a random picture
+// from WallpaperDir. Every candidate is still content-sniffed before it is
+// taken, so non-image files (including disguised ones) are always ignored.
+var wallpaperExts = map[string]bool{
+	".png":  true,
+	".jpg":  true,
+	".jpeg": true,
+	".gif":  true,
+	".webp": true,
+}
+
 // appearanceRoutes serve the look's stylesheet and the wallpaper, and take
-// a picture chosen or removed.
-func appearanceRoutes(mux *http.ServeMux) {
+// a picture or local folder chosen or removed.
+func appearanceRoutes(mux *http.ServeMux, w Windows) {
 	mux.HandleFunc("GET /api/appearance/css", func(rw http.ResponseWriter, r *http.Request) {
 		s := settings.Load()
 		writeJSON(rw, map[string]any{"css": lookCSS(s), "key": lookKey(s), "mark": markOf(s)})
@@ -444,20 +596,61 @@ func appearanceRoutes(mux *http.ServeMux) {
 		rw.Write(b)
 	})
 	// the picture comes as base64 in JSON, as the app's web view drops a
-	// File sent as the body; {"remove": true} takes it away, and
-	// {"show": 24} sets how much of it shows (WallpaperShow)
+	// File sent as the body; {"remove": true} takes it away,
+	// {"off": true/false} hides or restores it while keeping the picture
+	// and folder, {"show": 24} sets how much of it shows (WallpaperShow),
+	// {"chooseFolder": true} opens the system picker for a local folder, and
+	// {"dir": "/path"} sets a local folder directly (used by web/Docker).
 	mux.HandleFunc("POST /api/appearance/wallpaper", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
-			Data   []byte `json:"data"`
-			Remove bool   `json:"remove"`
-			Show   *int   `json:"show"`
+			Data         []byte `json:"data"`
+			Remove       bool   `json:"remove"`
+			Off          *bool  `json:"off"`
+			Show         *int   `json:"show"`
+			Dir          string `json:"dir"`
+			ChooseFolder bool   `json:"chooseFolder"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, maxWallpaper*4/3+64<<10)).Decode(&in); err != nil {
 			fail(rw, fmt.Errorf("a background image is a PNG, JPEG, GIF or WebP picture of %d MB at most", maxWallpaper>>20))
 			return
 		}
+		if in.Off != nil {
+			if err := setWallpaperOff(*in.Off); err != nil {
+				fail(rw, err)
+				return
+			}
+			writeJSON(rw, settingsState())
+			return
+		}
 		if in.Show != nil {
 			if err := setWallpaperShow(*in.Show); err != nil {
+				fail(rw, err)
+				return
+			}
+			writeJSON(rw, settingsState())
+			return
+		}
+		if in.ChooseFolder {
+			if w == nil {
+				fail(rw, errors.New("in the browser magpie can't show a folder picker: type the folder's path"))
+				return
+			}
+			dir, err := w.ChooseFolder("Choose a background image folder")
+			if err != nil {
+				fail(rw, err)
+				return
+			}
+			if dir != "" {
+				if err := setWallpaperDir(dir); err != nil {
+					fail(rw, err)
+					return
+				}
+			}
+			writeJSON(rw, settingsState())
+			return
+		}
+		if in.Dir != "" {
+			if err := setWallpaperDir(in.Dir); err != nil {
 				fail(rw, err)
 				return
 			}
@@ -470,6 +663,23 @@ func appearanceRoutes(mux *http.ServeMux) {
 		}
 		writeJSON(rw, settingsState())
 	})
+	wallpaperDirRoutes(mux, w)
+}
+
+// setWallpaperOff hides or re-enables the saved background image while keeping
+// the image file, WallpaperDir, and WallpaperShow intact (chen on Discord).
+func setWallpaperOff(off bool) error {
+	wallpaperMu.Lock()
+	defer wallpaperMu.Unlock()
+	s, err := settings.LoadChecked()
+	if err != nil {
+		return err
+	}
+	if s.Wallpaper == 0 {
+		return nil
+	}
+	s.WallpaperOff = off
+	return settings.Save(s)
 }
 
 // setWallpaperShow saves how much of the picture shows, in percent;
@@ -478,6 +688,8 @@ func setWallpaperShow(show int) error {
 	if show < settings.WallpaperShowMin || show > settings.WallpaperShowMax {
 		return fmt.Errorf("how much the background image shows is %d%% to %d%%, not %d%%", settings.WallpaperShowMin, settings.WallpaperShowMax, show)
 	}
+	wallpaperMu.Lock()
+	defer wallpaperMu.Unlock()
 	s, err := settings.LoadChecked()
 	if err != nil {
 		return err
@@ -496,12 +708,17 @@ func setWallpaper(b []byte, remove bool) error {
 			return err
 		}
 	}
+	wallpaperMu.Lock()
+	defer wallpaperMu.Unlock()
 	s, err := settings.LoadChecked()
 	if err != nil {
 		return err
 	}
 	if remove {
 		s.Wallpaper = 0
+		s.WallpaperDir = ""
+		s.WallpaperFile = ""
+		s.WallpaperOff = false
 		if err := settings.Save(s); err != nil {
 			return err
 		}
@@ -516,7 +733,116 @@ func setWallpaper(b []byte, remove bool) error {
 	if err := edit.WriteAtomic(settings.WallpaperPath(), b); err != nil {
 		return err
 	}
+	// a single chosen image replaces any folder source and turns display back on
+	s.WallpaperDir = ""
+	s.WallpaperFile = ""
+	s.WallpaperOff = false
 	// a new stamp, so the page asks for the new picture, not its cached one
 	s.Wallpaper = max(time.Now().UnixMilli(), s.Wallpaper+1)
 	return settings.Save(s)
+}
+
+func expandWallpaperDir(raw string) (string, error) {
+	dir := strings.TrimSpace(raw)
+	if dir == "" {
+		return "", errors.New("enter a folder path")
+	}
+	if dir == "~" || strings.HasPrefix(dir, "~/") || strings.HasPrefix(dir, `~\`) {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return "", errors.New("cannot resolve home folder")
+		}
+		if dir == "~" {
+			dir = home
+		} else {
+			dir = filepath.Join(home, dir[2:])
+		}
+	}
+	return filepath.Clean(dir), nil
+}
+
+// readRandomWallpaper picks a valid image from names in dir at random,
+// avoiding avoid when more than one image is available.
+func readRandomWallpaper(dir string, names []string, avoid string) (string, []byte, error) {
+	cands := make([]string, 0, len(names))
+	for _, n := range names {
+		if len(names) > 1 && avoid != "" && n == avoid {
+			continue
+		}
+		cands = append(cands, n)
+	}
+	if len(cands) == 0 {
+		cands = append(cands, names...)
+	}
+	for len(cands) > 0 {
+		idx := 0
+		if len(cands) > 1 {
+			n, err := rand.Int(rand.Reader, big.NewInt(int64(len(cands))))
+			if err == nil {
+				idx = int(n.Int64())
+			}
+		}
+		picked := cands[idx]
+		cands[idx] = cands[len(cands)-1]
+		cands = cands[:len(cands)-1]
+
+		b, err := readWallpaperFile(dir, picked)
+		if err != nil {
+			continue
+		}
+		return picked, b, nil
+	}
+	return "", nil, errors.New("no PNG, JPEG, GIF or WebP images found in that folder")
+}
+
+// setWallpaperDir validates raw as a folder containing supported images,
+// immediately picks one as the background (pickWallpaper), and saves the
+// folder so future opens pick a new image from it.
+func setWallpaperDir(raw string) error {
+	dir, err := expandWallpaperDir(raw)
+	if err != nil {
+		return err
+	}
+	names, err := wallpaperDirImages(dir)
+	if err != nil {
+		return err
+	}
+	wallpaperMu.Lock()
+	defer wallpaperMu.Unlock()
+	s, err := settings.LoadChecked()
+	if err != nil {
+		return err
+	}
+	last := ""
+	if s.WallpaperDir == dir {
+		last = s.WallpaperFile
+	}
+	picked, b, err := pickWallpaper(s.WallpaperOrder, dir, names, last)
+	if err != nil {
+		return err
+	}
+	s.WallpaperDir = dir
+	s.WallpaperOff = false
+	return wearWallpaper(s, picked, b)
+}
+
+// rotateWallpaperDir picks the next image from WallpaperDir when configured,
+// leaving any previous cached wallpaper untouched if the folder is missing or
+// currently empty.
+func rotateWallpaperDir() {
+	wallpaperMu.Lock()
+	defer wallpaperMu.Unlock()
+	s, err := settings.LoadChecked()
+	if err != nil || s.WallpaperDir == "" || s.WallpaperOff {
+		return
+	}
+	names, err := wallpaperDirImages(s.WallpaperDir)
+	if err != nil {
+		return
+	}
+	picked, b, err := pickWallpaper(s.WallpaperOrder, s.WallpaperDir, names, s.WallpaperFile)
+	if err != nil {
+		return
+	}
+	_ = wearWallpaper(s, picked, b)
 }

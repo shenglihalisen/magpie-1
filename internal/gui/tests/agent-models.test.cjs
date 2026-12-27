@@ -100,7 +100,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(await hidden(), w.entry);
       assert.deepEqual(await chips(), ["Routing groups 1", "OpenAI 6", "OpenRouter 1"].map((c) => lang === "zh" ? c.replace("Routing groups", "路由组") : c));
       // the line under the name counts them too
-      assert.match(await row.locator(".who .ag-st-t").innerText(), /^(Connected|已接入) · (8 models|.* 里有 8 个模型)/);
+      assert.match(await row.locator(".who .ag-st-t").innerText(), /^(8 models|.* 里有 8 个模型)/);
 
       const scroll = () => page.evaluate(() => [scrollY, document.scrollingElement.scrollTop, $("#view-agents").scrollTop]);
       const was = await scroll();
@@ -145,8 +145,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       // a search opens a folded group to what it finds
       const q = pop.locator(".am-search input");
-      await q.fill("router model 7");
-      assert.equal(await pop.locator(".am-mr").count(), 1);
+      // each word found, in any order (#9274): Router Model 17 has a 7 too
+      for (const w of ["router model 7", "7 router model"]) {
+        await q.fill(w);
+        assert.deepEqual(await pop.locator(".am-mr .n").allInnerTexts(), ["Router Model 7", "Router Model 17"]);
+      }
       await q.fill("");
 
       // "Shown": only those shown, one turned off there stays till it changes

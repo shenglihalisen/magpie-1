@@ -456,7 +456,9 @@ function renderHTTPS(s, asked) {
   const wanted = s && (s.lan || s.onNetwork || s.https || (view === "settings" && !$("#setPage-network")?.hidden));
   if (!asked && wanted && !httpsAsking && (!httpsState || !httpsState.on !== !s.https)) {
     httpsAsking = true;
-    api("settings/https").then((h) => { httpsState = h; }, () => {}).finally(() => { httpsAsking = false; renderHTTPS(prefs, true); });
+    const p = api("settings/https").then((h) => { httpsState = h; }, () => {}).finally(() => { httpsAsking = false; renderHTTPS(prefs, true); });
+    // Network opened first shows with its HTTPS rows (setHold in app.js)
+    if (setTab === "network") setHold(p);
   }
   const h = httpsState;
   if (!s || !h) return void box.replaceChildren();
@@ -534,7 +536,9 @@ function renderHTTPS(s, asked) {
     const sub = el("div", "sub wraps", t("Trust it once on each computer that calls magpie · SHA-256 {fp}", { fp: h.ca }));
     row("https-ca", t("magpie’s CA"), sub, save);
     // the address picked under Share on local network, else the first
-    const at = (h.caURLs || []).find((u) => u.startsWith(lanSelectedURL + "/")) || h.caURLs?.[0];
+    // (the page's own address, another computer's browser's, serves it too)
+    const at = (h.caURLs || []).find((u) => u.startsWith(lanSelectedURL + "/")) ||
+      (lanSelectedURL && lanSelectedURL === pageAt([]) && h.caURLs?.[0] ? lanSelectedURL + new URL(h.caURLs[0]).pathname : h.caURLs?.[0]);
     const steps = [
       at && [t("Download"), "curl -kO " + at],
       ["macOS", "sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain magpie-ca.crt"],
@@ -556,9 +560,10 @@ try { lanWant = localStorage.getItem("magpie.lanAddress") || ""; } catch {}
 // lanShown: the addresses the gateway is offered at beyond this computer,
 // those of them for other containers on this host, and a line on them
 // when magpie runs in a container, for Settings, Gateway, Connect, the
-// sidebar and the key page alike. In a container magpie finds only its
-// own addresses; the page opened over the network was reached at the
-// host's, so the gateway is offered there, on its port. Other containers
+// sidebar and the key page alike. On a page another computer opened, the
+// address its browser reaches the gateway at (pageAt) comes first, as
+// here. In a container magpie finds only its own addresses, and the page
+// was reached at the host's, so it is offered there. Other containers
 // on the host reach it at the host's Docker bridge address, the
 // container's default route (jiezhengj on Discord: other containers on a
 // NAS needed http://172.17.0.1:3425), which follows, said to be theirs.
@@ -569,29 +574,60 @@ try { lanWant = localStorage.getItem("magpie.lanAddress") || ""; } catch {}
 // there: the line says how to get it there (mtoolstec on X wanted
 // http://192.168.0.100:3425/v1 and was offered the domain and the
 // container bridge's 172.28.3.65).
-function lanShown(urls, container, bridge, lazy = {}) {
+function lanShown(urls, container, bridge, lazy = {}, shared = urls.length > 0 || !!bridge) {
   if (lazy.url && !lazy.box) {
     const port = lazyPort();
     return { urls, others: [], head: t("LazyCat"),
       sub: t("Only devices with the LazyCat client reach this address. For other devices to use the box’s LAN IP on port {port}, forward port {port} to Magpie in LazyCat’s LAN port forwarding app", { port }) };
   }
   const others = bridge ? [bridge] : [];
-  if (!container) return { urls: [...urls, ...others.filter((u) => !urls.includes(u))], others, sub: "" };
-  const host = location.hostname, at = urls[0] || bridge ? new URL(urls[0] || bridge) : null;
-  if (web && host && at?.port && !/^(localhost|127\.|\[::1\]$)/.test(host))
-    return { urls: [at.protocol + "//" + host + ":" + at.port, ...others], others, // an IPv6 hostname comes bracketed
-      sub: others.length ? t("Other devices use the host’s address this page was opened at, and other containers on this host the host’s Docker bridge address, both on the gateway’s port; MAGPIE_PUBLIC_URL sets another")
-        : t("Where this page was opened, on the gateway’s port; MAGPIE_PUBLIC_URL sets another") };
+  // shared (an address to offer, or shared with no network address listed:
+  // the page's port still hands client routes to the gateway via onePort),
+  // the page's own reaches the gateway too (#10974)
+  const here = shared && pageAt(urls);
+  if (!container) {
+    const near = here ? [here, ...urls.filter((u) => u !== here)] : urls;
+    return { urls: [...near, ...others.filter((u) => !near.includes(u))], others, sub: "", here };
+  }
+  if (here) return { urls: [here, ...others], others, here,
+    sub: others.length ? t("Other devices use the address this page was opened at, and other containers on this host the host’s Docker bridge address, on the gateway’s port; MAGPIE_PUBLIC_URL sets another")
+      : t("Where this page was opened; MAGPIE_PUBLIC_URL sets another") };
   if (others.length) return { urls: others, others,
     sub: t("Other containers on this host use the host’s Docker bridge address, on the gateway’s port; other devices use the host’s own, which MAGPIE_PUBLIC_URL puts here") };
   return { urls, others, sub: t("The container’s own addresses, which other devices can’t reach: set MAGPIE_PUBLIC_URL to the host’s") };
+}
+// pageAt: where this page's browser reaches the gateway, when another
+// computer opened it (remotePage): the address of urls (the gateway's own)
+// at the page's host, else the page's own address, whose port hands the
+// gateway's routes to it (onePort). Behind NAT, a proxy or a container's
+// published ports (KaCli on Discord) the page's own is the one known to
+// reach magpie, where this computer's 127.0.0.1 or a container's 172.17…
+// reaches nothing. "" on this computer.
+function pageAt(urls) {
+  if (!remotePage) return "";
+  const host = (u) => { try { return new URL(u).hostname; } catch { return ""; } };
+  return urls.find((u) => host(u) === location.hostname) || location.origin + location.pathname.replace(/\/[^/]*$/, "");
+}
+// gwShown: the gateway's address a page shows for clients to use:
+// MAGPIE_PUBLIC_URL to other machines' browsers, else the one this
+// page's browser reaches it at (pageAt), else this computer's
+function gwShown(g) {
+  return web && g.publicURL || gwLAN(g).here || g.url;
+}
+// setGw: Settings' read (/api/settings) as the gateway's (providers')
+function setGw(s) {
+  return { ...s, url: s.gateway, container: s.lanContainer, containerHost: s.lanContainerHost, lazyCat: s.lanLazyCat, lazyCatBox: s.lanLazyCatBox };
+}
+// setGwShown: gwShown for Settings' read, About's Gateway URL
+function setGwShown(s) {
+  return gwShown(setGw(s));
 }
 // gwLAN: lanShown for the gateway's read (providers', or boot.js's line),
 // which says whether its addresses are a container's and where other
 // containers reach it
 function gwLAN(g) {
   return lanShown(g?.lan && g.lanURLs || [], !!g?.container, g?.lan && g.containerHost || "",
-    { url: g?.lazyCat || "", box: !!g?.lazyCatBox });
+    { url: g?.lazyCat || "", box: !!g?.lazyCatBox }, !!g?.lan);
 }
 // lazyPort: the gateway's port, for the LazyCat line: its listen address'
 // (bootPrefs or Settings' gateway), 3425 when it names none
@@ -608,6 +644,7 @@ function lazyPort() {
 // 172.17.0.1 "Local network", while the list above it said otherwise.
 function addrWho(g, u, others = []) {
   if (u === g.url) return t("This computer");
+  if (u && u === pageAt([])) return t("Where this page was opened");
   if (others.includes(u)) return t("Other containers on this host");
   if (u && u === g.lazyCat) return t("LazyCat client");
   if ((g.lanPublic || []).includes(u) || u === g.publicURL && g.publicKind === "internet") return t("On the internet");
@@ -640,7 +677,7 @@ function sideLAN(g) {
 // how it is named (addrWho); none while magpie isn't shared (xzhih on X:
 // Settings' MCP server addresses said 127.0.0.1 on a server)
 function mcpFar(s) {
-  const g = { ...s, url: s.gateway, container: s.lanContainer, containerHost: s.lanContainerHost, lazyCat: s.lanLazyCat, lazyCatBox: s.lanLazyCatBox };
+  const g = setGw(s);
   const url = s.lan ? sideLAN(g) : web && s.publicURL;
   return url && { url, who: addrWho(g, url, gwLAN(g).others) };
 }
@@ -673,7 +710,7 @@ function mcpRows(s, box) {
     r.id = id;
     box.append(r);
   };
-  mcpRow("visionMcpRow", "/mcp/magpie/vision", t("Image recognition MCP server"), t("Agents can add image recognition as an MCP server (Streamable HTTP) with one analyze_image tool, which reads an image with the Image recognition model from a file path, a URL or a data URL. From another computer, send a gateway key as Authorization: Bearer <key> and the image as a URL or data URL."));
+  mcpRow("visionMcpRow", "/mcp/magpie/vision", t("Image recognition MCP server"), t("Agents can add image recognition as an MCP server (Streamable HTTP). Its analyze_image tool reads an image with the Image recognition model from a file path, a URL or a data URL; read_video gives an agent on this computer a video file as frames and sound. From another computer, send a gateway key as Authorization: Bearer <key> and the image as a URL or data URL."));
   mcpRow("imageMcpRow", "/mcp/magpie/image", t("Image generation MCP server"), t("Agents can add image generation as an MCP server (Streamable HTTP) with generate_image, generate_video and generation_result tools, which draw with the Image generation model. An image comes back in the answer and at a URL kept for an hour, a video at a URL; nothing is saved in the agent's project. From another computer, send a gateway key as Authorization: Bearer <key>."));
 }
 // the line was drawn from boot.js before this script came
@@ -706,7 +743,59 @@ window.sideGwMoved = (gw) => {
   if (e?.got) providersEarly = null;
   sideGwRead();
 };
+// renderTunnels: Network and sharing › Advanced › Answer tunnels on this
+// computer (ZhenZhi on Discord: a cloud agent through a Cloudflare
+// Tunnel). On, a tunnel or proxy here (cloudflared, Tailscale Funnel) is
+// answered with a gateway key while sharing is off; the gateway stays on
+// loopback. Sharing on, or MAGPIE_ADDR on the network, answers tunnels
+// already, so the row isn't drawn then. Its own row in Advanced's list,
+// beside the name's (instancename.js).
+function renderTunnels(s) {
+  const list = $("#netMoreList");
+  if (!list) return;
+  const was = list.querySelector(".tunnels-row");
+  if (s.lan || s.onNetwork) { was?.remove(); return; }
+  const r = el("div", "row pref tunnels-row");
+  const who = el("div", "who");
+  who.append(el("div", "name", t("Answer tunnels on this computer (gateway key required)")));
+  const val = el("div", "val");
+  val.append(segs([["off", t("Off")], ["on", t("On")]], s.tunnels ? "on" : "off", (v) =>
+    writingPrefs(api("settings/tunnels", { on: v === "on" })).then((ns) => { prefs = ns; renderSettings(); })
+      .catch((e) => { status(t(e.message), "err"); renderSettings(); })));
+  r.append(who, val);
+  if (was) was.replaceWith(r);
+  else list.append(r);
+  if (s.tunnels) $("#netMore").open = true;
+}
+
+// renderKeyHere: Network and sharing › Advanced › Require a key on this
+// computer (mrchi110108 on X). On, the gateway on loopback answers only the
+// key magpie made for this computer, which it writes into every agent it
+// connected, or a gateway key. Its own row in Advanced's list, after the
+// tunnels'.
+function renderKeyHere(s) {
+  const list = $("#netMoreList");
+  if (!list) return;
+  const was = list.querySelector(".keyhere-row");
+  const r = el("div", "row pref keyhere-row");
+  const who = el("div", "who");
+  who.append(el("div", "name", t("Require a key on this computer")));
+  const val = el("div", "val");
+  val.append(segs([["off", t("Off")], ["on", t("On")]], s.localKey ? "on" : "off", (v) =>
+    writingPrefs(api("settings/localkey", { on: v === "on" })).then((ns) => {
+      prefs = ns;
+      renderSettings();
+      if (ns.rekeyed) status(ns.rekeyed, "err");
+    }).catch((e) => { status(t(e.message), "err"); renderSettings(); })));
+  r.append(who, val);
+  was?.remove();
+  list.append(r);
+  if (s.localKey) $("#netMore").open = true;
+}
+
 function renderLAN(s) {
+  renderTunnels(s);
+  renderKeyHere(s);
   const box = $("#lanList");
   box.replaceChildren();
   const row = (name, sub, value, ...tools) => {
@@ -743,8 +832,8 @@ function renderLAN(s) {
   row(t("Share on local network"), t("Agents on other computers on this network, or through a tunnel to this one such as Cloudflare Tunnel, can use magpie’s models with a gateway key from Gateway"), "",
     segs([["off", t("Off")], ["on", t("On")]], s.lan ? "on" : "off", (v) => set({ on: v === "on" })));
   if (!s.lan) return;
-  const { urls, others, sub, head } = lanShown(s.lanURLs || [], s.lanContainer, s.lanContainerHost,
-    { url: s.lanLazyCat || "", box: !!s.lanLazyCatBox });
+  const { urls, others, sub, head, here } = lanShown(s.lanURLs || [], s.lanContainer, s.lanContainerHost,
+    { url: s.lanLazyCat || "", box: !!s.lanLazyCatBox }, true);
   if (!urls.length) row(t("Address"), t("This computer has no local network address right now"), "");
   else {
     lanSelectedURL = urls.includes(lanWant) ? lanWant : urls[0];
@@ -761,7 +850,7 @@ function renderLAN(s) {
         e.stopPropagation();
         if (address.classList.contains("open")) return closeProtoMenu();
         const suffix = lanProtocol === "openai" ? "/v1" : "";
-        openProtoMenu(address, urls.map((u) => ({ v: u, name: u + suffix, note: far.has(u) ? t("On the internet") : others.includes(u) ? t("Other containers on this host") : u === s.lanLazyCat ? t("LazyCat client") : "" })), lanSelectedURL,
+        openProtoMenu(address, urls.map((u) => ({ v: u, name: u + suffix, note: far.has(u) ? t("On the internet") : others.includes(u) ? t("Other containers on this host") : u === s.lanLazyCat ? t("LazyCat client") : u === here ? t("Where this page was opened") : "" })), lanSelectedURL,
           (v) => { lanSelectedURL = lanWant = v; keepPick("magpie.lanAddress", v); update(); renderSideGw(); }, "Address", "lan-address-menu");
       };
     }

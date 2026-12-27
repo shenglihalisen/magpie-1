@@ -48,6 +48,13 @@ credentials are not forwarded to the hook. Query extraction keeps original model
 input intact while excluding client environment/instruction notices from recall.
 Empty identity fields must not be interpreted as authenticated user identity.
 
+`cwd` and `query` come with the facts the gateway reads of a request for
+itself (`hookSaid`), which are read on from the conversation's last request
+(`facts_past.go`, [gateway sessions](gateway-sessions.md)), so a hook costs no
+parse of the whole conversation (`TestHookSaidReadsLittle`). Words of the user
+longer than 16 KB (`factsAsked`) aren't kept with the facts; that request is
+parsed for them.
+
 `caller` is `{agent, name, via}`, the agent the request came from through
 any magpies that passed it on: the JS middleware's `ctx.caller` and
 `chat.headers`' `input.caller`, from one function (`pluginCaller` in
@@ -104,16 +111,21 @@ key's secret.
 
 The `gatewayTimeoutMs` option is an integer from 100 to 30000 ms (default
 1000 ms); a value outside the range is clamped to the nearer bound, and one that
-isn't an integer gets the default. The request hook chain's budget is the hooks'
+isn't an integer gets the default. Until the user saves one, the package's own
+`magpie.options.gatewayTimeoutMs` applies, the value its options editor shows
+(plugins#2864: Hindsight declared 5000 and was cut at 1000). The request hook chain's budget is the hooks'
 timeouts summed within two to ten seconds, or the longest hook's own timeout when
 that is longer, so a slow deep recall configured for 15 seconds gets them (#5890,
 plugins#926). Starting the host, including waiting for one already starting
-during provider discovery, is bounded to eleven seconds; the whole run (startup
-and the request RPC) to the budget plus one second, never under eleven seconds
-(`gatewayWait` in `gateway.go`, which mirrors host.js's `gatewayTimeout` and
-`gatewayBudget`). With every hook at 10000 ms or less both are the one
-eleven-second limit they always were. The first request waits within that budget
-rather than skipping its hook because startup holds the host lock. Client cancellation aborts the wait
+during provider discovery, is bounded to eleven seconds; the request RPC, from
+when the host has started, to the budget plus one second, never under eleven
+seconds (`gatewayWait` in `gateway.go`, which mirrors host.js's `gatewayTimeout`
+and `gatewayBudget`). The host's chain counts its budget from when it has the
+request, so the RPC's wait starts there too: when it counted the start as well,
+a first request after a slow start lost every hook's change, the ones done in
+time included (#7379). `GatewaySignIn` waits the same way. The first request
+waits for the start rather than skipping its hook because startup holds the
+host lock. Client cancellation aborts the wait
 and request-hook I/O. Hooks run in
 plugin order. Failure keeps the last accepted request; diagnostics contain fixed
 outcome codes and byte counts rather than private content.
@@ -150,7 +162,7 @@ behind the gateway, one is signed out now and then). `event` is
 `{provider, providerName, account, state, endsAt?}`: the provider's id and
 name, the account's label as the Providers page shows it (its email for most
 sign-ins), and `state` `signed-out`, or `ending` with `endsAt` (an ISO time)
-for a Claude sign-in within three days of its end. No token, credential mark
+for a Claude sign-in within seven days of its end. No token, credential mark
 or vendor text is sent. `ctx` has the package `options` and an `AbortSignal`;
 each hook gets its own timeout (`gatewayTimeoutMs`) within the chain's budget,
 and one that throws or times out is logged and holds up none after it.
@@ -160,7 +172,8 @@ The accounts and the test are the app's sign-in alert's
 account in use of a subscription switched on whose row says Sign in again
 (any mark on a Claude, Copilot or plugin account; a built-in's revoked or
 refused sign-in, ChatGPT's `token_revoked` and refused refresh among them),
-told once until it is usable again. The magpie serving the gateway looks a
+told once until it has read usable for 30 minutes (`signInSettles`). The
+magpie serving the gateway looks a
 minute after it starts and every two minutes after
 (`keepHooksToldOfSignIns`, `tellHooksOfSignIns` in
 `internal/gateway/signin_hooks.go`), reading magpie's own files only. What
@@ -173,6 +186,18 @@ installed later hears of an account already signed out. Delivery
 `onResponse`: the mark is set as it is handed over, and a host that fails
 to start loses it. An older host never calls `onSignIn`, and fails
 to load a hooks file without `onRequest`.
+
+Every request asks whether a plugin has hooks at all (`plugin.HasGateway`),
+which reads `plugins.json` and each plugin's `package.json`, one it read
+before only when the file changed since (`hookPackageOf`). The requests in
+flight share one look (`gatewayLook` in `internal/plugin/gateway.go`): it is
+gone by for a second after it ends, and while the next one is made for up to
+five more (`lookFor`, `lookLate`); past that they wait for it. A change this
+magpie makes (a plugin added, updated, switched or removed: `lookAgain`) is
+looked at by the next request, one made by hand or by another magpie within
+that second, or six when the disk is slow. magpie's other files, a sign-in
+or a reading saved, cause no look, and neither does a reply's end: the run
+keeps the budget its request began with (`GatewayRun.wait`).
 
 Host request state is limited to 128 runs and expires after 15 minutes. The
 response RPC has the request RPC's limit (the budget plus one second, at least
@@ -211,6 +236,17 @@ a line fails only its own call (#7306): a plugin's error text, an RPC result.
   first (`imageShownLater`, the latest copy kept); then the oldest go,
   with every earlier copy of one; the latest user message's are kept, and
   a request with no cap or within it goes as the same bytes. Session files are never touched.
+  A provider given an image size (`ImageSide`, the editor's Advanced ›
+  Image size, `magpie provider set <id> image-size=1024`; loved0ln on X)
+  has every inline image of its requests fitted to that long edge and
+  written again as small as it goes before the caps above are met
+  (`image_shrink.go`, `imagesShrunk`): the whole conversation's, a
+  tool_result's too, in Messages, Chat, Responses, Gemini and Code
+  Assist, on the plugin passthrough as well, through `fitAll`'s cache,
+  budget and workers. An image at a URL, one that wouldn't come out
+  smaller and, with no size set, every one goes as it came, and the rest
+  of the body byte for byte. The native route (`native.go`) sends bodies
+  as they came and is not fitted.
 - `internal/gateway/gateway_hooks.go`: bounded response observation and
   `gatewayReply`, a stream made one reply.
 - `internal/gateway/signin_hooks.go`: sign-in events, and

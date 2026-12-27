@@ -30,7 +30,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/termsafe"
 )
 
 const (
@@ -64,7 +66,7 @@ type codexStatus struct {
 }
 
 func newCodexStatus(base string) *codexStatus {
-	return &codexStatus{base: base, client: &http.Client{Timeout: codexStatusWait}, now: time.Now}
+	return &codexStatus{base: base, client: gateway.SelfClient(codexStatusWait), now: time.Now}
 }
 
 // serve answers requests from in on out until in ends.
@@ -203,7 +205,7 @@ func (c *codexStatus) cells(thread string) []string {
 	}
 	var out []string
 	if model != "" {
-		out = append(out, "→ "+model)
+		out = append(out, "→ "+termsafe.Text(model))
 	}
 	now := c.now()
 	for _, q := range provider.CodexStatuslineCards(model, qs) {
@@ -223,7 +225,7 @@ func (c *codexStatus) accounts() ([]provider.Quota, bool) {
 	var quotas struct {
 		Data []provider.Quota `json:"data"`
 	}
-	if !getJSON(c.client, c.base+"/v1/magpie/quotas?kept=1", &quotas) {
+	if !getJSON(c.client, c.base+"/v1/magpie/quotas?kept=1&holds=0", &quotas) {
 		c.quotasAt = time.Time{}
 		return nil, false
 	}

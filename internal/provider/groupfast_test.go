@@ -40,12 +40,19 @@ func TestCanFast(t *testing.T) {
 		want  bool
 	}{
 		{codex, "gpt-6.1-sol", true},
-		{claude, "claude-opus-5-5", false}, // Claude Code's own
+		// Claude Code's own fast mode (k0255947 on X), on the models
+		// it has it on
+		{claude, "claude-opus-5-5", true},
+		{claude, "claude-fable-5-2", true},
+		{claude, "claude-opus-5", true},
+		{claude, "claude-opus-4-8", false},
+		{claude, "claude-opus-5-6", false},
+		{claude, "claude-sonnet-5-5", false},
 		{*oa, "gpt-6.1-sol", true},
 		{*oa, "o4-mini", true},
 		{*oa, "text-embedding-3", false},
 		{*an, "claude-opus-5-5", true},
-		{*an, "claude-opus-4-8-20260501", true},
+		{*an, "claude-opus-4-8-20260501", false}, // taken away on 11-30
 		{*an, "claude-sonnet-5", false},
 		{*an, "claude-fable-5-2", true}, // fast mode from its launch
 		{*an, "claude-fable-5-1", false},
@@ -56,6 +63,10 @@ func TestCanFast(t *testing.T) {
 		}
 		if OwnFast(c.p, c.model) {
 			t.Errorf("%s/%s: the vendor's own fast mode taken for the user's provider's", c.p.ID, c.model)
+		}
+		// billed as extra usage: a Claude account's alone (the GUI says so)
+		if got, want := FastExtra(c.p, c.model), c.want && c.p.ID == "claude"; got != want {
+			t.Errorf("%s/%s: FastExtra %v, want %v", c.p.ID, c.model, got, want)
 		}
 	}
 }
@@ -139,6 +150,63 @@ func TestSaveGroupFast(t *testing.T) {
 		if err == nil || !(strings.Contains(err.Error(), "no fast mode") || strings.Contains(err.Error(), "takes no :fast")) {
 			t.Errorf("%s: %v", m, err)
 		}
+	}
+}
+
+// The group's own speed is kept as its tier, and its members held at the
+// usual speed (Standard) are kept to its models, none sent fast of its
+// own, each once, and follow a member's rename and the provider's. A
+// member's tier set to the group's ("") lets it follow; SpeedStandard
+// holds it out.
+func TestSaveGroupSpeed(t *testing.T) {
+	fastHome(t)
+	for in, want := range map[string]string{"": "", "standard": "", "Fast": SpeedFast, "priority": SpeedFast, "ultra": SpeedUltra, "ultrafast": SpeedUltra} {
+		if got, err := CleanSpeed(in); err != nil || got != want {
+			t.Errorf("CleanSpeed(%q) = %q, %v", in, got, err)
+		}
+	}
+	if err := SaveGroup(Group{ID: "f", Members: []string{"oa/gpt-6.1-sol:high", "an/claude-opus-5-5", "an/claude-sonnet-5"}, Speed: "fast",
+		Fast: []string{"an/claude-opus-5-5"}, Standard: []string{"an/claude-opus-5-5", "oa/gpt-6.1-sol:high", "oa/gpt-6.1-sol:high", "an/gone"}}); err != nil {
+		t.Fatal(err)
+	}
+	g, ms, _ := FindGroup("group/f")
+	if g.Speed != SpeedFast || !slices.Equal(g.Standard, []string{"oa/gpt-6.1-sol:high"}) {
+		t.Fatalf("speed %q standard %v", g.Speed, g.Standard)
+	}
+	if len(ms) != 3 || ms[0].Fast || !ms[1].Fast || ms[2].Fast {
+		t.Fatalf("resolved %+v", ms)
+	}
+	g.SetMemberTier("oa/gpt-6.1-sol:high", "")
+	if len(g.Standard) != 0 {
+		t.Fatalf("following the group's still held %v", g.Standard)
+	}
+	if fast, ultra := g.MemberSpeed("oa/gpt-6.1-sol:high", ms[0].Provider, ms[0].Model, UltraModels); !fast || ultra {
+		t.Fatalf("follows the group's: fast %v ultra %v", fast, ultra)
+	}
+	g.SetMemberTier("an/claude-opus-5-5", SpeedStandard)
+	if g.IsFast("an/claude-opus-5-5") || !slices.Equal(g.Standard, []string{"an/claude-opus-5-5"}) {
+		t.Fatalf("held: fast %v standard %v", g.Fast, g.Standard)
+	}
+	g.SetMemberTier("an/claude-opus-5-5", SpeedFast)
+	if !g.IsFast("an/claude-opus-5-5") || len(g.Standard) != 0 {
+		t.Fatalf("fast again: fast %v standard %v", g.Fast, g.Standard)
+	}
+	g.SetMemberTier("an/claude-opus-5-5", SpeedStandard)
+	g.RenameMember("an/claude-opus-5-5", "an/claude-opus-5-5:low")
+	if !slices.Equal(g.Standard, []string{"an/claude-opus-5-5:low"}) {
+		t.Fatalf("renamed member's standard %v", g.Standard)
+	}
+	if err := SaveGroup(g); err != nil {
+		t.Fatal(err)
+	}
+	if err := Rename("an", "anthropic"); err != nil {
+		t.Fatal(err)
+	}
+	if g, _, _ = FindGroup("group/f"); !slices.Equal(g.Standard, []string{"anthropic/claude-opus-5-5:low"}) {
+		t.Fatalf("after the rename %v", g.Standard)
+	}
+	if err := SaveGroup(Group{ID: "f", Members: []string{"oa/gpt-6.1-sol"}, Speed: "warp"}); err == nil {
+		t.Error("speed warp saved")
 	}
 }
 

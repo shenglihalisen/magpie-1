@@ -11,7 +11,9 @@ import (
 
 	"github.com/yetone/magpie/internal/agentenv"
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/testenv"
 )
 
 // copyTree copies the fixtures somewhere the test may change them.
@@ -129,16 +131,19 @@ func TestList(t *testing.T) {
 	if !cx.Last.Equal(time.Date(2026, 9, 23, 0, 27, 20, 0, time.UTC)) {
 		t.Fatalf("codex last %s", cx.Last)
 	}
-	want := `cd '/work/it'\''s' && codex resume 01a0bdc9-b5fd-7e63-9658-68bc8dce5ecd`
+	// Codex runs on the home CODEX_HOME names here, so the line names it
+	want := `cd '/work/it'\''s' && CODEX_HOME=` + shellQuote(CodexDir()) + ` codex resume 01a0bdc9-b5fd-7e63-9658-68bc8dce5ecd`
 	if runtime.GOOS == "windows" {
-		want = `Set-Location -LiteralPath '/work/it''s'; codex resume 01a0bdc9-b5fd-7e63-9658-68bc8dce5ecd`
+		want = `Set-Location -LiteralPath '/work/it''s'; $env:CODEX_HOME='` + strings.ReplaceAll(CodexDir(), "'", "''") + `'; codex resume 01a0bdc9-b5fd-7e63-9658-68bc8dce5ecd`
 	}
 	if cx.Resume != want {
 		t.Fatalf("resume %q", cx.Resume)
 	}
-	want = "cd '/work/app' && claude --resume 11111111-2222-3333-4444-555555555555"
+	// Claude Code runs on the folder CLAUDE_CONFIG_DIR names here, not
+	// ~/.claude, so the line names it (claude_folder.go)
+	want = "cd '/work/app' && CLAUDE_CONFIG_DIR=" + shellQuote(ClaudeDir()) + " claude --resume 11111111-2222-3333-4444-555555555555"
 	if runtime.GOOS == "windows" {
-		want = "Set-Location -LiteralPath '/work/app'; claude --resume 11111111-2222-3333-4444-555555555555"
+		want = "Set-Location -LiteralPath '/work/app'; $env:CLAUDE_CONFIG_DIR='" + strings.ReplaceAll(ClaudeDir(), "'", "''") + "'; claude --resume 11111111-2222-3333-4444-555555555555"
 	}
 	if cc.Resume != want {
 		t.Fatalf("resume %q", cc.Resume)
@@ -233,6 +238,67 @@ func TestResumeCommand(t *testing.T) {
 	}
 	if ResumeCommand("goose", "abc", "/tmp") != "" {
 		t.Fatal("unknown agent")
+	}
+}
+
+// A Pi that is in the bin folder of Pi's own install script alone is
+// resumed by its path (huoxin on X): no terminal need have it on its PATH.
+func TestResumePiInstallers(t *testing.T) {
+	setup(t)
+	home, _ := os.UserHomeDir()
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	proc.Forget()
+	t.Cleanup(proc.Forget)
+	if got := ResumeCommand("pi", "abc", ""); got != "pi --session abc" {
+		t.Fatalf("no pi found: %q", got)
+	}
+	quoted := func(bin string) string {
+		if runtime.GOOS == "windows" {
+			return "& '" + bin + "'"
+		}
+		return "'" + bin + "'"
+	}
+	bin := testenv.LayPi(t, filepath.Join(home, ".pi", "agent"), "1.11.0", "#!/bin/sh\n")
+	proc.Forget()
+	want := bin
+	if runtime.GOOS == "windows" {
+		want = quoted(bin)
+	}
+	if got := ResumeCommand("pi", "abc", ""); got != want+" --session abc" {
+		t.Errorf("got  %s\nwant %s --session abc", got, want)
+	}
+	spaced := filepath.Join(home, "my pi")
+	bin = testenv.LayPi(t, spaced, "1.11.0", "#!/bin/sh\n")
+	t.Setenv("PI_CODING_AGENT_DIR", spaced)
+	proc.Forget()
+	if got := ResumeCommand("pi", "abc", ""); got != quoted(bin)+" --session abc" {
+		t.Errorf("a folder with a space\ngot  %s\nwant %s --session abc", got, quoted(bin))
+	}
+	t.Setenv("PATH", filepath.Dir(bin))
+	proc.Forget()
+	if got := ResumeCommand("pi", "abc", ""); got != "pi --session abc" {
+		t.Errorf("on PATH: %q", got)
+	}
+
+	// in a WSL distro, by what its probe found
+	was := WSLPi
+	t.Cleanup(func() { WSLPi = was })
+	for at, run := range map[string]string{
+		"/home/me/.pi/agent/bin/pi":      "/home/me/.pi/agent/bin/pi",
+		"":                               "pi",
+		"/home/it's me/.pi/agent/bin/pi": "pi",
+	} {
+		WSLPi = func(distro string) string {
+			if distro != "Ubuntu" {
+				t.Errorf("asked of %q", distro)
+			}
+			return at
+		}
+		want := `wsl.exe -d 'Ubuntu' --cd '/work/app' -e sh -lc 'exec ${SHELL:-sh} -lic ''` + run + ` --session abc'''`
+		if got := resumeCommand("Ubuntu", "pi", "abc", "/work/app", ""); got != want {
+			t.Errorf("found at %q\ngot  %s\nwant %s", at, got, want)
+		}
 	}
 }
 

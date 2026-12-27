@@ -90,19 +90,19 @@ func takesEffortUpdates(p provider.Provider, model string) bool {
 // when it goes as it is.
 func withEffortUpdates(conv, who, model, effort string, body []byte) ([]byte, bool) {
 	var q map[string]json.RawMessage
-	if json.Unmarshal(body, &q) != nil {
+	if decodeJSONView(body, &q) != nil {
 		return nil, false
 	}
 	var reasoning map[string]json.RawMessage
-	if json.Unmarshal(q["reasoning"], &reasoning) != nil || reasoning == nil {
+	if decodePart(q["reasoning"], &reasoning, shareRaw) != nil || reasoning == nil {
 		effort = ""
 	}
 	var items []json.RawMessage
-	if json.Unmarshal(q["input"], &items) != nil || len(items) == 0 {
+	if decodePart(q["input"], &items, shareRaw) != nil || len(items) == 0 {
 		return nil, false
 	}
 	var key string
-	json.Unmarshal(q["prompt_cache_key"], &key)
+	decodePart(q["prompt_cache_key"], &key, shareRaw)
 	k := conv + "|" + key + "|" + who + "|" + model
 	acct := who + "|" + model
 
@@ -114,10 +114,12 @@ func withEffortUpdates(conv, who, model, effort string, body []byte) ([]byte, bo
 	}
 	// what the update can't go with: a history the server keeps, the
 	// API's automatic truncation or compaction, an agent that sends its
-	// own updates, or a request without an effort
+	// own updates, a request without an effort, or one at Codex's
+	// persistent, a mode for the whole task rather than a level to change
 	_, prev := q["previous_response_id"]
 	_, managed := q["context_management"]
 	if prev || managed || string(q["truncation"]) == `"auto"` || effort == "" || effort == "none" ||
+		effort == "persistent" || effort == "disabled" ||
 		bodyHas(q["input"], `"configuration_update"`) {
 		delete(effortThreads.m, k)
 		return nil, false

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/usage"
 )
 
 // sideRoute is the Routing page's route of a request the chat path doesn't
@@ -20,6 +21,7 @@ import (
 // A nil sideRoute does nothing, so a caller with none goes on as before.
 type sideRoute struct {
 	s     *Server
+	r     *http.Request
 	tr    *Route
 	start time.Time
 }
@@ -28,10 +30,17 @@ type sideRoute struct {
 // it, prov the provider it resolved to first, group the routing group it
 // named (nil for none).
 func (s *Server) beginSide(r *http.Request, start time.Time, asked, prov string, group *GroupRef) *sideRoute {
-	who := callerOf(r)
-	tr := s.trace.beginFor(r, Route{Time: start, Agent: who.agent, Session: sessionOf(r.Header), Model: asked, Provider: prov,
-		Group: group, Order: []Weighed{}})
-	return &sideRoute{s: s, tr: tr, start: start}
+	return s.sideFor(r, Route{Time: start, Model: asked, Provider: prov, Group: group})
+}
+
+// beginMedia is beginSide for a request weighed as media are (Route.Media).
+func (s *Server) beginMedia(r *http.Request, start time.Time, asked, prov string, group *GroupRef) *sideRoute {
+	return s.sideFor(r, Route{Time: start, Model: asked, Provider: prov, Group: group, Media: true})
+}
+
+func (s *Server) sideFor(r *http.Request, rt Route) *sideRoute {
+	rt.Agent, rt.Session, rt.Order = callerOf(r).agent, sessionOf(r.Header), []Weighed{}
+	return &sideRoute{s: s, r: r, tr: s.trace.beginFor(r, rt), start: rt.Time}
 }
 
 // id is the route's id, which its usage row names (RouteID); 0 for none.
@@ -50,6 +59,53 @@ func (sr *sideRoute) masked(m *Masked) {
 	sr.s.trace.update(sr.tr, func(t *Route) { t.Masked = m })
 }
 
+// seats puts on the route who was to be asked, first first, as the plan
+// weighed them: a chat's route holds every one that was on, and the page
+// says from it why the first went first. One there already stays as it is
+// (a group's member goes over its own accounts once more).
+func (sr *sideRoute) seats(order []Weighed) {
+	if sr == nil || len(order) == 0 {
+		return
+	}
+	sr.s.trace.update(sr.tr, func(t *Route) {
+		for _, w := range order {
+			if !t.seated(w.ID, w.Model) {
+				t.Order = append(t.Order, w)
+			}
+		}
+	})
+}
+
+// seated is whether id's model is in the route's order.
+func (t *Route) seated(id, model string) bool {
+	return slices.ContainsFunc(t.Order, func(w Weighed) bool { return w.ID == id && w.Model == model })
+}
+
+// seatsOf are the rows of cs, in their order: the plan's, which say what
+// it weighed, a bare one for a candidate it had none for. A row of order
+// whose candidate was left out since (the calling key's own limits, say)
+// isn't among them.
+func seatsOf(cs []candidate, order []Weighed) []Weighed {
+	out := make([]Weighed, 0, len(cs))
+	for _, c := range cs {
+		c = c.seated()
+		if i := slices.IndexFunc(order, func(w Weighed) bool { return w.ID == c.rest && w.Model == c.model }); i >= 0 {
+			out = append(out, order[i])
+		} else {
+			out = append(out, weighed(c, c.p, weighing{}, false, provider.Chat))
+		}
+	}
+	return out
+}
+
+// seated is c named as its row in a route is, when it was made without.
+func (c candidate) seated() candidate {
+	if c.rest == "" {
+		c.rest = candidateOf(c.p, c.model).rest
+	}
+	return c
+}
+
 // try begins a try on c, put in the route's order too when it isn't yet,
 // as the page finds a try's seat there; the func it answers ends it.
 func (sr *sideRoute) try(c candidate) func(status int, err error) {
@@ -62,13 +118,11 @@ func (sr *sideRoute) tryAt(c candidate, at time.Time) func(status int, err error
 	if sr == nil {
 		return func(int, error) {}
 	}
-	if c.rest == "" {
-		c.rest = candidateOf(c.p, c.model).rest
-	}
+	c = c.seated()
 	sr.s.trace.update(sr.tr, func(t *Route) {
 		t.Provider = c.p.ID
-		if !slices.ContainsFunc(t.Order, func(w Weighed) bool { return w.ID == c.rest && w.Model == c.model }) {
-			t.Order = append(t.Order, weighed(c, c.p, weighing{}, false, provider.Chat))
+		if !t.seated(c.rest, c.model) {
+			t.Order = append(t.Order, seatsOf([]candidate{c}, nil)...)
 		}
 		t.Tries = append(t.Tries, Try{ID: c.rest, Model: c.model, Start: at})
 	})
@@ -76,6 +130,7 @@ func (sr *sideRoute) tryAt(c candidate, at time.Time) func(status int, err error
 	sr.s.trace.update(sr.tr, func(t *Route) { i = len(t.Tries) - 1 })
 	return func(status int, err error) {
 		ms := time.Since(at).Milliseconds()
+		status, err = agentLeft(sr.r, status, err)
 		sr.s.trace.update(sr.tr, func(t *Route) {
 			if i < 0 || i >= len(t.Tries) {
 				return
@@ -84,6 +139,13 @@ func (sr *sideRoute) tryAt(c candidate, at time.Time) func(status int, err error
 			try.Done, try.Status, try.Millis = true, status, ms
 			if err != nil {
 				try.Error = err.Error()
+			}
+			// the vendor's moderation refusing the prompt, which the
+			// next member is asked (#11111), as a chat's refusal is
+			if mediaRefused(status, err) {
+				try.Fail = failRefused
+			} else if err != nil && usage.CanceledBy(status, err.Error()) {
+				try.Fail = failCanceled
 			}
 		})
 	}

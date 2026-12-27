@@ -11,6 +11,9 @@
 // composer, its onSendToClaude handles a send first, and its
 // sendToClaude fills the composer and waits for the viewer, who sends it
 // or doesn't (consent_required). A frame inside the page is not heard.
+// The viewer picks which agent a send goes to from the menu beside the
+// button; the pick is kept for the artifact, and Try again goes where
+// the thread went.
 // In both engines, at a narrow width, in every language. The store is
 // faked here; internal/gateway's TestArtifactComment* hold the real one.
 const assert = require("node:assert/strict");
@@ -20,6 +23,7 @@ const http = require("node:http");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { overSockets } = require("./artifact-streams.cjs");
 
 const dir = path.resolve(__dirname, "../../artifact");
 const runtime = fs.readFileSync(path.join(dir, "runtime.js"), "utf8").replace(/\n+$/, "");
@@ -70,7 +74,7 @@ document.getElementById("own").addEventListener("click", () => out.clicks++);
 </script></body></html>`;
 
 // a fake magpie: the shell, the page, the comments API and the shell's stream
-async function fakeMagpie(t, lang) {
+async function fakeMagpie(t, lang, sendTo, html = PAGE) {
   const threads = [], calls = [], streams = new Set(), dests = [];
   // slow.ms holds each list's answer back, as a busy magpie does
   const slow = { ms: 0 };
@@ -90,7 +94,7 @@ async function fakeMagpie(t, lang) {
         return res.end(html);
       }
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": PAGE_CSP, "Vary": "Sec-Fetch-Mode, Sec-Fetch-Dest" });
-      return res.end(served(PAGE, { api: "/a/x/_api", token: "ptok", caps: { comments: {} }, viewer: { id: "u_0123456789abcdef01234567" }, version: 1, home: "/a/x/", origin: "http://" + req.headers.host }));
+      return res.end(served(html, { api: "/a/x/_api", token: "ptok", caps: { comments: {} }, viewer: { id: "u_0123456789abcdef01234567" }, version: 1, home: "/a/x/", origin: "http://" + req.headers.host }));
     }
     if (req.method === "GET" && url.pathname === "/a/x/_api/shell") {
       if (url.searchParams.get("t") !== "stok") return err("not_granted");
@@ -113,7 +117,7 @@ async function fakeMagpie(t, lang) {
         if (pg && c.op !== "can") return err("not_granted");
         const ok = (v) => { res.writeHead(200, { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }); res.end(JSON.stringify(v || {})); };
         const author = "u_0123456789abcdef01234567";
-        const agent = { id: "claude", name: "Claude Code", can: "available" };
+        const agent = sendTo || { id: "claude", name: "Claude Code", can: "available" };
         const comment = (text, sent) => ({ id: "c" + ++n, author, text, at: now(), sent: !!sent });
         const th = find(c.thread);
         switch (c.op) {
@@ -124,7 +128,7 @@ async function fakeMagpie(t, lang) {
           case "can": return ok({ can: "available" });
           case "create": {
             const t2 = { id: "t" + ++n, anchor: c.anchor || undefined, label: c.label, quote: c.quote, version: c.version, author, created: now(), comments: [comment(c.text, c.send)] };
-            if (c.send) t2.run = { agent: "claude", state: "working", at: now() };
+            if (c.send) t2.run = { agent: c.agent || agent.id || "claude", state: "working", at: now() };
             threads.push(t2);
             tell();
             return ok({ threadId: t2.id, commentId: t2.comments[0].id });
@@ -134,10 +138,11 @@ async function fakeMagpie(t, lang) {
             const cm = comment(c.text, c.send);
             th.comments.push(cm);
             th.resolved = false;
-            if (c.send) th.run = { agent: "claude", state: "working", at: now() };
+            if (c.send) th.run = { agent: c.agent || (th.run && th.run.agent) || agent.id || "claude", state: "working", at: now() };
             tell();
             return ok({ commentId: cm.id });
           }
+          case "send": if (!th) return err("not_found", 404); th.run = { agent: c.agent || (th.run && th.run.agent) || "claude", state: "working", at: now() }; tell(); return ok();
           case "resolve": if (!th) return err("not_found", 404); th.resolved = !!c.resolved; tell(); return ok();
           case "stop": if (!th) return err("not_found", 404); delete th.run; tell(); return ok();
           case "delete":
@@ -155,15 +160,23 @@ async function fakeMagpie(t, lang) {
     res.end();
   });
   t.after(() => { for (const s of streams) s.destroy(); server.close(); });
+  overSockets(server);
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   return {
     base: `http://127.0.0.1:${server.address().port}`,
-    threads, calls, dests, slow,
+    threads, calls, dests, slow, tell,
     // the agent's answer, as artifacts_send posts it
     finish(id, text) {
       const th = find(id);
-      th.comments.push({ id: "c" + ++n, author: "agent:claude", agent: "claude", text, at: now() });
-      th.run = { agent: "claude", state: "done", at: now() };
+      const ag = th.run && th.run.agent || "claude";
+      th.comments.push({ id: "c" + ++n, author: "agent:" + ag, agent: ag, text, at: now() });
+      th.run = { agent: ag, state: "done", at: now() };
+      tell();
+    },
+    // a run that gave no answer, as artifacts_send's runError words it
+    fail(id, error) {
+      const th = find(id);
+      th.run = { agent: th.run && th.run.agent || "claude", state: "failed", error, at: now() };
       tell();
     },
   };
@@ -171,10 +184,10 @@ async function fakeMagpie(t, lang) {
 
 const launch = (engine) => (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
 async function open(t, engine, opts) {
-  const site = await fakeMagpie(t, opts && opts.lang || "en");
+  const site = await fakeMagpie(t, opts && opts.lang || "en", opts && opts.agent, opts && opts.html);
   const browser = await launch(engine);
   t.after(() => browser.close());
-  const page = await browser.newPage({ viewport: opts && opts.viewport || { width: 1200, height: 800 } });
+  const page = await browser.newPage({ viewport: opts && opts.viewport || { width: 1200, height: 800 }, locale: opts && opts.locale });
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   await page.goto(site.base + "/a/x/" + (opts && opts.at || ""));
@@ -281,6 +294,54 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     assert.deepEqual(errors, []);
   });
 
+  // a pin stands by the words it is on and covers none, near an edge of a
+  // narrow window too, and two on one word stand side by side
+  test(`a pin covers no words (${engine})`, async (t) => {
+    const ids = ["top", "l", "r", "mid", "long", "deep", "two", "two"];
+    const html = `<!doctype html><html><head><style>body{margin:0;font:16px/1.9 sans-serif;padding:0 16px 60px}#r{text-align:right}#mid{text-align:center}#g{height:60px;background:#8882}</style></head><body>
+<div id=top>顶上</div><p id=l>左</p><p id=r>右边的字</p><p id=mid>中</p><p id=long>先把三件事做完：新的首页、更快的搜索、手机上的付款；做完再看下一步，时间不够就先放下最后一件。</p><p><span id=two>两条评论</span></p><div id=g></div><p id=deep><b>深</b><i>一点</i><span>的字</span></p><script>window.out={ready:true}</script></body></html>`;
+    for (const width of [980, 420, 320]) {
+      const { site, page, frame, errors } = await open(t, engine, { html, viewport: { width, height: 700 } });
+      // the boxes of the words in an element, as tall as their letters
+      const words = (id) => frame.evaluate((id) => {
+        const r = document.createRange();
+        r.selectNodeContents(document.getElementById(id));
+        return [...r.getClientRects()].filter((q) => q.width).map((q) => ({ x: q.x, y: q.y + q.height * 0.15, width: q.width, height: q.height * 0.7 }));
+      }, id);
+      const meet = (a, b) => Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x)) * Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
+      const spots = [];
+      for (const [i, id] of ids.entries()) {
+        const l = await words(id), q = l[Math.floor(l.length / 2)], at = { x: q.x + q.width / 2, y: q.y + q.height / 2 };
+        const box = await frame.locator("#" + id).evaluate((e) => { const r = e.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; });
+        spots.push(at);
+        site.threads.push({ id: "p" + i, anchor: { path: "#" + id, x: (at.x - box.x) / box.w, y: (at.y - box.y) / box.h }, label: id, version: 1, author: "u_0123456789abcdef01234567", created: new Date().toISOString(), comments: [{ id: "q" + i, author: "u_0123456789abcdef01234567", text: id, at: new Date().toISOString() }] });
+      }
+      // and one on no words keeps its tip at the click
+      const g = await frame.locator("#g").evaluate((e) => { const r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+      site.threads.push({ id: "g", anchor: { path: "#g", x: 0.5, y: 0.5 }, label: "g", version: 1, author: "u_0123456789abcdef01234567", created: new Date().toISOString(), comments: [{ id: "gg", author: "u_0123456789abcdef01234567", text: "g", at: new Date().toISOString() }] });
+      site.tell();
+      await page.waitForFunction((n) => document.querySelectorAll(".pin").length === n && [...document.querySelectorAll(".pin")].every((p) => p.style.display !== "none"), ids.length + 1);
+      const check = async () => {
+        const pins = [];
+        for (const p of await page.locator(".pin").all()) pins.push(await p.boundingBox());
+        for (const id of new Set(ids)) for (const l of await words(id)) for (const b of pins) assert.ok(meet(b, l) < 5, `${width}: a pin covers the words of ${id}: ${JSON.stringify({ b, l })}`);
+        for (const [i, a] of pins.entries()) {
+          assert.ok(a.x >= 0 && a.y >= 0 && a.x + a.width <= width && a.y + a.height <= 700, `${width}: a pin is out of sight: ${JSON.stringify(a)}`);
+          for (const b of pins.slice(i + 1)) assert.ok(meet(a, b) < 5, `${width}: two pins on one another: ${JSON.stringify(pins)}`);
+        }
+        for (const at of spots) assert.ok(pins.some((b) => Math.hypot(Math.max(b.x - at.x, 0, at.x - b.x - b.width), Math.max(b.y - at.y, 0, at.y - b.y - b.height)) < 90), `${width}: no pin by ${JSON.stringify(at)}`);
+        assert.ok(pins.some((b) => Math.abs(b.x + 4 - g.x) < 2 && Math.abs(b.y + b.height - 4 - g.y) < 2), `${width}: no pin's tip is at the click: ${JSON.stringify({ g, pins })}`);
+      };
+      await check();
+      // the page changes under them: they are put again
+      await frame.evaluate(() => { document.getElementById("two").textContent = "两条评论在这里"; });
+      await page.waitForTimeout(900);
+      await check();
+      assert.deepEqual(errors, []);
+      await page.close();
+    }
+  });
+
   test(`a comment goes to the agent, and the page takes part (${engine})`, async (t) => {
     const { site, page, frame, errors } = await open(t, engine);
     const send = () => pop(page).getByRole("button", { name: "Send to Claude Code" });
@@ -292,6 +353,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const para = await frame.evaluate(() => { const r = document.querySelector("#s2 p").getBoundingClientRect(); return { top: r.top, bottom: r.bottom, h: innerHeight }; });
     assert.ok(para.top >= 0 && para.bottom <= para.h + 1, `in view: ${JSON.stringify(para)}`);
     await pop(page).locator("textarea").fill("Make it blue");
+    assert.equal(await pop(page).getByRole("button", { name: "Choose an agent" }).count(), 0, "one agent here: nothing to choose");
     await send().click();
     await page.waitForFunction(() => document.querySelector(".pin.working"));
     const made = site.calls.filter((c) => c.c.op === "create").at(-1);
@@ -478,6 +540,28 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     await page.waitForFunction(() => !document.querySelector(".pop.in textarea"));
     await first();
 
+    // a thread's card the page opens, wherever it says: Resolve, Delete,
+    // Stop and Try again wait too
+    const wrote = () => site.calls.filter((c) => /^(resolve|delete|send|stop)$/.test(c.c.op)).length;
+    const acted = wrote();
+    await page.evaluate(() => {
+      new MutationObserver((ms, o) => {
+        for (const m of ms) for (const n of m.addedNodes) {
+          if (n.nodeType !== 1 || !n.classList.contains("pop") || !n.querySelector(".msgs")) continue;
+          o.disconnect();
+          for (let i = 0; i < 2; i++) for (const b of [...n.querySelectorAll(".head button, .run button")]) if (!/Close/.test(b.getAttribute("aria-label") || b.title || "")) b.click();
+        }
+      }).observe(document.getElementById("ui"), { childList: true });
+    });
+    await frame.evaluate((id) => { parent.postMessage({ magpie: "artifact-shell", type: "ca-open", id, at: { x: 200, y: 200 } }, "*"); }, id);
+    await page.locator(".pop.in .msgs").waitFor();
+    await page.waitForTimeout(450);
+    assert.equal(wrote(), acted, "a click in the first moment did nothing to the thread");
+    assert.equal(await page.locator(".pop.in .icon.danger").count(), 0, "and didn't arm Delete");
+    await pop(page).getByRole("button", { name: "Close" }).click();
+    await page.waitForFunction(() => !document.querySelector(".pop.in textarea"));
+    await first();
+
     // Permissions, opened by the page: its choices wait, as a question's do
     await frame.evaluate(() => {
       const b = document.createElement("button");
@@ -493,6 +577,27 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     assert.equal(await frame.evaluate(() => claude.use("permissions").then((p) => p.state("comments"))), "prompt", "the click in the first moment allowed nothing");
     await panel.getByRole("button", { name: "Allow", exact: true }).click();
     assert.equal(await frame.evaluate(() => claude.use("permissions").then((p) => p.state("comments"))), "granted");
+    assert.deepEqual(errors, []);
+  });
+
+  test(`a page that doesn't declare customAnchors hears of no thread (${engine})`, async (t) => {
+    const { site, page, frame, errors } = await open(t, engine);
+    site.threads.push({ id: "t900", anchor: { name: "secret-node" }, label: "", version: 1, author: "u_0123456789abcdef01234567", created: new Date().toISOString(), comments: [{ id: "c900", author: "u_0123456789abcdef01234567", text: "Private", at: new Date().toISOString() }] });
+    await page.reload();
+    const f = await (await page.waitForSelector("#page")).contentFrame();
+    await f.waitForFunction(() => window.out && window.out.ready, null, { timeout: 15000 });
+    await f.evaluate(() => {
+      window.heard = [];
+      addEventListener("message", (e) => { if (e.data && /^ca-(threads|ui|claude)$/.test(e.data.type)) window.heard.push(e.data); });
+      for (const m of [{ type: "ca-reg", on: true, claude: true, pinsOutsideMode: true }, { type: "ca-reg", on: true, ui: true }]) parent.postMessage({ magpie: "artifact-shell", ...m }, "*");
+    });
+    // two lists later, the shell has heard the page and magpie's answer
+    const lists = () => site.calls.filter((c) => c.c.op === "list").length;
+    const n = lists();
+    for (let i = 0; i < 100 && lists() < n + 2; i++) { site.tell(); await page.waitForTimeout(50); }
+    assert.ok(lists() >= n + 2);
+    await page.waitForTimeout(200);
+    assert.deepEqual(await f.evaluate(() => window.heard), []);
     assert.deepEqual(errors, []);
   });
 
@@ -565,7 +670,179 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     assert.ok(d.width <= 360, "the list fits");
   });
 
-  const WORDS = { zh: ["添加评论", "还没有评论"], "zh-TW": ["新增留言", "還沒有留言"], ja: ["コメントを追加", "コメントはまだありません"], de: ["Kommentare hinzufügen", "Noch keine Kommentare"] };
+  // A run that quit before answering says so in the viewer's language;
+  // a reason the agent wrote itself is shown as it is. Before, the card
+  // showed the end of whatever the run wrote: Claude Desktop's Chromium
+  // log, when its claude.exe was started (czr on Discord).
+  const QUIT = { en: ["Send to Claude Code", "Claude Code couldn't finish: It quit before answering."], zh: ["发给 Claude Code", "Claude Code 没能完成：它还没回答就退出了。"], "zh-TW": ["傳給 Claude Code", "Claude Code 沒能完成：它還沒回答就結束了。"], ja: ["Claude Code に送る", "Claude Code は完了できませんでした：回答する前に終了しました。"], de: ["An Claude Code senden", "Claude Code wurde nicht fertig: Beendet, bevor eine Antwort kam."], ko: ["Claude Code에 보내기", "Claude Code 작업을 끝내지 못했어요: 답변하기 전에 종료됐어요."] };
+  for (const [lang, [sendTo, said]] of Object.entries(QUIT)) {
+    test(`a run that quit says so in ${lang} (${engine})`, async (t) => {
+      const { site, page, frame } = await open(t, engine, { lang });
+      await frame.evaluate(() => window.cm.openComposer({ element: document.querySelector("#s2 p") }));
+      await pop(page).locator("textarea").fill("Make it blue");
+      await pop(page).getByRole("button", { name: sendTo }).click();
+      await page.waitForFunction(() => document.querySelector(".pin.working"));
+      await page.keyboard.press("Escape");
+      site.fail(site.threads[0].id, "It quit before answering.");
+      await page.waitForFunction(() => !document.querySelector(".pin.working"));
+      await page.locator(".pin").click();
+      await pop(page).locator(".run").waitFor();
+      assert.equal((await pop(page).locator(".run .grow").textContent()).trim(), said);
+      if (lang !== "en") return;
+      site.fail(site.threads[0].id, "Invalid API key · Please run /login");
+      await page.waitForFunction(() => /Invalid API key/.test(document.querySelector(".pop.in .run") && document.querySelector(".pop.in .run").textContent));
+      assert.equal((await pop(page).locator(".run .grow").textContent()).trim(), "Claude Code couldn't finish: Invalid API key · Please run /login");
+    });
+  }
+
+  // A page DeepSeek Harness or Antigravity CLI published is sent back to
+  // it (ggbr on Discord): the button names it in every language, and the
+  // composer keeps it inside a narrow window.
+  const SEND_TO = { en: "Send to {agent}", zh: "发给 {agent}", "zh-TW": "傳給 {agent}", ja: "{agent} に送る", de: "An {agent} senden", ko: "{agent}에 보내기" };
+  for (const [lang, label] of Object.entries(SEND_TO)) {
+    test(`Send to names DeepSeek Harness and Antigravity CLI in ${lang} (${engine})`, async (t) => {
+      for (const agent of [{ id: "dsh", name: "DeepSeek Harness", can: "available" }, { id: "agy", name: "Antigravity CLI", can: "available" }]) {
+        const { page, frame, errors } = await open(t, engine, { lang, agent, viewport: { width: 360, height: 640 } });
+        await frame.evaluate(() => window.cm.openComposer({ element: document.querySelector("#s2 p") }));
+        const send = pop(page).getByRole("button", { name: label.replace("{agent}", agent.name), exact: true });
+        await send.waitFor();
+        const b = await send.boundingBox(), p = await pop(page).boundingBox();
+        assert.ok(p.x >= 0 && p.x + p.width <= 360, `${agent.name}: the composer is inside the window: ${JSON.stringify(p)}`);
+        assert.ok(b.x >= p.x && b.x + b.width <= p.x + p.width, `${agent.name}: the button is inside the composer: ${JSON.stringify(b)} in ${JSON.stringify(p)}`);
+        assert.deepEqual(errors, []);
+      }
+    });
+  }
+
+  // The viewer sends a comment to another agent than the page's own
+  // (shenggxhz on X: Pi): the menu beside the button lists the agents
+  // that can take it here, the button then names the one picked, the
+  // send carries it, the pick is kept for the artifact, and Try again
+  // goes where the thread went. At a narrow width, by keyboard too.
+  const PICKS = { id: "claude", name: "Claude Code", can: "available", agents: [{ id: "claude", name: "Claude Code" }, { id: "codex", name: "Codex" }, { id: "pi", name: "Pi" }] };
+  test(`the viewer picks the agent a comment goes to (${engine})`, async (t) => {
+    const { site, page, frame, errors } = await open(t, engine, { agent: PICKS, viewport: { width: 360, height: 640 } });
+    await frame.evaluate(() => window.cm.openComposer({ element: document.querySelector("#s2 p") }));
+    await pop(page).locator("textarea").fill("Make it blue");
+    const more = pop(page).getByRole("button", { name: "Choose an agent" });
+    assert.equal(await more.getAttribute("aria-expanded"), "false");
+    await pop(page).getByRole("button", { name: "Send to Claude Code", exact: true }).waitFor();
+
+    // the menu: every agent, the page's own ticked, inside the window
+    await more.click();
+    const menu = page.getByRole("menu", { name: "Choose an agent" });
+    await menu.waitFor();
+    await page.waitForFunction(() => document.querySelector(".menu.in") && getComputedStyle(document.querySelector(".menu")).opacity === "1");
+    assert.equal(await more.getAttribute("aria-expanded"), "true");
+    const items = menu.getByRole("menuitemradio");
+    assert.deepEqual(await items.allTextContents(), ["Claude Code", "Codex", "Pi"]);
+    assert.deepEqual(await items.evaluateAll((xs) => xs.map((x) => x.getAttribute("aria-checked"))), ["true", "false", "false"]);
+    const m = await menu.boundingBox();
+    assert.ok(m.x >= 0 && m.x + m.width <= 360 && m.y >= 0 && m.y + m.height <= 640, `the menu is inside the window: ${JSON.stringify(m)}`);
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), "Claude Code", "the ticked one has the focus");
+    if (process.env.ARTIFACT_DIR) await page.screenshot({ path: path.join(process.env.ARTIFACT_DIR, `agent-menu-${engine}.png`) });
+
+    // by keyboard: arrows move, Escape closes the menu and not the composer
+    await page.keyboard.press("ArrowDown");
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), "Codex");
+    await page.keyboard.press("ArrowUp");
+    await page.keyboard.press("ArrowUp");
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), "Pi", "it wraps");
+    await page.keyboard.press("Escape");
+    await menu.waitFor({ state: "detached" });
+    assert.equal(await pop(page).count(), 1, "the composer stays");
+    assert.equal(await pop(page).locator("textarea").inputValue(), "Make it blue");
+    assert.equal(await page.evaluate(() => document.activeElement.getAttribute("aria-label")), "Choose an agent");
+
+    // a click outside it, in the composer, closes it too, picking nothing
+    await more.click();
+    await menu.waitFor();
+    const box = await pop(page).boundingBox();
+    await page.mouse.click(box.x + 12, box.y + box.height - 12);
+    await menu.waitFor({ state: "detached" });
+    await pop(page).getByRole("button", { name: "Send to Claude Code", exact: true }).waitFor();
+
+    // picking Pi sends nothing yet: the button names Pi
+    await more.click();
+    await menu.getByRole("menuitemradio", { name: "Pi" }).click();
+    await menu.waitFor({ state: "detached" });
+    const toPi = pop(page).getByRole("button", { name: "Send to Pi", exact: true });
+    await toPi.waitFor();
+    assert.equal(site.calls.filter((c) => c.c.op === "create").length, 0, "a pick is not a send");
+    const b = await toPi.boundingBox(), mb = await more.boundingBox(), p = await pop(page).boundingBox();
+    assert.ok(b.x >= p.x && mb.x + mb.width <= p.x + p.width, `the button and the menu's are inside the composer: ${JSON.stringify([b, mb, p])}`);
+    await toPi.click();
+    await page.waitForFunction(() => document.querySelector(".pin.working"));
+    const made = site.calls.filter((c) => c.c.op === "create").at(-1);
+    assert.equal(made.c.send, true);
+    assert.equal(made.c.agent, "pi");
+    assert.equal(await page.evaluate(() => localStorage.getItem("magpie.artifact.x.agent")), "pi", "kept for this artifact");
+
+    // the run names Pi; Try again asks for the thread's agent, not the page's
+    const id = site.threads[0].id;
+    site.fail(id, "It quit before answering.");
+    await page.waitForFunction(() => !document.querySelector(".pin.working"));
+    await page.locator(".pin").click();
+    await pop(page).locator(".run").waitFor();
+    assert.equal((await pop(page).locator(".run .grow").textContent()).trim(), "Pi couldn't finish: It quit before answering.");
+    await pop(page).getByRole("button", { name: "Send to Pi", exact: true }).waitFor();
+    await pop(page).getByRole("button", { name: "Try again" }).click();
+    await page.waitForFunction(() => document.querySelector(".pin.working"));
+    const again = site.calls.filter((c) => c.c.op === "send").at(-1);
+    assert.equal(again.c.thread, id);
+    assert.equal(site.threads[0].run.agent, "pi");
+    site.finish(id, "Blue now.");
+    await page.waitForFunction(() => /Blue now/.test(document.querySelector(".pop.in .msgs").textContent));
+    assert.equal(await pop(page).locator(".msg .who").last().evaluate((x) => x.firstChild.textContent), "Pi", "the answer is Pi's");
+
+    // a reply sent to Codex from the card's own menu
+    await pop(page).locator("textarea").fill("Bolder");
+    await pop(page).getByRole("button", { name: "Choose an agent" }).click();
+    await page.getByRole("menuitemradio", { name: "Codex" }).click();
+    await pop(page).getByRole("button", { name: "Send to Codex", exact: true }).click();
+    await page.waitForFunction(() => document.querySelector(".pin.working"));
+    const reply = site.calls.filter((c) => c.c.op === "reply").at(-1);
+    assert.equal(reply.c.send, true);
+    assert.equal(reply.c.agent, "codex");
+
+    // the pick is still there after a reload; a plain comment names no agent
+    await page.reload();
+    const f2 = await (await page.waitForSelector("#page")).contentFrame();
+    await f2.waitForFunction(() => window.out && window.out.ready, null, { timeout: 15000 });
+    await page.getByRole("button", { name: "Comments", exact: true }).click();
+    const dc = page.locator(".drawer .compose");
+    await dc.getByRole("button", { name: "Send to Codex", exact: true }).waitFor();
+    await dc.locator("textarea").fill("A note");
+    await dc.getByRole("button", { name: "Comment", exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll(".drawer .item").length === 2);
+    const note = site.calls.filter((c) => c.c.op === "create").at(-1);
+    assert.equal(note.c.send, false);
+    assert.equal(note.c.agent, "");
+    assert.deepEqual(errors, []);
+  });
+
+  // The menu's button and the picked agent in every language.
+  const CHOOSE = { en: ["Choose an agent", "Send to Pi"], zh: ["选择 Agent", "发给 Pi"], "zh-TW": ["選擇 Agent", "傳給 Pi"], ja: ["agent を選ぶ", "Pi に送る"], de: ["Agent wählen", "An Pi senden"], ko: ["에이전트 선택", "Pi에 보내기"] };
+  for (const [lang, [choose, toPi]] of Object.entries(CHOOSE)) {
+    test(`the agent picker speaks ${lang} (${engine})`, async (t) => {
+      const { site, page, frame, errors } = await open(t, engine, { lang, agent: PICKS, viewport: { width: 360, height: 640 } });
+      await frame.evaluate(() => window.cm.openComposer({ element: document.querySelector("#s2 p") }));
+      await pop(page).locator("textarea").fill("Make it blue");
+      await pop(page).getByRole("button", { name: choose, exact: true }).click();
+      await page.getByRole("menu", { name: choose }).getByRole("menuitemradio", { name: "Pi" }).click();
+      const send = pop(page).getByRole("button", { name: toPi, exact: true });
+      await send.waitFor();
+      const b = await send.boundingBox(), p = await pop(page).boundingBox();
+      assert.ok(p.x >= 0 && p.x + p.width <= 360, `the composer is inside the window: ${JSON.stringify(p)}`);
+      assert.ok(b.x >= p.x && b.x + b.width <= p.x + p.width, `the button is inside the composer: ${JSON.stringify(b)} in ${JSON.stringify(p)}`);
+      await send.click();
+      await page.waitForFunction(() => document.querySelector(".pin.working"));
+      assert.equal(site.calls.filter((c) => c.c.op === "create").at(-1).c.agent, "pi");
+      assert.deepEqual(errors, []);
+    });
+  }
+
+  const WORDS = { zh: ["添加评论", "还没有评论"], "zh-TW": ["新增留言", "還沒有留言"], ja: ["コメントを追加", "コメントはまだありません"], de: ["Kommentare hinzufügen", "Noch keine Kommentare"], ko: ["댓글 추가", "아직 댓글이 없어요"] };
   for (const [lang, [add, none]] of Object.entries(WORDS)) {
     test(`the shell speaks ${lang} (${engine})`, async (t) => {
       const { page } = await open(t, engine, { lang });
@@ -575,4 +852,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.ok(await page.evaluate(() => document.documentElement.lang !== "en"));
     });
   }
+
+  // System follows the browser: Korean on a Korean one.
+  test(`the shell speaks the browser's Korean under System (${engine})`, async (t) => {
+    const { page } = await open(t, engine, { lang: "system", locale: "ko-KR" });
+    await page.getByRole("button", { name: "댓글 추가" }).waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.lang), "ko-KR");
+  });
 }

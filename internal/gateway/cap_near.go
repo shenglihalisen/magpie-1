@@ -109,6 +109,18 @@ func releaseOnce(s chan struct{}) func() {
 	return func() { once.Do(func() { <-s }) }
 }
 
+// readTold counts who's turns come back by back as in the reading just
+// read (lanes.readThrough), under the check that reads an account's usage
+// and then the turns in it (nearCapOf). Counted between the two, another
+// session's check paired the usage from before the read with the turns
+// it has, saw room that wasn't there, and let an eighth four-point turn
+// in at 88% of a 90% cap, to 92% (#9237).
+func (s *Server) readTold(who string, back int) {
+	s.nearCap.check.Lock()
+	defer s.nearCap.check.Unlock()
+	s.lanes.readThrough(who, back)
+}
+
 // nearCapOf says whether c's account is within nearCapPoints of a usage
 // cap set on it, by what is known of its usage at now and what is ahead
 // of it: added to its reading, what its turns not in the reading yet will
@@ -119,10 +131,11 @@ func (s *Server) nearCapOf(c candidate, now time.Time) (used, ahead float64, nea
 	if !ok {
 		return 0, 0, false
 	}
-	used, _ = al.For(c.model, now)
+	m := c.windowsModel()
+	used, _ = al.For(m, now)
 	out, _, turns := s.lanes.out(c.who())
 	ahead = s.turnSpend.ahead(c.who(), used, turns, s.lanes.inReading(c.who()), out)
-	return used, ahead, al.NearCap(c.model, caps, nearCapPoints+ahead, now)
+	return used, ahead, al.NearCap(m, caps, nearCapPoints+ahead, now)
 }
 
 // nearCapOf says whether c's account is within points of a usage cap set
@@ -130,10 +143,11 @@ func (s *Server) nearCapOf(c candidate, now time.Time) (used, ahead float64, nea
 // the model.
 func nearCapOf(c candidate, now time.Time, points float64) (float64, bool) {
 	al, caps, ok := capWatched(c)
-	if !ok || !al.NearCap(c.model, caps, points, now) {
+	m := c.windowsModel()
+	if !ok || !al.NearCap(m, caps, points, now) {
 		return 0, false
 	}
-	used, _ := al.For(c.model, now)
+	used, _ := al.For(m, now)
 	return used, true
 }
 
@@ -148,9 +162,12 @@ func capWatched(c candidate) (provider.Allowance, provider.WindowCaps, bool) {
 	if a.Agent == "codex" && freeOnChatGPT(c.model, a.Plan) {
 		return nil, provider.WindowCaps{}, false // spends nothing a cap keeps (capHeld)
 	}
-	if !caps.Holds() {
+	if !caps.HoldsAt() {
 		return nil, provider.WindowCaps{}, false
 	}
+	// a window kept to its pace is held by its reading alone: a turn past
+	// its line costs a wait of minutes, not the rest of the window
+	caps.Paces = nil
 	al, ok := allowances(a.UsageAgent())[a.User]
 	return al, caps, ok
 }
@@ -271,14 +288,15 @@ func (s turnSpend) guess() float64 {
 }
 
 // userCapped says whether c's account has a usage limit the user set on it
-// (a share of its windows, or an amount): not only a Codex account set not
+// (a share of its windows, or an amount): not a pace alone, which keeps
+// it to no turn at a time, and not only a Codex account set not
 // to spend its credits, which holds it at 100% of a window and sets no
 // limit of the user's own. A turn near that alone, with no other account
 // or member to go to, is sent and not made to wait for the one before it
 // (tmr11235 on X: one account at 95%, no cap, queued).
 func userCapped(c candidate) bool {
 	a := c.p.Account
-	return a != nil && c.p.CapsOf(a.User).Holds()
+	return a != nil && c.p.CapsOf(a.User).HoldsAt()
 }
 
 // nearCapAgain reads the usage of c's account, near its cap and at used
@@ -286,11 +304,21 @@ func userCapped(c candidate) bool {
 // again before the turn goes, waiting at most carefulWait: when a turn on
 // it came back since it was last read (ended), as a reply tells what was
 // used as it begins, without its own turn, and what that turn spent is in
-// no reading yet; and when this turn waited for the one before it and
-// nothing has told the account's usage since (the reply before it said
-// nothing of it). It says whether it read it: the reading then has every
-// turn come back before it.
-func nearCapAgain(ctx context.Context, c candidate, used, ahead float64, waited bool, ended time.Time) bool {
+// no reading yet; when turns came back that no reading is known to have
+// (unread), though one came back since the last of them, as magpie reads
+// one every minute it is asked: left so, those turns stayed ahead of it
+// and of every reading after, and an account held by them stayed held
+// till its window renewed (#7877). Such a reading isn't taken to have
+// them, as it is dated when it came back (loginUsageEntry's at), and one
+// asked before the last turn was spent at the vendor hasn't it: counted
+// as read, that turn was taken to have spent nothing, and a four-point
+// turn went at 88% of a 90% cap (TestCapOverrunAfterAFailedRead at -cpu
+// 1; TestNearCapReadAskedBeforeATurnEnded).
+// And when this turn waited for the one before it and nothing has told
+// the account's usage since (the reply before it said nothing of it). It
+// says whether it read it well: the reading then has every turn come back
+// before it.
+func nearCapAgain(ctx context.Context, c candidate, used, ahead float64, waited bool, ended time.Time, unread bool) bool {
 	now, ok := nearCapOf(c, time.Now(), nearCapPoints+ahead)
 	if !ok {
 		return false // renewed
@@ -298,12 +326,20 @@ func nearCapAgain(ctx context.Context, c candidate, used, ahead float64, waited 
 	a := c.p.Account
 	at, _, read := usageRead(a.UsageAgent(), a.User)
 	spent := !ended.IsZero() && (!read || ended.After(at))
-	if !spent && !(waited && now == used) {
+	if !spent && !unread && !(waited && now == used) {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(ctx, carefulWait)
 	defer cancel()
-	return readUsageNow(ctx, a.UsageAgent(), a.User)
+	if !readUsageNow(ctx, a.UsageAgent(), a.User) {
+		return false
+	}
+	// a read that came back failed kept the reading before it, which
+	// hasn't the turns come back since: counted as read, they were taken
+	// to have spent nothing, and an eighth four-point turn went at 88% of
+	// a 90% cap (#9137)
+	_, failed, _ := usageRead(a.UsageAgent(), a.User)
+	return !failed
 }
 
 // nearCapHeld is how c's account is held as its turn goes, near its cap
@@ -326,11 +362,13 @@ func (s *Server) nearCapHeld(c candidate, now time.Time) *capHold {
 	if turn+ahead <= 0 {
 		return nil
 	}
-	h := al.CapHeldWithin(c.model, caps, turn+ahead, now)
+	h := al.CapHeldWithin(c.windowsModel(), caps, turn+ahead, now)
 	if h == nil {
 		return nil
 	}
-	return &capHold{cap: h.Cap, used: h.Used, back: h.Back, turn: turn + ahead, ahead: ahead}
+	held := capHoldOf(h, c.p.Account, caps)
+	held.turn, held.ahead = turn+ahead, ahead
+	return held
 }
 
 // phaseQueue is the phase of a request that waits, before any try is begun,

@@ -73,9 +73,9 @@ function server(lang, shared, asked, contents, posts) {
 }
 
 const L = {
-  en: { all: "All computers", here: "This computer", on: "Claude Code · on studio", key: "Computer", stays: "What was said stays on studio: sync shares the usage alone.",
+  en: { all: "All computers", here: "This computer", on: "Claude Code · on studio", key: "Computer", stays: "What was said stays on studio.",
     tick: "Usage: this computer's calls, for the Usage page on the others" },
-  zh: { all: "全部电脑", here: "本机", on: "Claude Code · 在 studio", key: "电脑", stays: "对话内容留在 studio 上：同步只共享用量。",
+  zh: { all: "全部电脑", here: "本机", on: "Claude Code · 在 studio", key: "电脑", stays: "对话内容留在 studio 上。",
     tick: "用量：本机的请求，在其他电脑的用量页里显示" },
 };
 
@@ -197,12 +197,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // Usage is under the form's Advanced, folded while nothing in it is set
         const adv = form.locator("details.sync-advanced");
         assert.equal(await adv.evaluate((d) => d.open), false, "Advanced open with nothing in it set");
-        await adv.locator("summary").evaluate((e) => e.scrollIntoView({ block: "center" }));
+        // brought into sight by the wheel, as a reader does: with both
+        // scrolled there by scrollIntoView, WebKit left the tick's foot
+        // 0.94px under the view's, and Playwright's click scrolled the
+        // rest (#5155)
+        await reader.reach(p, adv.locator("summary"));
         await adv.locator("summary").click();
         const tick = form.locator("label.tick", { hasText: w.tick });
-        // Back up by itself's rows under the form put the tick, at the
-        // page's end, under Settings' held tabs: bring it into the open
-        await tick.evaluate((e) => e.scrollIntoView({ block: "center" }));
+        await reader.reach(p, tick);
         assert.equal(await tick.locator("input").isChecked(), false, "off unless picked");
         const top = () => p.locator("#view-settings").evaluate((v) => v.scrollTop);
         // the fold just opened: measure once the page has stopped moving

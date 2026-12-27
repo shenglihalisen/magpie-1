@@ -1,6 +1,6 @@
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const assets = path.resolve(__dirname, "../../assets");
+const assets = path.resolve(process.env.MAGPIE_ASSETS || path.resolve(__dirname, "../../assets"));
 
 const sum = (rows) => ({
   calls: rows.length, errors: rows.filter((r) => r.status >= 400).length,
@@ -23,6 +23,9 @@ function fixture(lang, theme, events, options = {}) {
   let serial = 0;
   let lan = !!options.lan;
   let accountGroups = structuredClone(options.accountGroups || []);
+  // the Gateway page's Hide usage, as settings.json keeps it
+  // (gateway-key-usage); options.refuseUsage: it can't be saved
+  let usageHidden = !!options.usageHidden;
   let lanKeyID = "", rotations = 0, lanSecret = "";
   const secrets = new Map([["laptop", "fixture-laptop"], ["server", "fixture-server"], ["work", "fixture-work"]]);
   // options.lanURLs is the test's own list, so it can take the network away
@@ -46,7 +49,7 @@ function fixture(lang, theme, events, options = {}) {
     ...(container().containerHost ? { lanContainerHost: container().containerHost } : {}),
     ...(lan && options.lazyCat ? { lanLazyCat: options.lazyCat, ...(options.lazyCatBox ? { lanLazyCatBox: true } : {}) } : {}), fx: { rate: 7.2, at: new Date().toISOString() },
     ...(options.publicURL ? { gateway: "http://127.0.0.1:3999", ...publicURL() } : {}),
-    // options.settings: more of settings.json, as Settings › Privacy's masking
+    // options.settings: more of settings.json, as Settings › Privacy & Security's masking
     ...(options.settings || {}) });
   const rows = [
     { callerKeyId: "laptop", callerKeyName: "Laptop", in: 100, out: 10, cost: 0.1 },
@@ -114,7 +117,14 @@ function fixture(lang, theme, events, options = {}) {
     }
     // options.keysError: the list can't be read
     if (url.pathname === "/api/caller-keys" && options.keysError) return route.fulfill({ status: 500, json: { error: options.keysError } });
-    if (url.pathname === "/api/caller-keys") return json({ keys, accountGroups });
+    if (url.pathname === "/api/caller-keys") return json({ keys, accountGroups, usageHidden, skydive: options.skydive });
+    if (url.pathname === "/api/settings/gateway-key-usage") {
+      const body = req.postDataJSON();
+      events.push({ action: "gateway-key-usage", body });
+      if (options.refuseUsage) return route.fulfill({ status: 500, json: { error: options.refuseUsage } });
+      usageHidden = !!body.hidden;
+      return json({ usageHidden });
+    }
     // options.accountGroups: named sets of accounts a key's list names as
     // "@<id>" or "!@<id>" (LeiWang_2000 on X), saved and removed as
     // access.SaveAccountGroup and RemoveAccountGroup do
@@ -136,6 +146,9 @@ function fixture(lang, theme, events, options = {}) {
       }
       return json({ groups: accountGroups });
     }
+    // options.nameable: the models each key may name (?key=<id>, the
+    // server's access.MayName); a key not in it, every model
+    const nameable = options.nameable?.[url.searchParams.get("key")];
     if (url.pathname === "/api/caller-keys/models") return json({ models: [
       ...(options.groups ? [
         { id: "group/coding", name: "Coding", group: true },
@@ -151,7 +164,7 @@ function fixture(lang, theme, events, options = {}) {
       ] : []),
       // options.remote: a Remote magpie, Office, and its models
       ...(options.remote ? [{ id: "office/codex/gpt-5.5", name: "GPT-5.5", provider: "office", providerName: "Office" }] : []),
-    ], accounts: options.accounts === false ? [] : [
+    ].filter((m) => !nameable || nameable.includes(m.id)), accounts: options.accounts === false ? [] : [
       { id: "relay/me@example.com", name: "me@example.com", provider: "relay", providerName: "Relay", account: true, plan: "Pro" },
       { id: "relay/spare@example.com", name: "spare@example.com", provider: "relay", providerName: "Relay", account: true },
       { id: "openai/k-1a2b3c", name: "k-1a2b3c", provider: "openai", providerName: "OpenAI", key: true },
@@ -182,15 +195,20 @@ function fixture(lang, theme, events, options = {}) {
         if (!body.name.trim()) return route.fulfill({ status: 400, json: { error: "Use a name between 1 and 120 characters" } });
         // a value of the user's own, checked as access.ownSecret does
         if (body.secret !== undefined && body.secret.trim().length < 8) return route.fulfill({ status: 400, json: { error: "Use a key between 8 and 256 characters" } });
+        if (body.secret !== undefined && (options.upstreamKeys || []).includes(body.secret.trim()) && !body.upstream) return route.fulfill({ status: 400, json: { error: "This is one of your providers' API keys: give the gateway key a value of its own" } });
         const id = "new-key-" + (++serial);
         secret = body.secret?.trim() || "fixture-created-" + serial;
         secrets.set(id, secret);
-        keys.push({ id, name: body.name, masked: body.secret ? "…" + secret.slice(-4) : "sk-magpie-key-…created" });
+        keys.push({ id, name: body.name, masked: body.secret ? "…" + secret.slice(-4) : "sk-magpie-key-…created", ...(body.group ? { group: body.group } : {}) });
+        // made in a group, it takes the group's settings (access.shareGroup)
+        const from = body.group && keys.find((o) => o.id !== id && o.group === body.group);
+        if (from) shareGroup(keys, from);
       }
       if (action === "rename-key") k.name = body.name;
       if (action === "rotate-key") {
         // a value of the user's own, checked as access.ownSecret does
         if (body.secret !== undefined && body.secret.trim().length < 8) return route.fulfill({ status: 400, json: { error: "Use a key between 8 and 256 characters" } });
+        if (body.secret !== undefined && (options.upstreamKeys || []).includes(body.secret.trim()) && !body.upstream) return route.fulfill({ status: 400, json: { error: "This is one of your providers' API keys: give the gateway key a value of its own" } });
         secret = body.secret?.trim() || "fixture-rotated-" + (++rotations);
         secrets.set(k.id, secret);
         if (k.id === lanKeyID) lanSecret = secret;
@@ -200,6 +218,8 @@ function fixture(lang, theme, events, options = {}) {
       if (action === "on-key" || action === "off-key") k.off = action === "off-key";
       if (action === "admin-key") k.admin = body.admin || undefined;
       if (action === "memory-key") k.memory = body.memory || undefined;
+      if (action === "library-key") k.library = body.library || undefined;
+      if (action === "usage-key") k.usage = body.usage || undefined;
       if (action === "limit-key") {
         // what a key has used is the fixture's; a new limit starts unused
         const usedOf = (l) => {
@@ -208,6 +228,8 @@ function fixture(lang, theme, events, options = {}) {
           const w = l.period === "account" && (options.accountWindows || []).find((w) => w.account === l.account && w.window === l.accountWindow);
           return { period: l.period, days: l.days, hours: l.hours, start: w ? w.start : new Date().toISOString(), reset: w ? w.reset : new Date(Date.now() + span).toISOString(),
             ...(l.period === "account" ? { account: l.account, accountWindow: l.accountWindow } : {}),
+            // a month of its own (OoopsHh on X), as budget.Status carries it
+            ...(l.monthly ? { monthly: l.monthly } : {}),
             // a stop's share is the window's as the test lists it (its used)
             ...(l.usedPct ? { usedPct: l.usedPct, accountUsed: w?.used || 0, stopped: (w?.used || 0) >= l.usedPct } : {}),
             calls: 0, tokens: 0, cost: 0, tokenLimit: l.tokens, costLimit: l.cost, tokensLeft: l.tokens, costLeft: l.cost, spent: false,
@@ -244,15 +266,23 @@ function fixture(lang, theme, events, options = {}) {
       if (action === "accounts-key") k.accounts = body.accounts?.length ? body.accounts : undefined;
       if (action === "mcp-key") k.mcp = body.mcp?.length ? body.mcp : undefined;
       if (action === "quotas-key") k.quotas = body.quotas || undefined;
+      if (action === "kinds-key") k.kinds = body.kinds || undefined;
       // as access.Update: a whole number from 0 (no limit) to 1000
       if (action === "concurrency-key") {
         if (!Number.isInteger(body.maxConcurrency) || body.maxConcurrency < 0 || body.maxConcurrency > 1000) return route.fulfill({ status: 400, json: { error: "Concurrency: a whole number from 0 to 1000" } });
         k.maxConcurrency = body.maxConcurrency || undefined;
+        // noQueue beside it, kept when left out
+        if (typeof body.noQueue === "boolean") k.noQueue = body.noQueue || undefined;
       }
       if (action === "sessions-key") {
         if (!Number.isInteger(body.maxSessions) || body.maxSessions < 0 || body.maxSessions > 1000) return route.fulfill({ status: 400, json: { error: "Sessions at once: a whole number from 0 to 1000" } });
         k.maxSessions = body.maxSessions || undefined;
       }
+      if (action === "skydive-key") {
+        if (!Number.isInteger(body.skydiveMinutes) || body.skydiveMinutes < 0 || body.skydiveMinutes > 1440) return route.fulfill({ status: 400, json: { error: "Skydive a day: a whole number of minutes from 0 to 1440" } });
+        k.skydiveMinutes = body.skydiveMinutes || undefined;
+      }
+      if (action === "efforts-key") k.effortMin = body.effortMin || undefined, k.effortMax = body.effortMax || undefined;
       if (action === "tier-key") k.serviceTier = body.serviceTier || undefined;
       if (action === "routing-key") k.routing = body.routing || undefined;
       if (action === "redact-key") k.redact = body.redact === "on" || body.redact === "off" ? body.redact : undefined;
@@ -264,6 +294,17 @@ function fixture(lang, theme, events, options = {}) {
         keys.splice(body.index, 0, ...keys.splice(keys.indexOf(k), 1));
       }
       if (action === "copy-key") secret = k.id === lanKeyID ? lanSecret : secrets.get(k.id);
+      // a key's group, as access.Update keeps it (Firefox on Discord):
+      // a key joining takes the group's settings from a key in it
+      if (action === "group-key") {
+        const g = (body.group || "").trim();
+        if ([...g].length > 60) return route.fulfill({ status: 400, json: { error: "Use a group name of at most 60 characters" } });
+        if (g && (k.lan || k.id === lanKeyID || k.readOnly || k.browser || k.issuer || k.expires)) return route.fulfill({ status: 400, json: { error: "This key can't be in a group" } });
+        k.group = g || undefined;
+        const from = g && keys.find((o) => o !== k && o.group === g);
+        if (from) shareGroup(keys, from);
+      }
+      if (KEY_GROUP_SHARED.has(action) && k?.group) shareGroup(keys, k);
       return json({ keys, accountGroups, secret });
     }
     if (url.pathname === "/api/copy") { events.push({ action: "clipboard", body: req.postDataJSON() }); return json({}); }
@@ -275,6 +316,19 @@ function fixture(lang, theme, events, options = {}) {
     const file = path.join(assets, url.pathname === "/" ? "index.html" : url.pathname);
     await route.fulfill({ body: await fs.readFile(file), contentType: { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png" }[path.extname(file)] });
   };
+}
+// what the keys of a group share (access.groupShared), copied from one to
+// the rest of its group as access.shareGroup does; what each has used
+// stays its own
+const KEY_GROUP_SHARED = new Set(["limit-key", "models-key", "aliases-key", "accounts-key", "mcp-key", "quotas-key", "kinds-key",
+  "concurrency-key", "sessions-key", "skydive-key", "efforts-key", "tier-key", "routing-key", "redact-key"]);
+const KEY_GROUP_FIELDS = ["limit", "moreLimits", "models", "aliases", "accounts", "mcp", "quotas", "kinds",
+  "maxConcurrency", "noQueue", "maxSessions", "skydiveMinutes", "effortMin", "effortMax", "serviceTier", "redact", "routing"];
+function shareGroup(keys, from) {
+  for (const o of keys) {
+    if (o === from || o.group !== from.group) continue;
+    for (const f of KEY_GROUP_FIELDS) o[f] = from[f] === undefined ? undefined : structuredClone(from[f]);
+  }
 }
 // keyAction picks Rotate key or Remove from a key's … menu
 async function keyAction(page, row, label) {

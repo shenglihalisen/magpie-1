@@ -5,8 +5,18 @@ import (
 	"strings"
 
 	"github.com/yetone/magpie/internal/catalog"
-	"github.com/yetone/magpie/internal/lazyre"
 )
+
+// PersistentEffort is Codex's Persistent mode (持续模式 in its app): a
+// level the ChatGPT backend lists on the models that have it (GPT-6.3
+// Astra), which Codex sends as reasoning effort "disabled" with the
+// entry's persistent_instructions (codex-rs protocol
+// openai_models/reasoning_effort.rs). The Codex app offers it on a model
+// whose entry lists it. Never added to an OpenAI model whose vendor
+// doesn't list it: only a group with such a member offers it beside the
+// others. Another vendor's model has it in magpie's Codex catalog
+// (codexcat's persistentHere), sent its own strongest level.
+const PersistentEffort = "persistent"
 
 // Codex's Ultra is not a level an API takes: Codex sends the model its max
 // (or the entry's multi_agent_reasoning_effort) and, on a thread at
@@ -28,9 +38,6 @@ func ultraFamily(bare string) bool {
 	f := catalog.FamilyOf(bare)
 	return len(f.Version) > 0 && ultraFamilies[f.Name]
 }
-
-// datedSuffix is a snapshot's date after a model's id (-2026-09-14, -20260914).
-var datedSuffix = lazyre.New(`-(\d{4}-\d{2}-\d{2}|\d{8})$`)
 
 // OffersUltra reports whether Codex offers its Ultra on the model, by the id
 // a vendor serves it under: openai/gpt-6.1-sol on a relay, a dated snapshot,
@@ -54,5 +61,7 @@ func withUltra(model string, efforts []string) []string {
 	if !slices.Contains(efforts, "max") || slices.Contains(efforts, "ultra") || !OffersUltra(model) {
 		return efforts
 	}
-	return append(slices.Clone(efforts), "ultra")
+	// right after max: Persistent, where a list has it, stays last
+	i := slices.Index(efforts, "max") + 1
+	return slices.Insert(slices.Clone(efforts), i, "ultra")
 }

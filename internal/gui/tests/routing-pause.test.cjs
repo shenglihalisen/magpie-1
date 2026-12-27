@@ -36,8 +36,8 @@ const route = {
 };
 
 const words = {
-  en: { aside: "a/glm is paused by rule 1 (14:00–18:00 Mon–Fri), so it is left out until that ends.", title: "1. 14:00–18:00 Mon–Fri → pause A · glm", pause: "pause", send: "send to", edit: "Edit", add: "Add a rule", save: "Save", bare: "Rule 2: a pause needs hours, days, agents or folders. Add one with its +, or remove the rule from its ⋯ menu", warn: "left out of the group then: not tried, not a fallback", length: "Conversation length", hours: "Hours and days", toPause: "Pause the model instead" },
-  zh: { aside: "a/glm 被规则 1（周一–周五 14:00–18:00）暂停，在此之前不会被调用。", title: "1. 周一–周五 14:00–18:00 → 暂停 A · glm", pause: "暂停", send: "先发给", edit: "编辑", add: "添加规则", save: "保存", bare: "第 2 条规则：暂停需要设时段、星期、Agent 或文件夹。用它的 + 添加，或在它的 ⋯ 菜单里删除这条规则", warn: "这段时间移出分组：不会被调用，也不做备用", length: "对话长度", hours: "时段", toPause: "改为暂停该模型" },
+  en: { aside: "a/glm is paused by rule 1 (14:00–18:00 Mon–Fri), so it is left out until that ends.", title: "1. 14:00–18:00 Mon–Fri → pause A · glm", pause: "pause", send: "send to", edit: "Edit", add: "Add a rule", save: "Save", bare: "Rule 2: a pause needs hours, days, agents, folders or a token limit. Add one with its +, or remove the rule from its ⋯ menu", warn: "left out of the group then: not tried, not a fallback", length: "Conversation length", hours: "Hours and days", toPause: "Pause the model instead" },
+  zh: { aside: "a/glm 被规则 1（周一–周五 14:00–18:00）暂停，在此之前不会被调用。", title: "1. 周一–周五 14:00–18:00 → 暂停 A · glm", pause: "暂停", send: "先发给", edit: "编辑", add: "添加规则", save: "保存", bare: "第 2 条规则：暂停需要设时段、星期、Agent、文件夹或 Token 限额。用它的 + 添加，或在它的 ⋯ 菜单里删除这条规则", warn: "这段时间移出路由组：不会被调用，也不做备用", length: "对话长度", hours: "时段", toPause: "改为暂停该模型" },
   "zh-TW": { pause: "暫停", send: "先發給", edit: "編輯", add: "新增規則", save: "儲存" },
   ja: { pause: "一時停止", send: "送信先" },
   de: { pause: "pausieren", send: "senden an" },
@@ -168,9 +168,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       // not saved without hours, days or agents
       const saveBtn = ed.locator("button.primary", { hasText: w.save });
-      await press(page, saveBtn);
-      await page.waitForFunction(() => document.querySelector("#status").textContent).catch(() => {});
-      assert.equal(await page.locator("#status").textContent(), w.bare, JSON.stringify(posts));
+      await saveBtn.click();
+      // the refusal itself is waited for: a wait that times out says so, and
+      // never leaves an empty line to compare. The line goes after a few
+      // seconds, its title stays: the two tell a line gone by from none said
+      await page.waitForFunction((s) => document.querySelector("#status").textContent === s, w.bare).catch(async (e) => {
+        const s = await page.locator("#status").evaluate((el) => ({ text: el.textContent, title: el.title }));
+        assert.fail(`#status never read the refusal: ${JSON.stringify(s)}, posts ${JSON.stringify(posts)}: ${e.message}`);
+      });
       assert.equal(posts.filter((p) => p.path === "/api/groups/save").length, 0);
 
       // its hours typed: saved as pause:true, the tokens it had gone
@@ -178,7 +183,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await tm2.locator("input").nth(0).fill("09:00");
       await tm2.locator("input").nth(1).fill("12:00");
       await tm2.locator("input").nth(1).blur();
-      await press(page, saveBtn);
+      await saveBtn.click();
       await page.waitForFunction(() => !document.querySelector(".rt-gedit"));
       const save = posts.find((p) => p.path === "/api/groups/save");
       assert(save, `saved: ${JSON.stringify(posts)}`);

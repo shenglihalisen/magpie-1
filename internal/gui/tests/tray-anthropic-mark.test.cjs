@@ -111,8 +111,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const row = page.locator("#trayClaudeRow");
         await row.waitFor();
         assert.equal((await row.locator(".name").textContent()).trim(), name);
-        const sub = (await row.locator(".sub").textContent()).trim();
-        assert.match(sub, /A\\/, "the sub names the A\\ mark: " + sub);
+        // the two logos say it: no line of words under the name
+        assert.equal(await row.locator(".sub").count(), 0);
         const opts = row.locator("#trayClaudeSegs .opt");
         assert.equal(await opts.count(), 2);
         assert.deepEqual(await opts.evaluateAll((bs) => bs.map((b) => b.querySelector("[aria-label]")?.getAttribute("aria-label"))), ["Claude", "Anthropic"]);
@@ -120,6 +120,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         for (const i of [0, 1]) {
           const box = await opts.nth(i).locator(".ic").boundingBox();
           assert(box && box.width >= 12 && box.height >= 12, "logo " + i + " drawn: " + JSON.stringify(box));
+          // the size of a word in the strip, not a row's 22px icon
+          assert(box.height <= 15, "logo " + i + " larger than the words beside it: " + JSON.stringify(box));
         }
         assert.equal(await opts.nth(1).locator("path").first().evaluate((p) => p.getAttribute("fill")), "currentColor");
         // Claude's logo, as before

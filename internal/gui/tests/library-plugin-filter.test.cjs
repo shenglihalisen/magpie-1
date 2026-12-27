@@ -4,7 +4,8 @@
 // Show all brings the rest back, and nothing is given or taken from an
 // agent on the way. The skills' filter matches the plugin's name too.
 // Every language, both engines, at 420 and 1100. No backend: the API is
-// faked, and any write to it fails the test.
+// faked, and any write to it fails the test. Skills open on their In the
+// library part.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -43,8 +44,9 @@ function tr(lang, key, vars = {}) {
 function server(lang, writes) {
   return async (route) => {
     const url = new URL(route.request().url());
-    if (route.request().method() !== "GET" && url.pathname.startsWith("/api/library")) writes.push(url.pathname);
     const json = (data) => route.fulfill({ json: data });
+    if (url.pathname === "/api/library/market/translate") return json({ texts: [] });
+    if (route.request().method() !== "GET" && url.pathname.startsWith("/api/library")) writes.push(url.pathname);
     if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:true};` });
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: { lang, theme: "light" } });
@@ -73,7 +75,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await t.test(`${lang} ${width} ${tab}`, async () => {
         const ctx = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce" });
         t.after(() => ctx.close());
-        await ctx.addInitScript((tab) => { try { localStorage.setItem("magpie.libTab", tab); } catch {} }, tab);
+        await ctx.addInitScript((tab) => { try { localStorage.setItem("magpie.libTab", tab); localStorage.setItem("magpie.mcpPart", "servers"); localStorage.setItem("magpie.skillPart", "library"); } catch {} }, tab);
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
         page.setDefaultNavigationTimeout(60000);

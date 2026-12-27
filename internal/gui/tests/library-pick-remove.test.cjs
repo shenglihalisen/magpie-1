@@ -11,6 +11,8 @@
 // the change refuses stays too. Chromium and WebKit, 1100px and 390px, in
 // en, zh, zh-TW, ja and de; no click moves the page, nothing runs off it
 // sideways. No backend: the API is faked here.
+// The Skills tab opens on its library's part (the Library's tabs are in
+// parts).
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -54,6 +56,7 @@ function server(lang, state, posts) {
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: { lang, theme: "light" } });
     if (url.pathname === "/api/library") return json(lib(state.skills));
+    if (url.pathname === "/api/library/market/translate") return json({ texts: [] });
     if (url.pathname.startsWith("/api/library/") && req.method() === "POST" && !url.pathname.endsWith("/reveal")) {
       const body = req.postDataJSON(), what = url.pathname.replace("/api/library/", "");
       posts.push({ what, body });
@@ -143,7 +146,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const state = { skills: [gh("pack-a"), gh("pack-b"), gh("pack-c"), local("keep-me"), local("notes"), local("stuck")] };
         const posts = [], errors = [];
         const ctx = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce" });
-        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "library"); } catch {} });
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
         page.setDefaultNavigationTimeout(60000);

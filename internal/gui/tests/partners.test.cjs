@@ -81,7 +81,7 @@ async function openSheet(page) {
   await page.locator("#addProvider").click();
   const sheet = page.locator("#addSheet");
   await sheet.locator(".tile").first().waitFor();
-  await sheet.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
+  await sheet.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished.catch(() => {}))));
   return sheet;
 }
 
@@ -183,6 +183,16 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       await sheet.locator(".tile", { hasText: "Acme AI" }).click();
       await page.locator("#modal .editor").getByRole("button", { name: "Get a key ↗" }).click();
+      // the keys page is counted when it opens, from magpie's own dialog
+      // (openKeysPage): Cancel opens and counts nothing
+      const dlg = page.locator("dialog.action-confirm");
+      await dlg.locator("button.text:not(.primary)").click();
+      await dlg.waitFor({ state: "detached" });
+      await page.waitForTimeout(100);
+      assert.deepEqual(counted.slice(1), [{ what: "opened", ids: ["acme"] }]);
+      await page.locator("#modal .editor").getByRole("button", { name: "Get a key ↗" }).click();
+      assert.equal(await dlg.locator(".link-host").textContent(), "acme.example");
+      await dlg.locator("button.primary").click();
       await page.waitForTimeout(100);
       assert.deepEqual(counted.slice(1), [{ what: "opened", ids: ["acme"] }, { what: "keys", ids: ["acme"] }]);
       await page.context().close();

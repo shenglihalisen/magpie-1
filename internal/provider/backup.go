@@ -5,7 +5,10 @@ package provider
 
 import (
 	"context"
+	"path/filepath"
 	"slices"
+	"strings"
+	"time"
 
 	"github.com/yetone/magpie/internal/plugin"
 )
@@ -85,6 +88,14 @@ func RestoreGroups(gs []Group) error {
 		}
 		g.Auto = false
 		if i := slices.IndexFunc(f.Groups, func(x Group) bool { return x.ID == g.ID }); i >= 0 {
+			// Keep this computer's manual stage pin when restoring a backup
+			// that does not carry one of its own.
+			if g.First == "" && !g.Hidden && !f.Groups[i].Hidden && f.Groups[i].First != "" {
+				g.First = pinKept(providerEntries(), f.Groups, f.Groups[i], g, false)
+			}
+			if !g.Hidden && !f.Groups[i].Hidden {
+				g.savedOver(providerEntries(), f.Groups[i])
+			}
 			f.Groups[i] = g
 		} else {
 			f.Groups = append(f.Groups, g)
@@ -97,12 +108,12 @@ func RestoreGroups(gs []Group) error {
 // from another computer: one not among them goes, one that came without
 // keys keeps the keys it has here, and an access key or balance token it
 // came without is kept too (KeepSecrets). Which account an agent is kept
-// signed in to (KeepLogin, KeepLoginAs, SwitchOnly, AutoSwitch), whether its app is
+// signed in to (KeepLogin, KeepLoginAs, SwitchOnly, AutoSwitch, Isolated), whether its app is
 // restarted to follow (RestartApp), and whether a Remote magpie that is
 // this magpie is used anyway (KeepSelf), is this computer's own:
 // one person signs in to a personal account at home and a work account at
 // the office, and sync set each computer to the other's every day. A
-// provider kept on this computer (ThisDevice) is neither replaced nor
+// provider kept on this computer (OnThisDevice) is neither replaced nor
 // removed by them.
 func Mirror(ps []Provider, gs []Group) error { return mirror(ps, gs, false) }
 
@@ -129,43 +140,86 @@ func mirror(ps []Provider, gs []Group, settingsHere bool) error {
 			continue
 		}
 		// a provider kept on this computer isn't replaced by another
-		// computer's copy of its id, and one another computer kept is not
-		// here to be taken in
-		if p.ThisDevice || here[p.ID].ThisDevice {
+		// computer's copy of its id, and one another computer keeps (one
+		// on its loopback, from a magpie that still sent it) is not here
+		// to be taken in
+		if p.OnThisDevice() || here[p.ID].OnThisDevice() {
 			continue
 		}
 		if h, ok := here[p.ID]; ok {
 			p = KeepSecrets(p, h, p.Key == "" && len(p.Keys) == 0)
 			p.KeepLogin, p.KeepLoginAs, p.SwitchOnly, p.RestartApp = h.KeepLogin, h.KeepLoginAs, h.SwitchOnly, h.RestartApp
 			p.KeepSelf, p.AutoSwitch, p.AutoSwitchSet = h.KeepSelf, h.AutoSwitch, h.AutoSwitchSet
+			p.PiAutoSwitch, p.PiPool = h.PiAutoSwitch, slices.Clone(h.PiPool)
+			p.CodexContinue = h.CodexContinue
+			p.Isolated = h.Isolated
 			if settingsHere {
 				p = WithSettingsOf(p, h)
 			}
 		} else {
 			p.KeepLoginAs = "" // an account signed in on the other computer
+			p.Isolated = false // the other computer's Claude Code, not this one's
 			p.KeepSelf = false // kept on the other computer, of a magpie that isn't this one
 			// automatic switching is turned on here only by a word given here
 			p.AutoSwitch, p.AutoSwitchSet = false, false
+			p.PiAutoSwitch, p.PiPool = false, nil
+			p.CodexContinue = ""
+
 		}
 		out = append(out, p)
 	}
 	for _, h := range f.Providers { // and those kept here stay, whatever the others have
-		if h.ThisDevice {
+		if h.OnThisDevice() {
 			out = append(out, h)
 		}
 	}
 	f.Providers = out
 	before := f.Groups
+	hereGroups := map[string]Group{}
+	for _, g := range before {
+		if !g.Hidden {
+			hereGroups[g.ID] = g
+		}
+	}
 	f.Groups = slices.DeleteFunc(slices.Clone(gs), func(g Group) bool { return g.ID == "" || g.ID != GroupSlug(g.ID) })
+	for i := range f.Groups {
+		g := &f.Groups[i]
+		if g.Hidden {
+			continue
+		}
+		// Group.First (an account or folded member pinned on the Routing
+		// stage) is this computer's own: keep what is pinned here across
+		// syncs, but for an edit that puts another member first (pinKept),
+		// and never take another computer's pin in.
+		if h, ok := hereGroups[g.ID]; ok {
+			entries := providerEntries()
+			g.First = pinKept(entries, f.Groups, h, *g, false)
+			g.savedOver(entries, h)
+		} else {
+			g.First, g.RoutedAt, g.BehindAt = "", time.Time{}, nil
+		}
+	}
+	// each as edited on the computer it came from, not here now
+	f.stamps = stampGiven
 	if err := store(f); err != nil {
 		return err
 	}
-	// the groups the other computer doesn't have are gone here too
+	// the groups the other computer doesn't have are gone here too, but
+	// one new here that went by the id before is that group, renamed there
 	var gone []string
 	for _, g := range before {
-		if !g.Hidden && !slices.ContainsFunc(f.Groups, func(n Group) bool { return n.ID == g.ID && !n.Hidden }) {
-			gone = append(gone, g.ID)
+		if g.Hidden || slices.ContainsFunc(f.Groups, func(n Group) bool { return n.ID == g.ID && !n.Hidden }) {
+			continue
 		}
+		i := slices.IndexFunc(f.Groups, func(n Group) bool {
+			_, had := hereGroups[n.ID]
+			return !n.Hidden && !had && slices.Contains(n.Former, g.ID)
+		})
+		if i < 0 {
+			gone = append(gone, g.ID)
+			continue
+		}
+		groupRenamed(g.ID, f.Groups[i].ID)
 	}
 	groupsGone(gone)
 	return nil
@@ -189,12 +243,19 @@ func Carried(keys bool) ([]plugin.Entry, error) {
 		if plugin.IsPath(e.Spec) {
 			continue
 		}
-		if !keys {
-			e.Options = withoutSecretOptions(e.Options)
-		}
+		e.Options = CarriedOptions(e.Options, keys)
 		out = append(out, e)
 	}
 	return out, nil
+}
+
+// CarriedOptions is a plugin's options as another computer gets them:
+// without keys, those whose names look like one are left out.
+func CarriedOptions(opts map[string]any, keys bool) map[string]any {
+	if keys {
+		return opts
+	}
+	return withoutSecretOptions(opts)
 }
 
 // withoutSecretOptions is opts without the values whose names look like a
@@ -227,21 +288,56 @@ func withoutSecretOptions(opts map[string]any) map[string]any {
 	return out
 }
 
-// AddPlugins installs the plugins another computer has (Carried) that
-// aren't here, the way the Plugins page adds one, and hands each a
-// deprecated built-in it serves (HandOver). It never takes a plugin away
-// or changes one already here; a removal is davsync's, which tracks the
-// plugins both sides had at the last sync. It returns the specs added and why the others couldn't be.
-func AddPlugins(ctx context.Context, es []plugin.Entry) (added []string, failed map[string]error) {
+// PluginsNotHere is what of the plugins another computer has (Carried)
+// AddPlugins installs here: those of no package this computer has, each
+// package once. An import and magpie restore name them first.
+func PluginsNotHere(es []plugin.Entry) []plugin.Entry {
 	here := map[string]bool{}
 	for _, e := range plugin.Load().Plugins {
 		here[plugin.Name(e.Spec)] = true
 	}
+	var out []plugin.Entry
 	for _, e := range es {
+		// as an add takes it (plugin.AddExact)
+		e.Spec = plugin.WithoutUser(strings.TrimSpace(e.Spec))
 		if e.Spec == "" || plugin.IsPath(e.Spec) || here[plugin.Name(e.Spec)] {
 			continue
 		}
 		here[plugin.Name(e.Spec)] = true
+		out = append(out, e)
+	}
+	return out
+}
+
+// LocalPluginNames names the plugins added here from a folder or a file,
+// which a backup file doesn't carry: each by the name its package.json
+// gives, else its folder's or file's own, never its path.
+func LocalPluginNames() []string {
+	var out []string
+	for _, e := range plugin.Load().Plugins {
+		if !plugin.IsPath(e.Spec) {
+			continue
+		}
+		n := plugin.PackageName(e.Spec)
+		if n == e.Spec {
+			n = filepath.Base(plugin.Target(e.Spec))
+		}
+		if !slices.Contains(out, n) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// AddPlugins installs the plugins another computer has (Carried) that
+// aren't here, the way the Plugins page adds one, and hands each a
+// deprecated built-in it serves (HandOver). It never takes a plugin away
+// or changes one already here; a removal is davsync's, which tracks the
+// plugins both sides had at the last sync. With plugin.KeepHere a Git one
+// whose package turns out to be here isn't put in its place either. It
+// returns the specs added and why the others couldn't be.
+func AddPlugins(ctx context.Context, es []plugin.Entry) (added []string, failed map[string]error) {
+	for _, e := range PluginsNotHere(es) {
 		// the package that computer installed, as it has it: never
 		// taken for a community plugin's name, or held while the
 		// community's list can't be read
@@ -260,7 +356,7 @@ func AddPlugins(ctx context.Context, es []plugin.Entry) (added []string, failed 
 			if failed == nil {
 				failed = map[string]error{}
 			}
-			failed[plugin.WithoutUser(e.Spec)] = err
+			failed[e.Spec] = err
 			continue
 		}
 		added = append(added, e.Spec)
@@ -304,25 +400,27 @@ func notSignedIn(ps []Provider, have map[string]bool) []string {
 func OnlyPicks(p Provider) bool { return !hasEndpoint(normalize(p)) }
 
 // SetThisDevice keeps a provider on this computer, out of sync, or lets it
-// sync again (Provider.ThisDevice).
+// sync again (Provider.ThisDevice); one on loopback, kept here without the
+// mark, syncs then all the same (SyncLocal).
 func SetThisDevice(id string, only bool) error {
 	p, err := Find(id)
 	if err != nil {
 		return err
 	}
 	p.ThisDevice = only
+	p.SyncLocal = !only && p.OnLoopback()
 	return Save(*p)
 }
 
 // SyncedOnly is the providers and their order without those kept on this
-// computer (ThisDevice): what sync sends out.
+// computer (OnThisDevice): what sync sends out.
 func SyncedOnly(ps []Provider, order []string) ([]Provider, []string) {
 	here := map[string]bool{}
 	out := slices.DeleteFunc(slices.Clone(ps), func(p Provider) bool {
-		if p.ThisDevice {
+		if p.OnThisDevice() {
 			here[p.ID] = true
 		}
-		return p.ThisDevice
+		return here[p.ID]
 	})
 	return out, slices.DeleteFunc(slices.Clone(order), func(id string) bool { return here[id] })
 }

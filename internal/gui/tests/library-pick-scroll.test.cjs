@@ -6,8 +6,9 @@
 // none. Its sibling on the Skills tab, Find skills' list, kept its place
 // on a tick but was drawn anew, at its top, on Select all and whenever
 // the page was drawn again (a return to the window); it keeps its place
-// too. No click moves anything else either. English and Chinese, a
-// narrow window, both engines. No backend: the API is faked here.
+// too. No click moves anything else either. The Skills tab is in parts
+// (the owner, 12-20): Discover's sheet on its Discover part, Find skills on
+// the library's. English and Chinese, a narrow window, both engines. No backend: the API is faked here.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -45,7 +46,11 @@ function serve(lang, st) {
     }
     if (url.pathname === "/api/library/market/skills") return json({ items: structuredClone(items) });
     if (url.pathname === "/api/library/market/servers") return json({ items: [] });
-    if (url.pathname === "/api/library/skills/probe") return json({ source: route.request().postDataJSON().source, kind: "github", candidates: structuredClone(candidates) });
+    if (url.pathname === "/api/library/skills/probe") return json({ source: route.request().postDataJSON().source, kind: "github", candidates: structuredClone(st.candidates || candidates) });
+    if (url.pathname === "/api/library/skills/install") {
+      st.install = route.request().postDataJSON();
+      return json({});
+    }
     if (url.pathname === "/api/library/icon") return route.fulfill({ status: 404, body: "" });
     if (url.pathname === "/api/groups") return json({ groups: [] });
     if (url.pathname === "/api/providers") return json({ providers: [], gateway: { running: true } });
@@ -57,7 +62,7 @@ function serve(lang, st) {
   };
 }
 
-async function open(engine, lang, t, st) {
+async function open(engine, lang, t, st, part = "discover") {
   const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
   t.after(() => browser.close());
   const context = await browser.newContext({ viewport: { width: 420, height: 760 }, reducedMotion: "reduce" });
@@ -67,7 +72,7 @@ async function open(engine, lang, t, st) {
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await page.route("**/*", serve(lang, st));
-  await page.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+  await page.addInitScript((part) => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", part); } catch {} }, part);
   await page.goto("http://magpie.test/?view=library");
   return { page, errors };
 }
@@ -90,6 +95,45 @@ async function down(list) {
 }
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  for (const market of [false, true]) {
+    test(`${engine}: ${market ? "Discover" : "Find skills"} installs the selected directory`, async (t) => {
+      const st = { loads: 0, candidates: [
+        { name: names[0], path: `skills/tools/${names[0]}` },
+        { name: names[1], path: `skills/tools/${names[1]}` },
+        { name: names[2], path: `skills/tools/${names[2]}`, have: true },
+        { name: names[3], path: `skills/writing/${names[3]}` },
+        { name: names[4], path: names[4] },
+      ] };
+      const { page, errors } = await open(engine, "en", t, st, market ? "discover" : "library");
+      let picker;
+      if (market) {
+        await page.locator('#view-library .mk-card[data-id="repo:mattpocock/skills"]').click();
+        picker = page.locator("#modal .mk-reposheet");
+      } else {
+        const src = page.locator('#view-library input[data-lib="source"]');
+        await src.fill("mattpocock/skills");
+        await src.press("Enter");
+        picker = page.locator("#view-library .lib-probe");
+      }
+      const tools = picker.getByRole("checkbox", { name: "skills/tools", exact: true });
+      await tools.waitFor();
+      if (market) {
+        for (const box of await picker.locator(".lib-pick input:not(:disabled)").all()) {
+          await box.uncheck();
+        }
+      }
+      await tools.check();
+      assert.equal(await picker.locator(".lib-pick input:checked").count(), 2);
+      const first = picker.locator(".lib-pick").filter({ hasText: names[0] }).locator("input");
+      await first.uncheck();
+      assert.equal(await tools.evaluate((box) => box.indeterminate), true);
+      await tools.check();
+      await picker.getByRole("button", { name: "Install 2 skills" }).click();
+      assert.deepEqual(st.install?.paths.sort(), st.candidates.slice(0, 2).map((x) => x.path));
+      assert.deepEqual(errors, []);
+    });
+  }
+
   for (const lang of ["en", "zh"]) {
     const w = words[lang];
     const install = (n) => (n === 1 ? w.one : w.n.replace("{n}", n));
@@ -150,7 +194,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
     test(`${engine} ${lang}: Find skills' list keeps its place on Select all and when drawn again`, async (t) => {
       const st = { loads: 0 };
-      const { page, errors } = await open(engine, lang, t, st);
+      const { page, errors } = await open(engine, lang, t, st, "library");
       const src = page.locator('#view-library input[data-lib="source"]');
       await src.fill("mattpocock/skills");
       await src.press("Enter");
@@ -160,7 +204,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const top = await down(list());
       await probe.locator(".lib-pick").nth(29).locator("input").click();
       assert.equal(await list().evaluate((l) => l.scrollTop), top, "a tick keeps the list's place");
-      // Select all draws the page again
+      // Select all updates the boxes and keeps the list in place
       await probe.locator(".lib-probehead button").click();
       assert.equal(await probe.locator(".lib-pick input:checked").count(), 40);
       assert.equal(await list().evaluate((l) => l.scrollTop), top, "Select all keeps the list's place");

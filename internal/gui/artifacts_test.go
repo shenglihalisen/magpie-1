@@ -150,11 +150,11 @@ func TestArtifactsShareAPI(t *testing.T) {
 				http.Error(w, "wrong token", http.StatusForbidden)
 				return
 			}
-			w.Write([]byte(`{"code":"c0de","url":"https://usemagpie.ai/a/abcdefghijklmnop#owner=c0de"}`))
+			w.Write([]byte(`{"code":"c0de","url":"https://magpieusercontent.com/a/abcdefghijklmnop#owner=c0de"}`))
 		case r.Method == http.MethodPost:
 			live = true
 			w.WriteHeader(http.StatusCreated)
-			w.Write([]byte(`{"id":"abcdefghijklmnop","url":"https://usemagpie.ai/a/abcdefghijklmnop","token":"tok","version":1}`))
+			w.Write([]byte(`{"id":"abcdefghijklmnop","url":"https://magpieusercontent.com/a/abcdefghijklmnop","token":"tok","version":1}`))
 		case r.Method == http.MethodGet:
 			// its assets (none)
 			w.Write([]byte(`{"blobs":[]}`))
@@ -189,7 +189,7 @@ func TestArtifactsShareAPI(t *testing.T) {
 	}
 	rw := post("/api/artifacts/share", a.ID)
 	var got struct{ URL string }
-	if rw.Code != http.StatusOK || json.Unmarshal(rw.Body.Bytes(), &got) != nil || got.URL != "https://usemagpie.ai/a/abcdefghijklmnop" {
+	if rw.Code != http.StatusOK || json.Unmarshal(rw.Body.Bytes(), &got) != nil || got.URL != "https://magpieusercontent.com/a/abcdefghijklmnop" {
 		t.Fatalf("share: %d %s", rw.Code, rw.Body)
 	}
 	if r := listed(); r.Shared != got.URL || r.SharedVersion != 1 {
@@ -197,7 +197,7 @@ func TestArtifactsShareAPI(t *testing.T) {
 	}
 	// the owner opens it with a one-time code
 	rw = post("/api/artifacts/owner-link", a.ID)
-	if rw.Code != http.StatusOK || json.Unmarshal(rw.Body.Bytes(), &got) != nil || got.URL != "https://usemagpie.ai/a/abcdefghijklmnop#owner=c0de" {
+	if rw.Code != http.StatusOK || json.Unmarshal(rw.Body.Bytes(), &got) != nil || got.URL != "https://magpieusercontent.com/a/abcdefghijklmnop#owner=c0de" {
 		t.Fatalf("owner-link: %d %s", rw.Code, rw.Body)
 	}
 	if rw := post("/api/artifacts/unshare", a.ID); rw.Code != http.StatusOK {
@@ -207,5 +207,88 @@ func TestArtifactsShareAPI(t *testing.T) {
 	defer mu.Unlock()
 	if r := listed(); r.Shared != "" || live {
 		t.Fatalf("still shared: %+v, link up %v", r, live)
+	}
+}
+
+// An import says whether the page's server code stayed with its author.
+func TestArtifactsImport(t *testing.T) {
+	dir := t.TempDir()
+	was := artifact.Dir
+	artifact.Dir = func() string { return dir }
+	t.Cleanup(func() { artifact.CloseDBs(); artifact.Dir = was })
+	caps := map[string]any{"db": map[string]any{}}
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"title": "Report", "version": 1, "capabilities": caps,
+			"files": []map[string]string{{"path": artifact.Page, "contentBase64": "PHA+b25l"}}})
+	}))
+	t.Cleanup(site.Close)
+	srv := webPageHandler(t, webHost{func() {}}, nil)
+	for _, stayed := range []bool{false, true} {
+		if stayed {
+			caps["server"] = map[string]any{"entry": "_server.js"}
+		}
+		rw := httptest.NewRecorder()
+		srv.ServeHTTP(rw, httptest.NewRequest("POST", "/api/artifacts/import", strings.NewReader(`{"url":"`+site.URL+`/a/abcdefghijklmnop"}`)))
+		var got struct {
+			Artifact   artifactJSON
+			CodeStayed *bool
+		}
+		if rw.Code != http.StatusOK || json.Unmarshal(rw.Body.Bytes(), &got) != nil || got.Artifact.Title != "Report" || got.CodeStayed == nil || *got.CodeStayed != stayed {
+			t.Errorf("its code stayed %v: %d %s", stayed, rw.Code, rw.Body)
+		}
+	}
+}
+
+// A page is shared on the local network from the list, and stopped there:
+// the list says so, and only a click in magpie's own window asks for it.
+func TestArtifactsLAN(t *testing.T) {
+	dir := t.TempDir()
+	was, contained := artifact.Dir, artifact.LANContained
+	artifact.Dir = func() string { return dir }
+	t.Cleanup(func() { artifact.CloseDBs(); artifact.Dir, artifact.LANContained = was, contained })
+	a, err := artifact.PublishPage(artifact.Publish{Page: []byte("<title>Report</title>one")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := webPageHandler(t, webHost{func() {}}, nil)
+	ask := func(method, at, body string) (int, string) {
+		rw := httptest.NewRecorder()
+		srv.ServeHTTP(rw, httptest.NewRequest(method, at, strings.NewReader(body)))
+		return rw.Code, rw.Body.String()
+	}
+	state := func(more string) (st artifact.LANState) {
+		t.Helper()
+		n, b := ask("POST", "/api/artifacts/lan", `{"id":"`+a.ID+`"`+more+`}`)
+		if n != http.StatusOK || json.Unmarshal([]byte(b), &st) != nil {
+			t.Fatalf("%s: %d %s", more, n, b)
+		}
+		return st
+	}
+	artifact.LANContained = func() bool { return true }
+	if st := state(""); st.On || st.Cant != "container" {
+		t.Errorf("in a container: %+v", st)
+	}
+	if n, _ := ask("POST", "/api/artifacts/lan", `{"id":"`+a.ID+`","on":true}`); n == http.StatusOK {
+		t.Error("shared from a container")
+	}
+	artifact.LANContained = func() bool { return false }
+	if artifact.LANCant() != "" {
+		t.Skip("this computer has no address on a local network")
+	}
+	if st := state(`,"on":true`); !st.On {
+		t.Fatalf("shared: %+v", st)
+	}
+	l, _ := artifact.LANShared(a.ID)
+	if _, b := ask("GET", "/api/artifacts", ""); !strings.Contains(b, `"lan":true`) || l == nil || strings.Contains(b, l.Token) {
+		t.Errorf("the list doesn't say so, or tells the link: %.300s", b)
+	}
+	if st := state(`,"on":false`); st.On {
+		t.Errorf("stopped: %+v", st)
+	}
+	if _, b := ask("GET", "/api/artifacts", ""); strings.Contains(b, `"lan":true`) {
+		t.Errorf("stopped, the list: %.300s", b)
+	}
+	if n, _ := ask("POST", "/api/artifacts/lan", `{"id":"no-such-page","on":true}`); n == http.StatusOK {
+		t.Error("a page there isn't is shared")
 	}
 }

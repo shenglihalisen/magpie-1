@@ -48,15 +48,56 @@ func warmClaude(ctx context.Context, configDir string) error {
 // askClaude has Claude Code answer one "hi" at model, as warmClaude does;
 // it is how a Claude account's model test runs (provider.ProbeClaudeVia),
 // so the test asks Anthropic as Claude Code does, through Claude Code.
+// A model Anthropic serves to newer Claude Codes only is asked on one, as a
+// turn is (claude_newer.go).
 func askClaude(ctx context.Context, configDir, model string) error {
-	binary, err := claudeBinary()
-	if err != nil {
-		return err
+	for redo := ""; ; redo = newerCode {
+		binary, err := claudeCLI{path: newerClaudeFor(newerAsk{account: configDir, model: model})}, error(nil)
+		if binary.path == "" {
+			binary, err = claudeToRun()
+		}
+		if err != nil {
+			return err
+		}
+		err = askClaudeOn(ctx, binary, configDir, model)
+		var refused *askedTooOld
+		if !errors.As(err, &refused) {
+			return err
+		}
+		version := ""
+		if binary.wsl == nil {
+			version = claudeCodeVersion(binary.path)
+		}
+		again, _, said := refused.old.answer(ctx, newerAsk{account: configDir, model: model}, binary, version, refused.said, redo, false)
+		if !again {
+			return errors.New("Claude Code: " + said)
+		}
 	}
+}
+
+// askedTooOld is askClaudeOn's error for a refusal as made by too old a
+// Claude Code.
+type askedTooOld struct {
+	old  *claudeTooOld
+	said string
+}
+
+func (e *askedTooOld) Error() string { return "Claude Code: " + e.said }
+
+// failed is the error of a run whose result is one.
+func (r *claudeRun) failed() error {
+	if old := claudeTooOldIn(r.APIErrorStatus, r.APIErrorCode, r.Result); old != nil && !old.guard {
+		return &askedTooOld{old, clip(r.Result)}
+	}
+	return errors.New("Claude Code: " + clip(r.Result))
+}
+
+// askClaudeOn is askClaude's one try, on the Claude Code binary.
+func askClaudeOn(ctx context.Context, binary claudeCLI, configDir, model string) error {
 	if claudeTUIOn() {
 		return askClaudeTUI(ctx, binary, configDir, model)
 	}
-	tmp, err := os.MkdirTemp("", "magpie-claude-")
+	tmp, err := os.MkdirTemp("", bridgeTempPrefix)
 	if err != nil {
 		return err
 	}
@@ -73,7 +114,7 @@ func askClaude(ctx context.Context, configDir, model string) error {
 	cmd.Stdout, cmd.Stderr = &out, &stderr
 	runErr := runClaudeTree(ctx, cmd, "a Claude Code test on "+model)
 	if res, ok := claudeResult(out.Bytes()); ok && res.IsError {
-		return errors.New("Claude Code: " + clip(res.Result))
+		return res.failed()
 	}
 	if runErr != nil {
 		msg := strings.TrimSpace(stderr.String())
@@ -130,7 +171,12 @@ func askClaudeTUI(ctx context.Context, binary claudeCLI, configDir, model string
 	dropOneOff(binary, configDir, work, out.sid)
 	if out.res != nil {
 		if out.res.IsError {
-			return errors.New("Claude Code: " + clip(out.res.Result))
+			return out.res.failed()
+		}
+		if out.limits != nil {
+			// a warm-up's run: what it said of the account's windows
+			// says whether the "hi" started them (provider.ClaudeWarmTold)
+			claudeWarmTold(ctx, claudeLimits(out.limits), claudeResets(out.limits))
 		}
 		return nil
 	}
@@ -147,6 +193,9 @@ type resultLines struct {
 	done func()
 	// sid is the session the helper said it runs (its init's session_id)
 	sid string
+	// limits is the rate_limit_info of the last rate_limit_event before
+	// the result: the account's windows as Anthropic answered the run
+	limits json.RawMessage
 }
 
 func (w *resultLines) Write(p []byte) (int, error) {
@@ -163,6 +212,9 @@ func (w *resultLines) Write(p []byte) (int, error) {
 		if json.Unmarshal(w.buf[:i], &r) == nil {
 			if r.SessionID != "" {
 				w.sid = r.SessionID
+			}
+			if r.Type == "rate_limit_event" && len(r.RateLimitInfo) > 0 {
+				w.limits = r.RateLimitInfo
 			}
 			if r.Type == "result" {
 				w.res = &r
@@ -200,7 +252,7 @@ func claudeUsage(ctx context.Context, configDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	tmp, err := os.MkdirTemp("", "magpie-claude-")
+	tmp, err := os.MkdirTemp("", bridgeTempPrefix)
 	if err != nil {
 		return "", err
 	}
@@ -213,6 +265,9 @@ func claudeUsage(ctx context.Context, configDir string) (string, error) {
 		return "", err
 	}
 	cmd.Env = binary.env(env, configDir)
+	if binary.wsl == nil {
+		cmd.Env = usageApart(cmd.Env, filepath.Join(tmp, "config"))
+	}
 	var out, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &stderr
 	runErr := runClaudeTree(ctx, cmd, "a Claude Code /usage read")
@@ -234,6 +289,34 @@ func claudeUsage(ctx context.Context, configDir string) (string, error) {
 		return "", runErr
 	}
 	return "", errors.New("Claude Code: " + clip(msg))
+}
+
+// usageApart is env for a /usage read of the account Claude Code is
+// signed in to by default (no CLAUDE_CONFIG_DIR or
+// CLAUDE_SECURESTORAGE_CONFIG_DIR in env), run with dir, empty, as its
+// config directory and its sign-in still read where it is kept (an empty
+// CLAUDE_SECURESTORAGE_CONFIG_DIR is the default ~/.claude, under the same
+// keychain item). Claude Code 2.1.332's -p /usage also draws "What's
+// contributing to your usage?" by reading, whole, every session
+// transcript under the config directory's projects/ written in the last
+// seven days, with no cache: ~30s of CPU and 360MB on a test Mac with 48GB
+// of them, every 5 to 15 minutes while Claude Code is used. magpie reads
+// only the windows above it (parseClaudeUsage, which that section once
+// misread, #4995), and those are the same read apart: the plan's windows
+// and usage_report come from the usage endpoint, with the same token. A
+// saved account's folder (inClaudeDir) and a directory the user set are
+// left as they are: magpie's own keep no transcripts, and Claude Code's
+// keychain item for one the user named is keyed by how it resolves it.
+func usageApart(env []string, dir string) []string {
+	for _, e := range env {
+		if k, _, _ := strings.Cut(e, "="); k == "CLAUDE_CONFIG_DIR" || k == "CLAUDE_SECURESTORAGE_CONFIG_DIR" {
+			return env
+		}
+	}
+	if os.Mkdir(dir, 0o700) != nil {
+		return env
+	}
+	return append(slices.Clip(env), "CLAUDE_CONFIG_DIR="+dir, "CLAUDE_SECURESTORAGE_CONFIG_DIR=")
 }
 
 // claudeExtraUsage is what the gateway adds under -p /usage's text from
@@ -379,7 +462,7 @@ func oneOffDir() (dir string, done func(), err error) {
 	if dir, err := claudeWorkDir(); err == nil {
 		return dir, func() {}, nil
 	}
-	tmp, err := os.MkdirTemp("", "magpie-claude-")
+	tmp, err := os.MkdirTemp("", bridgeTempPrefix)
 	if err != nil {
 		return "", nil, err
 	}
@@ -568,8 +651,51 @@ type claudeRun struct {
 	Type    string `json:"type"`
 	IsError bool   `json:"is_error"`
 	Result  string `json:"result"`
+	// a refusal's status, and Anthropic's own code for it when it has one
+	APIErrorStatus int    `json:"api_error_status"`
+	APIErrorCode   string `json:"api_error_code"`
 	// SessionID is the session the run said it is (stream-json's lines)
 	SessionID string `json:"session_id"`
+	// RateLimitInfo is a rate_limit_event line's allowance
+	RateLimitInfo json.RawMessage `json:"rate_limit_info"`
+}
+
+// claudeWarmTold is where askClaudeTUI tells what its run's
+// rate_limit_event said: the warm-up the run is for, if it is for one.
+var claudeWarmTold = provider.ClaudeWarmTold
+
+// claudeResets is when each window a rate_limit_event's info names
+// renews, by Claude Code's kind (five_hour), in Unix seconds: each of its
+// unifiedWindows, and the one it is about (rateLimitType), which -p's
+// event (Claude Code 2.1.3xx) tells as "allowed" with its resetsAt and no
+// share used, so claudeLimits has nothing of it. A window Anthropic gives
+// a reset is one that runs.
+func claudeResets(raw json.RawMessage) map[string]int64 {
+	var info struct {
+		RateLimitType  string `json:"rateLimitType"`
+		ResetsAt       int64  `json:"resetsAt"`
+		UnifiedWindows map[string]struct {
+			ResetsAt int64 `json:"resetsAt"`
+		} `json:"unifiedWindows"`
+	}
+	if json.Unmarshal(raw, &info) != nil {
+		return nil
+	}
+	out := map[string]int64{}
+	for kind, w := range info.UnifiedWindows {
+		if w.ResetsAt > 0 {
+			out[kind] = w.ResetsAt
+		}
+	}
+	if info.RateLimitType != "" && info.ResetsAt > 0 {
+		if _, ok := out[info.RateLimitType]; !ok {
+			out[info.RateLimitType] = info.ResetsAt
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // claudeResult reads the result from what claude -p --output-format json
@@ -648,8 +774,18 @@ func withAnthropicModels(settings string) string {
 // shown as a summary. -p has --thinking-display, but the interactive mode
 // (interactiveArgs drops that flag) shows none unless showThinkingSummaries
 // is on, so a client saw no thinking at all (DIYgod on X, #5379). It costs
-// no quota.
-var claudeRunSettings = withAnthropicModels(`{"disableDeepLinkRegistration":"disable","showThinkingSummaries":true}`)
+// no quota. The "ultracode" keyword is off: with it on, the interactive mode
+// adds a line to a user's message that has the word, and the message here is
+// the caller's.
+var claudeRunSettings = withAnthropicModels(`{"disableDeepLinkRegistration":"disable","showThinkingSummaries":true,"workflowKeywordTriggerEnabled":false}`)
+
+// claudeFastRunSettings are claudeRunSettings for a run in Claude Code's
+// fast mode: its fastMode setting, which -p takes from --settings as the
+// interactive mode does (code.claude.com/docs/en/fast-mode). Claude Code
+// then sends its model requests with speed "fast" and the
+// fast-mode-2026-02-01 beta itself, on the models it has fast mode on
+// (2.1.355: Opus 5, Opus 5.5 and Fable 5.2).
+var claudeFastRunSettings = withAnthropicModels(`{"disableDeepLinkRegistration":"disable","showThinkingSummaries":true,"workflowKeywordTriggerEnabled":false,"fastMode":true}`)
 
 func claudeUsageArgs() []string {
 	return []string{"-p", "/usage", "--output-format", "json",

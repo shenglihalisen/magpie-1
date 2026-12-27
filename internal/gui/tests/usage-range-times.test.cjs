@@ -66,7 +66,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const opt = page.locator("#period .range-opt");
       const head = page.locator("#usageRangeMenu");
       await head.waitFor();
-      await page.waitForFunction(() => !document.querySelector("#period .opt:disabled"));
+      await page.waitForFunction(() => !document.querySelector("#view-usage.loading"));
       const openDays = async () => {
         await head.click();
         const items = page.locator(".proto-menu .pm-item");
@@ -74,7 +74,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await items.nth((await items.count()) - 1).click();
       };
       const menu = page.locator(".range-menu");
-      const fromT = menu.locator(".rm-time").first(), toT = menu.locator(".rm-time").last();
+      // the hours-back field above the month is an .rm-time too: only the
+      // pair under the month is the start and the end
+      const times = menu.locator(".rm-times:not(.rm-hours) .rm-time");
+      const fromT = times.first(), toT = times.last();
       const day = async (d) => {
         for (let i = 0; i < 3 && !(await menu.locator(`.rm-day[data-day="${dayKey(d)}"]`).count()); i++) await menu.locator(".rm-step").first().click();
         await menu.locator(`.rm-day[data-day="${dayKey(d)}"]`).click();
@@ -83,7 +86,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       await openDays();
       await menu.waitFor();
-      assert.equal(await menu.locator(".rm-time").count(), 2, "a start and an end time");
+      assert.equal(await times.count(), 2, "a start and an end time");
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "the page scrolls sideways");
       const box = await menu.boundingBox();
       assert.ok(box.x >= 0 && box.x + box.width <= 390, `the menu runs off a phone's width: ${JSON.stringify(box)}`);
@@ -112,7 +115,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await day(picked);
       await day(picked);
       await menu.waitFor({ state: "detached" });
-      await page.waitForFunction(() => document.querySelector("#period .range-opt.on") && !document.querySelector("#period .opt:disabled"));
+      await page.waitForFunction(() => document.querySelector("#period .range-opt.on") && !document.querySelector("#view-usage.loading"));
       const want = `${k}T09:30..${k}T18:00`;
       assert.ok(asked.includes(want), `asked for ${JSON.stringify(asked)}, want ${want}`);
       const label = (await opt.textContent()).trim();
@@ -129,7 +132,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await fromT.fill("12:00");
       await fromT.press("Enter");
       await menu.waitFor({ state: "detached" });
-      await page.waitForFunction(() => !document.querySelector("#period .opt:disabled"));
+      await page.waitForFunction(() => !document.querySelector("#view-usage.loading"));
       assert.deepEqual(asked, [`${k}T12:00..${k}`]);
       assert.match((await opt.textContent()).trim(), /12:00 – 24:00$/);
       assert.deepEqual(errors, []);

@@ -16,6 +16,8 @@ const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
 
 const dir = path.join(__dirname, "..", "..", "gateway", "chatpage");
+// SCRIPT is the path chatpage.go serves magpie.js at (chatPageScript).
+const SCRIPT = /\bchatPageScript = "([^"]+)"/.exec(fs.readFileSync(path.join(dir, "..", "chatpage.go"), "utf8"))[1];
 const MAIN = "static/js/main.9820cd3a.js";
 
 // unzip is the zip's files by name (stored or deflated entries).
@@ -52,8 +54,9 @@ function pageFiles() {
   const index = files.get("index.html").toString("utf8");
   const tag = `<script defer src="${MAIN}`;
   assert(index.includes(tag));
-  files.set("index.html", Buffer.from(index.replace(tag, `<script defer src="magpie.js"></script>${tag}`)));
-  files.set("magpie.js", fs.readFileSync(path.join(dir, "magpie.js")));
+  files.set("index.html", Buffer.from(index.replace(tag, `<script defer src="${SCRIPT}"></script>${tag}`)));
+  files.set(SCRIPT, fs.readFileSync(path.join(dir, "magpie.js")));
+  files.set("favicon.svg", fs.readFileSync(path.join(dir, "favicon.svg")));
   return files;
 }
 
@@ -111,6 +114,7 @@ const WORDS = {
   "zh-TW": { gone: "圖片只保留一小時，這張已過期。", draw: "要生成圖片，請在 magpie 的 設定 › 模型 › 影像 中選擇模型" },
   "ja-JP": { gone: "画像は 1 時間だけ保存されます。この画像は期限切れです。", draw: "画像を生成するには、magpie の 設定 › モデル › 画像 でモデルを選んでください" },
   "de-DE": { gone: "Bilder werden eine Stunde lang aufbewahrt; dieses ist abgelaufen.", draw: "Zum Erzeugen von Bildern ein Modell in magpie wählen: Einstellungen › Modelle › Bilder" },
+  "ko-KR": { gone: "이미지는 1시간만 보관돼요. 이 이미지는 만료됐어요.", draw: "이미지를 생성하려면 magpie의 설정 › 모델 › 이미지에서 모델을 선택해 주세요" },
 };
 
 function server(images, blocks) {

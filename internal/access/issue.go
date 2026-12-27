@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/settings"
 )
 
@@ -281,25 +282,33 @@ func Check(secret string) (Identity, error) {
 // opened (Magpie Browser's WebSocket) is closed once it isn't. false
 // for no key, and when the store can't be read.
 func Current(who Identity) bool {
+	_, ok := Lately(who)
+	return ok
+}
+
+// Lately is who as its key is set now, for a connection that outlives the
+// request it came with; not ok where Current is false.
+func Lately(who Identity) (Identity, bool) {
 	if who.KeyID == "" {
-		return false
+		return Identity{}, false
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	keys, err := load()
 	if err != nil {
-		return false
+		return Identity{}, false
 	}
 	i := slices.IndexFunc(keys, func(k Key) bool { return k.ID == who.KeyID })
 	if i < 0 {
-		return false // the legacy sharing key not yet in the store is never a browser's
+		return Identity{}, false // the legacy sharing key not yet in the store is never a browser's
 	}
 	k := keys[i]
 	if k.Off || k.Secret == "" || k.expired(Now()) || sha256.Sum256([]byte(k.Secret)) != who.sum {
-		return false
+		return Identity{}, false
 	}
-	_, err = identityOf(k, keys, Now())
-	return err == nil
+	now, err := identityOf(k, keys, Now())
+	now.sum = who.sum
+	return now, err == nil
 }
 
 // ErrNoKey: there is no gateway key with that id.
@@ -353,12 +362,16 @@ func identityOf(k Key, keys []Key, now time.Time) (Identity, error) {
 		return Identity{}, &Refused{Why: fmt.Sprintf("the gateway key %q names an account group, and magpie can't read its account groups now: %v", k.Name, err)}
 	}
 	k.Accounts = accounts
-	who := Identity{KeyID: k.ID, KeyName: k.Name, Limit: k.Limit, More: k.More, Models: HeldModels(k.Models, k.Accounts), Aliases: k.Aliases, AccountModels: len(k.Models) == 0 && picksAccounts(k.Accounts), Accounts: k.Accounts, MCP: k.MCP, Quotas: k.Quotas, ReadOnly: k.ReadOnly, Browser: k.Browser, Admin: adminOf(k), Memory: memoryOf(k), Expires: k.Expires, Issues: k.Issues && k.Issuer == "" && !k.Browser, MaxConcurrency: k.MaxConcurrency, MaxSessions: k.MaxSessions, ServiceTier: k.ServiceTier, Redact: k.Redact, Routing: k.Routing}
+	efforts, err := effortsOf(k)
+	if err != nil {
+		return Identity{}, &Refused{Why: fmt.Sprintf("the gateway key %q is held to thinking levels magpie can't read: %v", k.Name, err)}
+	}
+	who := Identity{KeyID: k.ID, KeyName: k.Name, Limit: k.Limit, More: k.More, Models: HeldModels(k.Models, k.Accounts), Aliases: k.Aliases, AccountModels: len(k.Models) == 0 && picksAccounts(k.Accounts), Accounts: k.Accounts, MCP: k.MCP, Quotas: k.Quotas, ReadOnly: k.ReadOnly, Browser: k.Browser, Admin: adminOf(k), Memory: memoryOf(k), Library: libraryOf(k), Usage: usageOf(k), Kinds: k.Kinds, Expires: k.Expires, Issues: k.Issues && k.Issuer == "" && !k.Browser, MaxConcurrency: k.MaxConcurrency, NoQueue: k.NoQueue, MaxSessions: k.MaxSessions, SkydiveMinutes: k.SkydiveMinutes, ServiceTier: k.ServiceTier, Efforts: efforts, Redact: k.Redact, Routing: k.Routing}
 	// the default key as Default tells it: marked LAN, or the id the
 	// settings name (settings read only for an unmarked key)
 	who.Default = k.LAN || (k.ID != "" && settings.Shared().LANKeyID == k.ID)
 	if who.Default {
-		who.Admin, who.Memory = "", false
+		who.Admin, who.Memory, who.Library, who.Usage, who.Kinds = "", false, "", false, false
 	}
 	if k.Issuer == "" {
 		return who, nil
@@ -393,11 +406,22 @@ func identityOf(k Key, keys []Key, now time.Time) (Identity, error) {
 	if who.Routing == "" {
 		who.Routing = p.Routing
 	}
+	held, err := effortsOf(p)
+	if err != nil {
+		return Identity{}, &Refused{Why: fmt.Sprintf("the gateway key %q was issued under a key that is held to thinking levels magpie can't read: %v", k.Name, err)}
+	}
+	who.Efforts = who.Efforts.Within(held)
 	if !p.Expires.IsZero() && (who.Expires.IsZero() || p.Expires.Before(who.Expires)) {
 		who.Expires = p.Expires
 	}
-	who.Issuer = &Identity{KeyID: p.ID, KeyName: p.Name, Limit: p.Limit, More: p.More, MCP: p.MCP, MaxConcurrency: p.MaxConcurrency, MaxSessions: p.MaxSessions}
+	who.Issuer = &Identity{KeyID: p.ID, KeyName: p.Name, Limit: p.Limit, More: p.More, MCP: p.MCP, MaxConcurrency: p.MaxConcurrency, NoQueue: p.NoQueue, MaxSessions: p.MaxSessions, SkydiveMinutes: p.SkydiveMinutes}
 	return who, nil
+}
+
+// effortsOf are the thinking levels k is held to, as they are kept: an
+// error for what no magpie wrote, which mustn't read as no limit.
+func effortsOf(k Key) (catalog.EffortRange, error) {
+	return catalog.CleanEffortRange(k.EffortMin, k.EffortMax)
 }
 
 // covered: every model the entry m names is one of patterns' (none:

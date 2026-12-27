@@ -75,7 +75,7 @@ func relistAccounts(ctx context.Context, now time.Time) []string {
 			return asked
 		}
 		asked = append(asked, p.ID)
-		fctx, cancel := context.WithTimeout(ctx, time.Minute)
+		fctx, cancel := context.WithTimeout(paced(ctx), time.Minute)
 		ms, err := p.Fetch(fctx)
 		cancel()
 		if err != nil {
@@ -106,7 +106,7 @@ func relistDecisions(ctx context.Context, now time.Time) []string {
 		case !p.DecideOnly():
 			id = decisionsID(p.ID)
 		}
-		_, at, ok := catalog.Live(id)
+		_, at, ok := catalog.LiveShared(id)
 		if !ok || now.Sub(at) < decideListAge {
 			continue
 		}

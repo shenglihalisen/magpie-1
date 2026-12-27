@@ -13,6 +13,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { recordNavigationErrors } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const { I18N } = require("./strings.cjs").strings();
@@ -58,7 +59,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         page.setDefaultTimeout(5000);
         page.setDefaultNavigationTimeout(60000);
         const errors = [];
-        page.on("pageerror", (e) => errors.push(e.message));
+        recordNavigationErrors(page, engine, errors);
         await page.route("**/*", server(lang, [relay(retrieval)], retrieval, chat));
         await page.goto("http://magpie.test/?view=providers");
 
@@ -68,7 +69,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const ed = page.locator(".editor.new");
         await ed.locator(".add-models").waitFor();
         await ed.locator('input[type="url"][placeholder="https://…/v1"]').first().fill("http://embed.test/v1");
-        await ed.locator(".add-models .detect-row button").click();
+        await ed.locator(".add-models .fetch-models").click();
         // past "Asking the vendor…": the kinds listed, or the list empty
         const list = ed.locator(".add-models-list");
         await page.waitForFunction(() => { const h = document.querySelector(".editor.new .add-models-list > .hint"); return !h || !/…$/.test(h.textContent); });
@@ -93,7 +94,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert(all.includes(want), `no ${JSON.stringify(want)} among ${JSON.stringify(all)}`);
         assert(!all.includes(not), "also " + not);
         // each kind's row: its ids, the path, and a model id to send there
-        const rows = await page.evaluate(() => [...document.querySelectorAll(".editor label")].filter((l) => l.nextElementSibling?.querySelector(".mchips.still")).map((l) => [l.textContent, [...l.nextElementSibling.querySelectorAll(".mchip")].map((c) => c.textContent), l.nextElementSibling.querySelector(".hint")?.textContent]));
+        const rows = await page.evaluate(() => [...document.querySelectorAll(".editor label")].filter((l) => l.nextElementSibling?.querySelector(".mchips.apimodels")).map((l) => [l.textContent, [...l.nextElementSibling.querySelectorAll(".mchip")].map((c) => c.textContent), l.nextElementSibling.querySelector(".hint")?.textContent]));
         assert.deepEqual(rows, retrieval ? [
           [say(lang, EMBED), EMBED_IDS, say(lang, ON_AS, { path: "/v1/embeddings", model: "relay/voyage-4-large" })],
           [say(lang, RERANK), RERANK_IDS, say(lang, ON_AS, { path: "/v1/rerank", model: "relay/rerank-2.5" })],

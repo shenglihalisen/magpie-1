@@ -187,7 +187,7 @@ type tinycastConnection struct {
 // some on Tinycast's ladder.
 func tinycastConnectionFor(gw string) tinycastConnection {
 	c := tinycastConnection{ID: tinycastID, Name: "magpie", Provider: "openAICompatible",
-		BaseURL: gateway.AgentURL(gw, "tinycast") + "/v1", Models: []string{}, VisionModels: []string{}}
+		BaseURL: keyedAgentURL(gw, "tinycast") + "/v1", Models: []string{}, VisionModels: []string{}}
 	seen := map[string]bool{}
 	for _, m := range sharedModels("tinycast") {
 		if m.ID == "" || seen[m.ID] {
@@ -436,6 +436,11 @@ func tinycastPart(plist string) string {
 // takes the key out), and unpick takes its default model pick out with
 // it. Nothing is written when nothing changes.
 var tinycastWrite = func(was tinycastPrefs, list []byte, unpick bool) error {
+	// defaults writes the user's own domain whatever HOME says, so the
+	// disconnect preview's copy would be the real one (disconnectDryRun)
+	if disconnectDryRun.Load() {
+		return errPreviewLive
+	}
 	if testing.Testing() {
 		return errors.New("Tinycast's defaults are isolated in tests")
 	}

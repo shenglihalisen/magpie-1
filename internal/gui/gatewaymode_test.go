@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -52,6 +53,10 @@ func TestGatewayMode(t *testing.T) {
 		boot := do("GET", "/boot.js", "").Body.String()
 		if strings.Contains(boot, `"gateway":true`) != on {
 			t.Fatalf("%s: boot.js %s", when, boot)
+		}
+		// and why, which keeps the Agents page with no agent here
+		if on && !strings.Contains(boot, `"gatewayWhy":"`+why+`"`) || !on && strings.Contains(boot, `"gatewayWhy"`) {
+			t.Fatalf("%s: boot.js doesn't say why (%q): %s", when, why, boot)
 		}
 	}
 	set := func(mode string) {
@@ -170,5 +175,76 @@ func TestGatewayModeInAContainer(t *testing.T) {
 	Handler(&zoomWindows{}, nil).ServeHTTP(rec, httptest.NewRequest("GET", "/boot.js", nil))
 	if strings.Contains(rec.Body.String(), `"gateway":true`) {
 		t.Fatalf("the app's window was told gateway mode: %s", rec.Body)
+	}
+}
+
+// sppp on Discord: magpie web opened on a server before DeepSeek Harness
+// was installed there stayed in gateway mode with it installed, no Agents
+// tab, while the terminal opened after listed it: only Settings' read said
+// gateway mode had turned. Every state read of magpie web's own page says
+// it now, as that read finds the agents; the app's windows' reads don't.
+func TestStateSaysGatewayMode(t *testing.T) {
+	h := t.TempDir()
+	t.Setenv("HOME", h)
+	t.Setenv("USERPROFILE", h)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(h, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(h, ".cache"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(h, ".local", "share"))
+	t.Setenv("PATH", t.TempDir())
+	here := false
+	was, wasBox := agentsHere, containerKept
+	agentsHere = func() bool { return here }
+	containerKept = func() bool { return false }
+	t.Cleanup(func() { agentsHere, containerKept = was, wasBox; WebGateway.Store(false); webPage.Store(false) })
+
+	read := func(srv http.Handler, when string) map[string]json.RawMessage {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest("GET", "/api/state", nil))
+		var s map[string]json.RawMessage
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &s) != nil {
+			t.Fatalf("%s: state %d %s", when, rec.Code, rec.Body)
+		}
+		return s
+	}
+	srv := webPageHandler(t, webHost{func() {}}, nil)
+	// why: what the read says gateway mode is on for, which the page keeps
+	// the Agents page by ("no-agents"); none while off
+	check := func(when, want, why string) {
+		t.Helper()
+		s := read(srv, when)
+		if string(s["agents"]) != "[]" && string(s["agents"]) != "null" {
+			t.Fatalf("%s: the sandbox found agents: %s", when, s["agents"])
+		}
+		if got := string(s["gatewayMode"]); got != want {
+			t.Fatalf("%s: state says gatewayMode %q, want %q", when, got, want)
+		}
+		if got, _ := strconv.Unquote(string(s["gatewayWhy"])); got != why {
+			t.Fatalf("%s: state says gatewayWhy %s, want %q", when, s["gatewayWhy"], why)
+		}
+	}
+	check("no agents here", "true", "no-agents")
+	here = true
+	check("dsh installed", "false", "")
+	here = false
+	check("the last one gone", "true", "no-agents")
+	WebGateway.Store(true)
+	here = true
+	check("--gateway", "true", "flag")
+	WebGateway.Store(false)
+
+	// an agent the read itself found (a WSL one on Windows, which the
+	// boot's look doesn't wait for) counts as here
+	if on, why := stateGatewayMode(true, 1); on == nil || *on || why != "" {
+		t.Fatalf("an agent the read found: %v %q", on, why)
+	}
+	if on, why := stateGatewayMode(false, 0); on != nil || why != "" {
+		t.Fatalf("not web: %v %q", *on, why)
+	}
+
+	// the app's window: never said
+	here = false
+	if s := read(Handler(&zoomWindows{}, nil), "the app's window"); s["gatewayMode"] != nil {
+		t.Fatalf("the app's window was told gatewayMode %s", s["gatewayMode"])
 	}
 }

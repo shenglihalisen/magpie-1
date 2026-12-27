@@ -3,6 +3,7 @@ package provider
 import (
 	"cmp"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -14,6 +15,7 @@ const (
 	WhyGroupTurnedOff = "its models are turned off for every request"
 	WhyGroupNoServer  = "no provider serves its models now"
 	WhyGroupAgentCant = "this agent can't use its models"
+	WhyGroupKept      = "its models are kept to other agents"
 	// the three below the gateway serves: only the agent's lists leave
 	// it out, and picking it puts it back in them (ShowFor)
 	WhyGroupNarrowed  = "this agent is shown other providers and groups only"
@@ -27,7 +29,11 @@ const (
 // X: DeepSeek-API-Agents, on on the Routing page, was in no section of
 // Codex's picker).
 type UnservedGroup struct {
-	Ref   string   // group/<id>, as agents are given it
+	// Ref is the id agents are given the group by (Group.Ref): group/<id>,
+	// or a found group's auto/<model> when the user saved it as theirs,
+	// as the agent's lists name it, so a picker that offers it knows it
+	// (#9362) and ShowFor puts that id back in them
+	Ref   string
 	Name  string   // as the user named it
 	Icons []string // its members' providers' icons, each once
 	// Why is one of the Why… words, "" for a group the agent's lists
@@ -53,7 +59,8 @@ func UnservedGroups(agent string) []UnservedGroup {
 	if !slices.ContainsFunc(all, func(g Group) bool { return !g.Auto && !g.Hidden }) {
 		return nil
 	}
-	shown, hidden := CatalogFor(agent)
+	c := catalogKept(agent) // only read: no copy of the lists
+	shown, hidden := c.shown, c.hidden
 	in := func(list []Entry, gid string) (Entry, bool) {
 		i := slices.IndexFunc(list, func(e Entry) bool { return e.Group == gid })
 		if i < 0 {
@@ -64,12 +71,17 @@ func UnservedGroups(agent string) []UnservedGroup {
 	// read only for a group the agent's lists keep out
 	listed := sync.OnceValue(func() []Entry { l, _ := ListedFor(agent); return l })
 	_, only := PickedModels(agent)
+	bars := KeptFrom(agent) // OnlyAgents
+	var (
+		find entryOf
+		off  func(pid, model string) bool
+	)
 	var out []UnservedGroup
 	for _, g := range all {
 		if g.Auto || g.Hidden {
 			continue
 		}
-		u := UnservedGroup{Ref: GroupPrefix + g.ID, Name: g.Name}
+		u := UnservedGroup{Ref: g.Ref(), Name: g.Name}
 		if e, ok := in(shown, g.ID); ok {
 			u.Icons = e.Icons
 			out = append(out, u)
@@ -78,6 +90,8 @@ func UnservedGroups(agent string) []UnservedGroup {
 		if e, ok := in(hidden, g.ID); ok {
 			u.Icons = e.Icons
 			switch {
+			case bars != nil && bars(e):
+				u.Why = WhyGroupKept
 			case !slices.ContainsFunc(listed(), func(x Entry) bool { return x.Group == g.ID }):
 				u.Why = WhyGroupNarrowed
 			case only:
@@ -88,7 +102,11 @@ func UnservedGroups(agent string) []UnservedGroup {
 			out = append(out, u)
 			continue
 		}
-		u.Icons, u.Why = whyUnserved(entries, all, g)
+		if find == nil {
+			find = entriesBy(entries)
+			off = disabledNow()
+		}
+		u.Icons, u.Why = whyUnserved(entries, find, off, all, g)
 		if u.Why == "" {
 			continue // a decision group: no agent's conversation
 		}
@@ -100,11 +118,11 @@ func UnservedGroups(agent string) []UnservedGroup {
 // whyUnserved is why g, of the user's, has no entry in the catalog, and
 // the icons of the providers its members name: "" when it is a decision
 // group, which answers System One and is offered to no agent.
-func whyUnserved(entries []Entry, all []Group, g Group) (icons []string, why string) {
+func whyUnserved(entries []Entry, find entryOf, off func(pid, model string) bool, all []Group, g Group) (icons []string, why string) {
 	if g.Disabled {
 		why = WhyGroupOff
 	}
-	if ms := membersIn(entries, all, g); len(ms) > 0 {
+	if ms := membersFound(entries, find, all, g, off, nil); len(ms) > 0 {
 		if DecisionGroup(ms) {
 			return nil, ""
 		}
@@ -115,8 +133,6 @@ func whyUnserved(entries []Entry, all []Group, g Group) (icons []string, why str
 		}
 		return icons, cmp.Or(why, WhyGroupNoServer)
 	}
-	find := entriesBy(entries)
-	off := disabledNow()
 	unticked, turnedOff := false, false
 	found, makers := 0, 0
 	for _, id := range g.routes() {
@@ -124,23 +140,35 @@ func whyUnserved(entries []Entry, all []Group, g Group) (icons []string, why str
 			continue
 		}
 		model, _ := memberEffortIn(entries, id)
-		p, m, ok := resolveIn(entries, model)
+		var p Provider
+		var m string
+		var ok bool
+		if pid, mod, hasSlash := strings.Cut(model, "/"); hasSlash {
+			if j := find(pid, mod); j >= 0 && entries[j].ID == model {
+				e := &entries[j]
+				p, m, ok = *e.Provider, e.Model, true
+			}
+		}
+		if !ok {
+			p, m, ok = resolveIn(entries, model)
+		}
 		if !ok {
 			continue
 		}
 		if !slices.Contains(icons, p.Icon) {
 			icons = append(icons, p.Icon)
 		}
-		// a group of image and video models is for the images and video
-		// routes, offered to no agent's conversation (MakesOnly)
-		if found++; makesOnlyIn(entries, find, p, m) != "" {
+		// a group of models that hold no conversation (image, video,
+		// embedding, rerank and audio ones) is for their own routes,
+		// offered to no agent's conversation (noChatIn)
+		if found++; noChatIn(entries, find, p, m) != "" {
 			makers++
 			continue
 		}
 		// a model turned off is in no provider's entries, so it reads as
 		// unticked too: asked first
 		switch {
-		case off(p.ID, m):
+		case off(p.ID, m) || find(p.ID, m) < 0 && offAsListed(p, m):
 			turnedOff = true
 		case unpicked(find, p, listedSpelling(entries, p.ID, m)):
 			unticked = true

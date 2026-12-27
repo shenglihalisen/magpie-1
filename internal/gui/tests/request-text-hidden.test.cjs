@@ -1,5 +1,5 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
-// Show request content (llxth1 on X): Settings › Privacy has a switch for
+// Show request content (llxth1 on X): Settings › Privacy & Security has a switch for
 // what the last requests said, on by default. Off, it saves
 // hideRequestText, and the gateway keeps none of it: the Routing page's
 // Request and response, the Gateway page's Recent calls and the context
@@ -46,12 +46,13 @@ function serve(lang, seen) {
   return async (route) => {
     const req = route.request(), url = new URL(req.url());
     const json = (data, status = 200) => route.fulfill({ json: data, status });
-    const hidden = !!cur.hideRequestText;
+    const hidden = !!cur.requestTextHidden;
     if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:true};` });
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return json({ agents: [{ id: "codex", name: "Codex", path: "/test/config.toml", fields: [] }], profiles: [], settings: cur, fx: cur.fx });
     if (url.pathname === "/api/settings") {
-      if (req.method() === "POST") { const b = req.postDataJSON(); seen.saves.push(b); cur = { ...cur, ...b }; }
+      // the server's answer: hidden by the switch (out of gateway mode)
+      if (req.method() === "POST") { const b = req.postDataJSON(); seen.saves.push(b); cur = { ...cur, ...b, requestTextHidden: !!b.hideRequestText }; }
       return json(cur);
     }
     if (url.pathname === "/api/gateway/trace") {
@@ -81,11 +82,11 @@ function serve(lang, seen) {
 }
 
 const want = {
-  en: { name: "Show request content", sub: "kept in memory only", note: "Show request content is off", go: "Settings › Privacy", open: "Request and response" },
-  zh: { name: "显示请求内容", sub: "仅保存在内存中", note: "“显示请求内容”已关闭", go: "设置 › 隐私", open: "请求与响应" },
-  "zh-TW": { name: "顯示請求內容", sub: "僅保存在記憶體中", note: "「顯示請求內容」已關閉", go: "設定 › 隱私", open: "請求與回應" },
-  ja: { name: "リクエスト内容を表示", sub: "メモリ内にのみ保持", note: "「リクエスト内容を表示」がオフ", go: "設定 › プライバシー", open: "リクエストとレスポンス" },
-  de: { name: "Anfrageinhalte anzeigen", sub: "nur im Arbeitsspeicher", note: "„Anfrageinhalte anzeigen“ ist in Einstellungen › Datenschutz aus", go: "Einstellungen › Datenschutz", open: "Anfrage und Antwort" },
+  en: { name: "Show request content", sub: "kept in memory only", note: "Show request content is off", go: "Settings › Privacy & Security", open: "Request and response" },
+  zh: { name: "显示请求内容", sub: "仅保存在内存中", note: "「显示请求内容」已关闭", go: "设置 › 隐私与安全", open: "请求与响应" },
+  "zh-TW": { name: "顯示請求內容", sub: "僅保存在記憶體中", note: "「顯示請求內容」已關閉", go: "設定 › 隱私與安全", open: "請求與回應" },
+  ja: { name: "リクエスト内容を表示", sub: "メモリ内にのみ保持", note: "「リクエスト内容を表示」がオフ", go: "設定 › プライバシーと安全", open: "リクエストとレスポンス" },
+  de: { name: "Anfrageinhalte anzeigen", sub: "nur im Arbeitsspeicher", note: "„Anfrageinhalte anzeigen“ ist in Einstellungen › Datenschutz & Sicherheit aus", go: "Einstellungen › Datenschutz & Sicherheit", open: "Anfrage und Antwort" },
 };
 
 // no left-border accent in it, nor anything running out of the window
@@ -135,7 +136,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.locator(".rt-bodies .call-body").nth(1).waitFor();
       assert.match(await page.locator(".rt-bodies").innerText(), /REQ-101/);
 
-      // the switch, in Settings › Privacy, on by default
+      // the switch, in Settings › Privacy & Security, on by default
       await page.locator("#prefs").click();
       await openPart(page, "privacy");
       const row = page.locator("#hideRequestTextRow");
@@ -148,6 +149,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await tap(opts.nth(0));
       await page.waitForFunction(() => document.querySelector("#hideRequestTextRow .opt.on")?.textContent === t("Off"));
       assert.equal(seen.saves.at(-1)?.hideRequestText, true, JSON.stringify(seen.saves));
+      assert.equal(seen.saves.at(-1)?.showRequestText, false, JSON.stringify(seen.saves));
 
       // back on Routing: the bodies read before are gone, and it says why
       const calls = seen.calls.length;

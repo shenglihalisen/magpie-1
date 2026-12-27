@@ -41,6 +41,7 @@ type lastWindow struct {
 	// pools ("Claude & GPT"), so one is kept and read back as it was told
 	Models    []string `json:"models,omitempty"`
 	NotModels []string `json:"notModels,omitempty"`
+	Part      float64  `json:"part,omitempty"` // QuotaWindow.part
 }
 
 func lastQuotasPath() string { return filepath.Join(filepath.Dir(Path()), "quotas.json") }
@@ -54,8 +55,11 @@ func lastQuotasPath() string { return filepath.Join(filepath.Dir(Path()), "quota
 // after agy last ran), agy is still reading past magpie's wait, and agy's
 // read ran out of time and is asked again (usage.mjs's DUE_FOR_RENEWAL,
 // STILL_READING and its timeouts). Its quota showed nothing at all an
-// hour after a chat (punk2sang on X).
-var passing = lazyre.New(`(?i)ClinePass limits couldn't be read|is due to be renewed|is still reading|asked again in a minute|not read yet|a setup-token can't read|doesn't read a saved account|rate.?limit|too many requests|429|internal server error|bad gateway|service unavailable|gateway timeout|deadline exceeded|timeout|timed out|connection (refused|reset)|no such host|network is unreachable|EOF|asks again|fetch failed|unable to connect|ECONN[A-Z]+|ENOTFOUND|EAI_AGAIN|socket hang up|HTTP 5\d\d`)
+// hour after a chat (punk2sang on X). A connection the path dropped is
+// out of reach in Go's words too: "server closed idle connection" (one
+// closed as it was dialled, before the request went out), a broken pipe,
+// "transport connection broken".
+var passing = lazyre.New(`(?i)ClinePass limits couldn't be read|is due to be renewed|is still reading|asked again in a minute|not read yet|a setup-token can't read|doesn't read a saved account|rate.?limit|too many requests|429|internal server error|bad gateway|service unavailable|gateway timeout|deadline exceeded|timeout|timed out|connection (refused|reset)|server closed idle connection|broken pipe|transport connection broken|no such host|network is unreachable|EOF|asks again|fetch failed|unable to connect|ECONN[A-Z]+|ENOTFOUND|EAI_AGAIN|socket hang up|HTTP 5\d\d`)
 
 // keyTag names a key's card among the last readings, by what it is (a
 // plan's windows, a balance) and a digest of the key, never the key: a
@@ -92,7 +96,7 @@ func keepLast(q SubscriptionQuota, user string) SubscriptionQuota {
 			if w.matches != nil && w.models == nil && w.notModels == nil {
 				return q // a pool that can't be written down isn't kept
 			}
-			e.Spans = append(e.Spans, lastWindow{w.Span, w.Model, w.Aside, w.models, w.notModels})
+			e.Spans = append(e.Spans, lastWindow{w.Span, w.Model, w.Aside, w.models, w.notModels, w.part})
 		}
 		e.Q.Error = ""
 		e.Q.AsOf = nil
@@ -153,12 +157,12 @@ func hadReading(provider, user string) bool {
 }
 
 // readDeferred is whether err says no read was made this time (allowances
-// read only when asked, a Claude account's /usage not run) rather than a
-// read that failed. A read held back by holdUnasked fails inside the
-// vendor's HTTP call, so its error carries errNotAsked wrapped: "Get
-// \"https://…\": not read yet: …".
+// read only when asked, agy-cli's and agy-tui's alike, a Claude account's
+// /usage not run) rather than a read that failed. A read held back by
+// holdUnasked fails inside the vendor's HTTP call, so its error carries
+// errNotAsked wrapped: "Get \"https://…\": not read yet: …".
 func readDeferred(err string) bool {
-	for _, e := range []error{errNotAsked, errClaudeNotAsked, errClaudeSaved, errLeftAlone, errAgyNotAsked} {
+	for _, e := range []error{errNotAsked, errClaudeNotAsked, errClaudeSaved, errLeftAlone, errAgyNotAsked, errAgyTUINotAsked, errBalanceNotDue} {
 		if strings.Contains(err, e.Error()) {
 			return true
 		}
@@ -214,7 +218,7 @@ func (c *lastQuotasT) reported(key string) (SubscriptionQuota, bool) {
 	for i := range out.Windows {
 		if i < len(e.Spans) {
 			sp := e.Spans[i]
-			out.Windows[i].Span, out.Windows[i].Model, out.Windows[i].Aside = sp.Span, sp.Model, sp.Aside
+			out.Windows[i].Span, out.Windows[i].Model, out.Windows[i].Aside, out.Windows[i].part = sp.Span, sp.Model, sp.Aside, sp.Part
 			out.Windows[i].matches, out.Windows[i].models, out.Windows[i].notModels = windowMatches(sp.Models, sp.NotModels)
 		}
 	}
@@ -230,12 +234,20 @@ func (c *lastQuotasT) reported(key string) (SubscriptionQuota, bool) {
 // reading came back and put another first, taking conversations off the
 // account that had them cached (vincentzhang on Discord).
 func lastAllowances(agent string) map[string]Allowance {
+	now := time.Now()
+	out := map[string]Allowance{}
+	if kept := keptForRouting(agent); kept != nil {
+		for user, q := range kept {
+			if a, ok := routedAllowance(agent, user, q, now); ok {
+				out[user] = a
+			}
+		}
+		return out
+	}
 	logins, ok := usageLogins(agent)
 	if !ok {
 		return nil
 	}
-	now := time.Now()
-	out := map[string]Allowance{}
 	c := &lastQuotas
 	c.Lock()
 	defer c.Unlock()

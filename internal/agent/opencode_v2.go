@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"strings"
 
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // OpenCode 2 reads OpenCode 1's config and turns it into its own words as
@@ -19,7 +21,17 @@ import (
 // it writes OpenCode 1's, which every OpenCode reads.
 
 // openCodeVersion is openCodeVersionHere; a var so tests can fake it.
-var openCodeVersion = openCodeVersionHere
+var openCodeVersion = heldOpenCodeVersion
+
+// heldOpenCodeVersion is openCodeVersionHere, looked up once while a
+// request holds the catalog (provider.Held). Each OpenCode-like agent's
+// fields ask it as the window lists them (the protocol picker, where the
+// config goes), and each ask ran opencode on PATH's version look, then
+// stat'ed every app folder's bundles and read opencode-cli.version in
+// each: 8% of a Providers page's CPU.
+func heldOpenCodeVersion() string {
+	return provider.Held("opencode version", openCodeVersionHere)
+}
 
 // openCodeVersionHere is the version of the opencode on PATH, else of the
 // one an OpenCode desktop app runs (OpenCodeDesktopCLIVersion), "" when
@@ -29,6 +41,36 @@ func openCodeVersionHere() string {
 		return v
 	}
 	return OpenCodeDesktopCLIVersion()
+}
+
+// OpenCodeChannelBuild says whether OpenCode version v is a build off one
+// of OpenCode 2's channels. @opencode/cli's dev and beta are published as
+// 0.0.0-dev-1431 and 0.0.0-beta-19507, numbered by build, and OpenCode
+// (Rune) bundles the dev one (anomalyco/opencode-rune's
+// scripts/fetch-cli.mjs puts @opencode/cli-<target>@dev and its
+// opencode-cli.version in the app), so its CLI says 0.0.0-dev-<n> (L on
+// Discord: magpie took Rune's for an OpenCode 1, wrote its config back on
+// Chat Completions over the user's Responses and offered no protocol).
+// Each is cut from OpenCode 2's main. OpenCode 1's opencode-ai numbers its
+// own by the minute (0.0.0-dev-202611170722,
+// 0.0.0-snapshot-proxy-202512080622) or the millisecond
+// (0.0.0-1748650942428), which this leaves out, as it does a bare 0.0.0
+// and npm's placeholder 0.0.0-reserved.
+func OpenCodeChannelBuild(v string) bool {
+	rest, ok := strings.CutPrefix(strings.TrimPrefix(strings.TrimSpace(v), "v"), "0.0.0-")
+	if !ok {
+		return false
+	}
+	i := strings.LastIndexByte(rest, '-')
+	if i <= 0 {
+		return false
+	}
+	channel, n := rest[:i], rest[i+1:]
+	// a build number, never a time
+	if n == "" || len(n) > 9 || strings.Trim(n, "0123456789") != "" {
+		return false
+	}
+	return strings.Trim(strings.ToLower(channel), "abcdefghijklmnopqrstuvwxyz0123456789-") == ""
 }
 
 // openCodeTwo is whether the OpenCode at a place is 2.x: the one on this
@@ -50,6 +92,20 @@ type ocFile struct {
 	two      bool
 	discover bool // the OpenCode loads magpie's plugin (opencode_discover.go)
 	block    func() any
+	// OpenChamber's OpenCode reads it too (openCodeListOf), and chamber
+	// is magpie's block with OpenChamber's models where they aren't
+	// block's, else nil
+	shared  bool
+	chamber func() any
+	// the protocol the client set for magpie's provider stays
+	// (opencode_follow.go): on and chamberOn are block and chamber on an
+	// api (nil: as they are), fixed that one is picked in OpenCode's row,
+	// which the file is written on instead, picks the client's, by key,
+	// read as a sync starts, and bare that the plugin lists the models
+	on, chamberOn func(api string) any
+	fixed         bool
+	picks         map[string]ocPick
+	bare          bool
 }
 
 // sync brings magpie's provider in the file up to date, and writes it
@@ -60,6 +116,7 @@ type ocFile struct {
 // Where the OpenCode finds magpie's models itself (discover), the file has
 // magpie's provider without them, and magpie's plugin beside it.
 func (f ocFile) sync(put bool) error {
+	f.picks = f.clientPicks()
 	var err error
 	if f.discover {
 		err = f.syncFound(put)
@@ -69,7 +126,10 @@ func (f ocFile) sync(put bool) error {
 			stash(map[string]string{openCodeDiscoverKey(f.path): ""})
 		}
 	}
-	return errors.Join(err, f.pluginSynced())
+	if err = errors.Join(err, f.pluginSynced()); err == nil {
+		f.recordWanted()
+	}
+	return err
 }
 
 // syncFound is sync for an OpenCode that finds magpie's models itself:
@@ -78,12 +138,13 @@ func (f ocFile) sync(put bool) error {
 func (f ocFile) syncFound(put bool) error {
 	moved := unstashPeek(openCodeDiscoverKey(f.path)) != ""
 	listed := f
-	listed.block = withoutModels(f.block)
+	listed.bare = true
+	v1, native := f.blockAt(openCodeV1Key), f.blockAt(openCodeNativeKey)
 	var err error
 	if !f.two {
-		err = f.modelsLeft("provider."+magpieID, openCodeKept(f.path, f.block)(), f.block(), moved)
-		if _, ok := edit.GetJSON(f.path, openCodeNativeKey); ok && err == nil {
-			err = f.modelsLeft(openCodeNativeKey, openCodeNativeKept(f.path, f.block)(), openCodeNative(f.block()), moved)
+		err = f.modelsLeft(openCodeV1Key, openCodeKept(f.path, v1)(), v1(), moved)
+		if edit.HasJSON(f.path, openCodeNativeKey) && err == nil {
+			err = f.modelsLeft(openCodeNativeKey, openCodeNativeKept(f.path, native)(), openCodeNative(native()), moved)
 		}
 	} else {
 		if err := f.moveProvider(); err != nil {
@@ -92,7 +153,7 @@ func (f ocFile) syncFound(put bool) error {
 		if err := f.moveSmall(); err != nil {
 			return err
 		}
-		err = f.modelsLeft(openCodeNativeKey, openCodeNativeKept(f.path, f.outputsKept)(), openCodeNative(f.block()), moved)
+		err = f.modelsLeft(openCodeNativeKey, openCodeNativeKept(f.path, f.outputsKept)(), openCodeNative(native()), moved)
 	}
 	if err != nil {
 		return err
@@ -106,16 +167,16 @@ func (f ocFile) syncFound(put bool) error {
 // syncListed is sync with magpie's models as block has them.
 func (f ocFile) syncListed(put bool) error {
 	if !f.two {
-		v1 := openCodeKept(f.path, f.block)
+		v1 := openCodeKept(f.path, f.blockAt(openCodeV1Key))
 		var err error
-		if _, ok := edit.GetJSON(f.path, "provider."+magpieID); !ok && put {
+		if !edit.HasJSON(f.path, "provider."+magpieID) && put {
 			err = edit.SetJSON(f.path, edit.KV{Path: "provider." + magpieID, Value: v1()})
 		} else {
 			err = syncJSONInOrder(f.path, "provider."+magpieID, v1)
 		}
 		// and where the file keeps it under providers too, which OpenCode
 		// 2 reads instead, there as well (#3883)
-		return errors.Join(err, syncOpenCodeNative(f.path, f.block))
+		return errors.Join(err, syncOpenCodeNative(f.path, f.blockAt(openCodeNativeKey)))
 	}
 	if err := f.moveProvider(); err != nil {
 		return err
@@ -124,16 +185,16 @@ func (f ocFile) syncListed(put bool) error {
 		return err
 	}
 	native := openCodeNativeKept(f.path, f.outputsKept)
-	if _, ok := edit.GetJSON(f.path, openCodeNativeKey); !ok && put {
+	if !edit.HasJSON(f.path, openCodeNativeKey) && put {
 		return edit.SetJSON(f.path, edit.KV{Path: openCodeNativeKey, Value: native()})
 	}
 	return syncJSONInOrder(f.path, openCodeNativeKey, native)
 }
 
-// outputsKept is block with a limit.output the user typed into one of
-// magpie's models kept (openCodeOutputsKept).
+// outputsKept is the block under providers with a limit.output the user
+// typed into one of magpie's models kept (openCodeOutputsKept).
 func (f ocFile) outputsKept() any {
-	v := f.block()
+	v := f.blockAt(openCodeNativeKey)()
 	if b, ok := v.(map[string]any); ok {
 		if ms, ok := b["models"].(orderedJSON); ok {
 			openCodeOutputsKept(f.path, ms)
@@ -152,7 +213,7 @@ func (f ocFile) moveProvider() error {
 	if !ok {
 		return nil
 	}
-	if _, has := edit.GetJSON(f.path, openCodeNativeKey); !has {
+	if !edit.HasJSON(f.path, openCodeNativeKey) {
 		v, ok := openCodeFromV1([]byte(raw))
 		if !ok {
 			// not a provider OpenCode reads: left as it is
@@ -177,7 +238,7 @@ func (f ocFile) moveSmall() error {
 	if !ok || !usesMagpie(sm) {
 		return nil
 	}
-	if _, has := edit.GetJSON(f.path, openCodeTitleKey); has {
+	if edit.HasJSON(f.path, openCodeTitleKey) {
 		return nil
 	}
 	if err := edit.SetJSON(f.path, edit.KV{Path: openCodeTitleKey, Value: sm}); err != nil {

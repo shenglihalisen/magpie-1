@@ -23,11 +23,12 @@ read from belong to that agent's driver.
     controlling terminal ([`term_unix.go`](../../internal/tuidrive/term_unix.go)).
     `Stop` sends SIGTERM, then SIGKILL to the process group after 3s.
   - On Windows it is a pseudo console
-    ([`term_windows.go`](../../internal/tuidrive/term_windows.go)). On
-    Windows 10 it prefers a `conpty` folder beside magpie.exe, then the
-    ConPTY a release carries (`internal/conptypair`), over the system's,
-    which drops paste marks (#5205; `OldConsole` says when the system's is
-    in use). `Stop` closes the console, then kills the agent after 3s.
+    ([`term_windows.go`](../../internal/tuidrive/term_windows.go)). Before
+    Windows 11 24H2 (build 26100, `wholeConPTY` in `conpty.go`) it
+    prefers a `conpty` folder beside magpie.exe, then the ConPTY a release
+    carries (`internal/conptypair`), over the system's, which loses parts
+    of a long paste (#5205, magpie-community/plugins#2080; `OldConsole`
+    says when the system's is in use there). `Stop` closes the console, then kills the agent after 3s.
   - `EndSignals` are the signals a driver ends on, its agent with it.
   - `Attach(rw)` reads a terminal a program already runs in. Tests use it.
 - **Reading** (`read`). It keeps what the agent draws, answers the
@@ -62,8 +63,13 @@ read from belong to that agent's driver.
   heading. `LastMatchNear`, `LastAt` and `TailAfter` are the pieces.
 - **What a silent agent waits on** (`Waiting`,
   [`waiting_unix.go`](../../internal/tuidrive/waiting_unix.go)). It lists
-  the agent's descendants with their age, and the agent's RSS, from `ps`.
-  There is none on Windows.
+  the agent's descendants with their age, and the agent's RSS. The kernel
+  is asked, `sysctl` on macOS and `/proc` on Linux, for at most
+  `waitingLongest` (2s): the answer is part of an error written as the run
+  ends, in the 3s its caller kept to read it. `ps -A` was run for this, and
+  on a busy computer it answered too late (#11233;
+  `TestShimSaysWhatAnUndrawnClaudeWaitsOn` gives the helper a `ps` that
+  never answers). There is none on Windows.
 - **`Deadline`** reads a caller's deadline given as Unix milliseconds.
 
 ## What a driver owns
@@ -116,7 +122,30 @@ A plugin is JavaScript in the plugin host, with no terminal of its own.
 is this package's `Term` for it: the plugin spawns the helper and speaks JSON
 lines with it. The host gives every plugin `MAGPIE_EXE`, this magpie's own
 path (`hostEnv` in [`host.go`](../../internal/plugin/host.go)), so a plugin
-starts the helper that came with the magpie it runs in.
+starts the helper that came with the magpie it runs in. On macOS and Linux a
+release also carries the two helpers built alone as a small program
+([`internal/helperexe`](../../internal/helperexe/helperexe.go), `-tags
+packedhelper`, built by the Makefile from `./internal/helperexe/cmd`). The
+host writes it once under the temporary folder, in a folder of the user's own
+(0700, checked for owner and mode, the file reused when its size matches), and
+gives plugins its path as `MAGPIE_HELPER_EXE`. agy-tui starts `tui-helper` as
+that program while the file is there and as `MAGPIE_EXE` otherwise; the tool
+server the helper names is then the small program too (`os.Executable`). Each
+helper takes ~3 MB less footprint and less than half the instructions to start
+than the whole magpie, whose 400-odd inits it never used. It links 8 of
+magpie's packages: tuidrive starts the agent and reads its memory through
+[`internal/proc/bare`](../../internal/proc/bare/ask.go), the part of proc that
+reads no settings (on Unix a command needs no window hidden, no batch wrapped
+and no WSL switch read), so proc's settings, catalog, redact and edit stay out.
+Nor does it link net/http: the tool server's callback and the Bridge speak
+HTTP/1.1 by hand, one request a connection, plain HTTP to this computer
+([`internal/tuitools/wire.go`](../../internal/tuitools/wire.go)), which keeps
+TLS, x509 and HTTP/2 out (38 inits, ~17M instructions to start). Its
+random token and call ids come from /dev/urandom
+([`random.go`](../../internal/tuitools/random.go)), not crypto/rand, whose
+FIPS generator and math/big were 14 more inits.
+When a new version's copy is written, those of others older than a day are
+dropped.
 
 - stdin: `{"start": {"path", "args", "env", "dir", "replies"}}` once
   (after `tools`, when the agent is to have the caller's tools), then
@@ -208,7 +237,9 @@ and the tools: `TestToolsCalledAndAnswered` with a fake agent that starts
 the named server and calls through it, `TestToolsGoneWithTheProgram`);
 `internal/tuitools`' `TestBridge*` run the tool server as its own process
 against a Bridge,
-and `TestHostToldMagpieExe` the host's `MAGPIE_EXE`. `TestDescendants` and `TestEtime`
+`TestHostToldMagpieExe` and `TestHostToldHelperExe` the host's `MAGPIE_EXE`
+and `MAGPIE_HELPER_EXE`, and `internal/helperexe`'s tests the folder checks,
+the stale copies and what the small program links. `TestDescendants` and `TestEtime`
 cover `Waiting`. The Claude Code driver's own suite (`internal/claudetui`
 and the gateway's `claude_tui_*` tests) runs the whole path against a fake
 Claude Code in the pty.

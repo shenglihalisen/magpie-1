@@ -142,7 +142,10 @@ func TestOTelSessionWatcherExportsNewInteractionWithoutGatewayDuplicates(t *test
 	if err := os.Chtimes(path, coarse, coarse); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(6 * time.Second)
+	// The watcher's first look comes on its 2s beat, and a loaded machine
+	// can take seconds more (#7294): wait for the reader's state, bounded by
+	// the run's own deadline rather than a fixed 6s.
+	deadline := time.Now().Add(sessionWaitLimit(t))
 	for !OTelSessionAgent("pi") && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -185,10 +188,22 @@ func TestOTelSessionWatcherExportsNewInteractionWithoutGatewayDuplicates(t *test
 				}
 			}
 		}
-	case <-time.After(10 * time.Second):
+	// the batch goes after OTelEvery (5s), later on a loaded machine
+	case <-time.After(sessionWaitLimit(t)):
 		t.Fatal("session watcher did not export")
 	}
 	stop()
+}
+
+// sessionWaitLimit is how long a test waits on the session watcher: two
+// minutes, or less when the run's own deadline comes sooner, so a loaded
+// machine's slow look is waited for and a real hang still fails.
+func sessionWaitLimit(t *testing.T) time.Duration {
+	limit := 2 * time.Minute
+	if d, ok := t.Deadline(); ok {
+		limit = min(limit, time.Until(d)*9/10)
+	}
+	return limit
 }
 
 func TestSessionTracingRetainsRemoteGatewayTraces(t *testing.T) {
@@ -368,16 +383,29 @@ func TestSessionTracingRetainsUnrepresentedCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	e.sessions.Store(&sessionAvailability{config: cfg, agents: map[string]time.Time{"claude": now, "claude-desktop": now, "codex": now}, seen: map[observedSession]time.Time{{"claude", "parent"}: now, {"claude-desktop", "parent"}: now, {"codex", "parent"}: now}})
+	e.sessions.Store(&sessionAvailability{config: cfg, agents: map[string]time.Time{"claude": now, "claude-desktop": now, "codex": now, "dsh": now, "omp": now}, seen: map[observedSession]time.Time{{"dsh", "parent"}: now, {"omp", "parent"}: now, {"claude", "parent"}: now, {"claude-desktop", "parent"}: now, {"codex", "parent"}: now}})
 	for _, tc := range []struct{ agent, kind string }{
 		{"claude", "title_generation"},
 		{"claude-desktop", "title_generation"}, {"codex", "thread_title"}, {"codex", "review"},
+		{"dsh", "title"},
 	} {
 		offerOTel(Record{Agent: tc.agent, Kind: tc.kind, Session: "parent", Local: true, Time: now, Status: 200})
 		if len(e.queue) != 1 {
 			t.Fatalf("%s/%s unrepresented request lost", tc.agent, tc.kind)
 		}
 		<-e.queue
+	}
+	// omp keeps its title calls in its transcript (model_usage): sent by the
+	// gateway too, each would be there twice
+	for _, kind := range []string{"", "title"} {
+		offerOTel(Record{Agent: "omp", Kind: kind, Session: "parent", Local: true, Time: now, Status: 200})
+		if len(e.queue) != 0 {
+			t.Fatalf("omp's %q call is in its transcript, and was sent as well", kind)
+		}
+		q := usage.Request{Header: http.Header{}, Agent: "omp", Session: "parent", Kind: kind, Plain: true}
+		if w := testX.Begin(q); w != nil && !w.(*request).sessionCandidate {
+			t.Fatalf("omp's %q call is not left to its transcript", kind)
+		}
 	}
 }
 

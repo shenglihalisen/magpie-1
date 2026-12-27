@@ -37,12 +37,50 @@ func Agent(target string) (file string, only bool) {
 		return "", false
 	}
 	file = filepath.Join(target, filepath.FromSlash(strings.TrimSpace(pkg.Magpie.Agent)))
-	return file, pkg.Main == "" && len(pkg.Exports) == 0
+	return file, !hasHostEntry(pkg.Main, pkg.Exports)
+}
+
+// PackageAbout reads optional website (homepage or repository) and summary
+// metadata from a plugin directory's package.json, used as a fallback for
+// agent plugins that don't declare website/description on their agent export.
+func PackageAbout(target string) (website, description string, descriptions map[string]string) {
+	st, err := statAt(target, target)
+	if err != nil || !st.IsDir() {
+		return "", "", nil
+	}
+	b, err := readAt(target, filepath.Join(target, "package.json"))
+	if err != nil {
+		return "", "", nil
+	}
+	var pkg struct {
+		Description string `json:"description"`
+		Homepage    string `json:"homepage"`
+		Repository  any    `json:"repository"`
+		Magpie      struct {
+			Summary json.RawMessage `json:"summary"`
+		} `json:"magpie"`
+	}
+	if json.Unmarshal(b, &pkg) != nil {
+		return "", "", nil
+	}
+	if h := strings.TrimSpace(pkg.Homepage); strings.HasPrefix(h, "https://") || strings.HasPrefix(h, "http://") {
+		website = h
+	} else {
+		website = repoURL(pkg.Repository)
+	}
+	descriptions = ownSummary(pkg.Magpie.Summary)
+	if en := descriptions["en"]; en != "" {
+		description = en
+	} else {
+		description = strings.TrimSpace(pkg.Description)
+	}
+	return website, description, descriptions
 }
 
 // InMagpieOnly is whether everything a plugin at target has runs in
 // magpie's own process, its gateway middleware, its agent and what it adds
-// to the window, or a privacy model launcher, so the host has nothing of it to load.
+// to the window, or a privacy model or rule launcher, so the host has
+// nothing of it to load.
 func InMagpieOnly(target string) bool {
 	if Gateway(target) != "" {
 		return false
@@ -50,9 +88,9 @@ func InMagpieOnly(target string) bool {
 	mw, mwOnly := Middleware(target)
 	ag, agOnly := Agent(target)
 	pg, pgOnly := Window(target)
-	privacy, privacyOnly := PrivacyModels(target)
-	if mw == "" && ag == "" && pg == nil && privacy == nil {
+	declared, declaredOnly := PrivacyDeclared(target)
+	if mw == "" && ag == "" && pg == nil && !declared {
 		return false
 	}
-	return (mw == "" || mwOnly) && (ag == "" || agOnly) && (pg == nil || pgOnly) && (privacy == nil || privacyOnly)
+	return (mw == "" || mwOnly) && (ag == "" || agOnly) && (pg == nil || pgOnly) && (!declared || declaredOnly)
 }

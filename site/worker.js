@@ -12,8 +12,11 @@
 //                          the same for the Daily channel: the newest release
 //                          with a green CI run and all its files, picked once
 //                          a day at 20:00 UTC ("The Daily channel" below)
-//   /api/notes?after=&upto=&limit= {releases: [{version, notes, url, published}]}, newest
-//                          first: what changed since the version an app last ran
+//   /api/notes?after=&upto=&limit=&tables=&areas= {releases: [{version, notes, url, published}]}, newest
+//                          first: what changed since the version an app last ran;
+//                          tables as bullets for an app from before it drew them
+//                          (TABLES_FROM), unless it says tables=1; area headings
+//                          (### Routing, notes.mjs) taken out unless it says areas=1
 //                          Both take ?lang=zh for the notes in Chinese, where a
 //                          release has them (below its <!-- lang:zh --> marker);
 //                          any other lang, or none, is the English alone.
@@ -63,10 +66,12 @@
 //                          until a language is picked on the page (the lang
 //                          cookie). /zh-tw/'s docs links go to the Chinese
 //                          docs, /de/'s to English.
-//   /a/<id>, /api/shares, /api/shares/<id>
-//                          shared artifacts: a page a magpie user shared,
-//                          and sharing, updating and taking one down
-//                          (shares.js); a.usemagpie.ai serves their files
+//   /api/shares, /api/shares/<id>
+//                          shared artifacts: sharing a page, updating and
+//                          taking one down (shares.js). The pages are at
+//                          magpieusercontent.com/a/<id>, which answers these
+//                          too and nothing else; a.magpieusercontent.com
+//                          serves their files. /a/<id> here goes there.
 //   /g/<id>, /groups, /api/groups, /api/groups/<id>, /api/groups/report,
 //   /api/groups/like       shared routing groups: a group's page and the
 //                          gallery, and sharing, listing, counting and
@@ -78,6 +83,10 @@
 //                          liking them (libshares.js); /r/<id> is a rule's
 //                          page only for a 12-letter id, so the PostHog
 //                          relay's /r/ paths below are not reached
+//   /p/<spec>, /plugin?name=<spec>
+//                          shared plugin landing page (pluginpage.js): opens
+//                          magpie://plugin?name=<spec> automatically and shows
+//                          the plugin's details with Open in magpie / Download
 //
 // Everything else is the static site in public/.
 
@@ -86,11 +95,14 @@ import { PARTNERS } from "./partners.js";
 import { SPONSORS } from "./sponsors.js";
 import { serve as serveFile, held, onR2, mirror, githubFile } from "./files.js";
 import { handle as pluginStats, prune as prunePlugins } from "./pluginstats.js";
-import { api as shareAPI, page as sharePage, content as shareContent, prune as pruneShares, CONTENT as SHARE_HOST } from "./shares.js";
+import { page as pluginPage } from "./pluginpage.js";
+import { ICON_MAX, imageType, pictureHeaders } from "./picture.js";
+import { api as shareAPI, page as sharePage, content as shareContent, oembed as shareOEmbed, prune as pruneShares, moved as shareMoved, PAGES as SHARE_PAGES, CONTENT as SHARE_HOST } from "./shares.js";
 import { api as groupAPI, page as groupPage, prune as pruneGroups } from "./groups.js";
 import { api as libraryAPI, page as libraryPage, prune as pruneLibrary } from "./libshares.js";
 import { api as liveAPI, ShareLive } from "./live.js";
 import { page as cardPage, ogImage as cardPicture, deckPage } from "./cards.js";
+import { withoutAreas } from "./notes.mjs";
 
 // each shared page's data and room (live.js)
 export { ShareLive };
@@ -119,27 +131,39 @@ const MOVED = { "/docs/mcp-hub": "/docs/mcp-router", "/docs/zh/mcp-hub": "/docs/
 // the languages the docs are written in besides English
 const DOC_LANGS = ["zh", "ja"];
 
+// shares answers a shared page and what it and its magpie ask, or null for
+// another path
+async function shares(req, env, ctx, url) {
+  if (url.pathname === "/api/oembed") return shareOEmbed(req, env);
+  if (url.pathname.startsWith("/api/visitors") || url.pathname.startsWith("/api/shares/")) {
+    const got = await liveAPI(req, env, ctx);
+    if (got) return got;
+  }
+  // a path neither knows (a malformed id, an unknown call) is a 404,
+  // not a Worker exception
+  if (url.pathname === "/api/shares" || url.pathname.startsWith("/api/shares/"))
+    return (await shareAPI(req, env, ctx)) || Response.json({ error: "no such call" }, { status: 404 });
+  return url.pathname.startsWith("/a/") ? sharePage(req, env) : null;
+}
+
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
-    // shared artifacts' own host serves their files and nothing else
+    const gone = shareMoved(req);
+    if (gone) return gone;
+    // shared artifacts' files have a host that serves nothing else, and
+    // their pages a domain with none of the site's own on it
     if (url.hostname === SHARE_HOST) return shareContent(req, env);
+    if (url.hostname === new URL(SHARE_PAGES).hostname) {
+      if (url.pathname === "/") return Response.redirect(SITE, 302);
+      return (await shares(req, env, ctx, url)) || new Response("not found\n", { status: 404 });
+    }
     if (url.hostname.startsWith("www.")) {
       url.hostname = url.hostname.slice(4);
       return Response.redirect(url.toString(), 301);
     }
-    if (url.pathname.startsWith("/api/visitors") || url.pathname.startsWith("/api/shares/")) {
-      const got = await liveAPI(req, env, ctx);
-      if (got) return got;
-    }
-    // a path neither knows (a malformed id, an unknown call) is a 404,
-    // not a Worker exception
-    if (url.pathname === "/api/shares" || url.pathname.startsWith("/api/shares/"))
-      return (await shareAPI(req, env, ctx)) || Response.json({ error: "no such call" }, { status: 404 });
-    if (url.pathname.startsWith("/a/")) {
-      const got = await sharePage(req, env);
-      if (got) return got;
-    }
+    const share = await shares(req, env, ctx, url);
+    if (share) return share;
     if (url.pathname === "/api/groups" || url.pathname.startsWith("/api/groups/")) return groupAPI(req, env, ctx);
     if (url.pathname.startsWith("/g/") || url.pathname === "/groups" || url.pathname === "/groups/") {
       const got = await groupPage(req, env);
@@ -156,6 +180,10 @@ export default {
     }
     if (url.pathname.startsWith("/c/")) {
       const got = (await cardPicture(req, env, ctx)) || (await cardPage(req, env, ctx));
+      if (got) return got;
+    }
+    if (url.pathname === "/p" || url.pathname.startsWith("/p/") || url.pathname === "/plugin" || url.pathname === "/plugin/") {
+      const got = await pluginPage(req, env, ctx, { tagged: () => taggedData(ctx).then((r) => r?.data || null) });
       if (got) return got;
     }
     if (url.pathname === "/api/plugins/tagged") return taggedPlugins(ctx);
@@ -211,7 +239,12 @@ export default {
       const oldest = got.list.at(-1);
       const short = after ? !oldest || newer(oldest.version, after) : limit > 0 ? pick.length < limit : !pick.some((r) => r.version === upto);
       if (short && upto) pick = [...pick, ...(await fromLedger(env, oldest && oldest.version, after, upto, limit > 0 ? limit - pick.length : LEDGER_MOST))];
-      pick = pick.slice(0, limit > 0 ? limit : undefined).map((r) => ({ ...r, notes: inLang(r.notes, lang) }));
+      // an app from before tables gets each table's rows as bullets, and
+      // one that doesn't say areas=1 each entry under its kind with no
+      // area heading (notes.mjs withoutAreas)
+      const tables = drawsTables(after, upto, url.searchParams.has("tables")), areas = url.searchParams.has("areas");
+      const told = (md) => (areas ? md : withoutAreas(md));
+      pick = pick.slice(0, limit > 0 ? limit : undefined).map((r) => ({ ...r, notes: told(tables ? inLang(r.notes, lang) : tablesAsLines(inLang(r.notes, lang))) }));
       return json({ releases: pick }, 200, cacheFor(got));
     }
     if (url.pathname === "/api/icon") return icon(url.searchParams.get("url"));
@@ -231,7 +264,7 @@ export default {
       const asset = rel && rel.assets && rel.assets[SHORT[want] || want];
       if (!asset) return new Response(ch && !got ? `the ${ch} version isn't known yet\n` : "not found\n", { status: ch && !got ? 503 : 404, headers: NO_STORE });
       if (req.method === "GET") ctx.waitUntil(capture("magpie site download", { link: ch ? ch + "/" + want : want, file: SHORT[want] || want, client: client(req), country: country(req) }));
-      return Response.redirect(asset.url, 302);
+      return new Response(null, { status: 302, headers: { Location: asset.url, ...NO_STORE } });
     }
     // crawlers and old browsers ask for /favicon.ico whatever the page links
     if (url.pathname === "/favicon.ico") return Response.redirect(new URL("/favicon.png", url).toString(), 301);
@@ -483,19 +516,28 @@ export async function relay(req, url) {
 const WEB_ANALYTICS = `<script>if(!(navigator.doNotTrack=="1"||window.doNotTrack=="1"||navigator.globalPrivacyControl)){!function(t,e){var o,n,p,r;e.__SV||(window.posthog&&window.posthog.__loaded)||(window.posthog=e,e._i=[],e.init=function(i,s,a){function g(t,e){var o=e.split(".");2==o.length&&(t=t[o[0]],e=o[1]),t[e]=function(){t.push([e].concat(Array.prototype.slice.call(arguments,0)))}}(p=t.createElement("script")).type="text/javascript",p.crossOrigin="anonymous",p.async=!0,p.src=s.api_host.replace(".i.posthog.com","-assets.i.posthog.com")+"/static/array.js",(r=t.getElementsByTagName("script")[0]).parentNode.insertBefore(p,r);var u=e;for(void 0!==a?u=e[a]=[]:a="posthog",u.people=u.people||[],u.toString=function(t){var e="posthog";return"posthog"!==a&&(e+="."+a),t||(e+=" (stub)"),e},u.people.toString=function(){return u.toString(1)+" (stub)"},o="capture register unregister opt_out_capturing opt_in_capturing has_opted_out_capturing set_config".split(" "),n=0;n<o.length;n++)g(u,o[n]);e._i.push([i,s,a])},e.__SV=1)}(document,window.posthog||[]);posthog.init("${POSTHOG_KEY}",{api_host:location.origin+"/r",ui_host:"https://us.posthog.com",persistence:"localStorage",person_profiles:"identified_only",capture_pageview:true,capture_pageleave:true,autocapture:true,enable_heatmaps:true,capture_dead_clicks:true,capture_exceptions:true,capture_performance:{web_vitals:true,network_timing:true},session_recording:{maskAllInputs:true,blockSelector:"[data-no-record]"},disable_surveys:true,respect_dnt:true})}</script>`;
 const BEACON = WEB_ANALYTICS;
 
-// The contributors page: its #wall gets the table credits-cli.mjs rendered
-// for that language at deploy. Without it (a deploy that couldn't build
-// it) the page keeps the line it is written with.
+// The contributors page: its #wall gets the lean head table credits-cli.mjs
+// rendered for that language at deploy (upgraded by wall.js with
+// /contributors/wall.json into a virtualized window). ?all=1 (or a deploy
+// that only has the full fragment) serves the complete static table.
 const WALL_PAGE = /^\/docs\/(?:(zh|ja)\/)?contributors(?:\.html)?$/;
 export async function withWall(res, env, url) {
   const m = url.pathname.match(WALL_PAGE);
   if (!m || !res.ok || !(res.headers.get("Content-Type") || "").startsWith("text/html")) return res;
+  const lang = m[1] || "en";
+  const wantAll = url.searchParams.get("all") === "1";
+  const tryPaths = wantAll ? [`/contributors/${lang}.html`] : [`/contributors/${lang}-head.html`, `/contributors/${lang}.html`];
   let table = "";
-  try {
-    const got = await env.ASSETS.fetch(new Request(new URL(`/contributors/${m[1] || "en"}.html`, url)));
-    if (got.ok) table = await got.text();
-  } catch {}
-  if (!table.includes("<table")) return res;
+  for (const p of tryPaths) {
+    try {
+      const got = await env.ASSETS.fetch(new Request(new URL(p, url)));
+      if (got.ok) {
+        const text = await got.text();
+        if (text.includes("<table")) { table = text; break; }
+      }
+    } catch {}
+  }
+  if (!table) return res;
   return new HTMLRewriter().on("#wall", { element: (el) => el.setInnerContent(table, { html: true }) }).transform(res);
 }
 
@@ -928,7 +970,7 @@ async function channelRelease(ctx, env, channel, pick) {
 // never goes back. Until the first pick it isn't known (503). The Docker
 // image's daily tag follows this feed (.github/workflows/docker-daily.yml).
 const DAILY_HOUR = 20;
-export const RELEASE_FILES = 17; // the dmgs, zips, apps, CLIs, SHA256SUMS and its signature
+export const RELEASE_FILES = 31; // the dmgs, zips, apps, CLIs, their patches from the release before and DELTAS.json, SHA256SUMS and its signature
 const SOURCE = "yetone/magpie"; // where the tags and their CI runs are
 const DAILY_ASKS = 6; // tag lookups (ten versions each) one pick makes at most
 
@@ -1182,7 +1224,6 @@ export async function keepLedger(env, now) {
     .filter((r) => r.v && Date.parse(r.p) >= keep)
     .sort((a, b) => (newer(a.v, b.v) ? -1 : newer(b.v, a.v) ? 1 : 0));
   const next = { list, bottom, ...(hole ? { hole } : {}) };
-  if (JSON.stringify(next) !== JSON.stringify({ list: ix.list, bottom: !!ix.bottom, ...(ix.hole ? { hole: ix.hole } : {}) })) await kv.put("index", JSON.stringify(next));
   // each day's notes, written where they changed
   const days = new Map();
   for (const r of got.values()) {
@@ -1193,6 +1234,9 @@ export async function keepLedger(env, now) {
     if (!days.has(d)) days.set(d, []);
     days.get(d).push(r);
   }
+  // Publish the index only after every day's notes are saved, so a failed
+  // bucket is reached again by the next catch-up run (#9113)
+  let booksOk = true;
   for (const [d, rels] of days) {
     const key = "notes:" + d;
     let book;
@@ -1200,7 +1244,8 @@ export async function keepLedger(env, now) {
       book = (await kv.get(key, { type: "json" })) || {};
     } catch (e) {
       console.log("ledger notes", d, e);
-      continue; // unreadable: left as it is
+      booksOk = false;
+      continue;
     }
     let changed = false;
     for (const r of rels) {
@@ -1212,8 +1257,16 @@ export async function keepLedger(env, now) {
         changed = true;
       }
     }
-    if (changed) await kv.put(key, JSON.stringify(book), { expirationTtl: (LEDGER_DAYS + 15) * 86400 });
+    if (changed) {
+      try {
+        await kv.put(key, JSON.stringify(book), { expirationTtl: (LEDGER_DAYS + 15) * 86400 });
+      } catch (e) {
+        console.log("ledger notes", d, e);
+        booksOk = false;
+      }
+    }
   }
+  if (booksOk && JSON.stringify(next) !== JSON.stringify({ list: ix.list, bottom: !!ix.bottom, ...(ix.hole ? { hole: ix.hole } : {}) })) await kv.put("index", JSON.stringify(next));
 }
 
 // fromFeed is the newest releases from GitHub's releases feed (Atom), which
@@ -1263,6 +1316,23 @@ function unhtml(s) {
     .replace(/&amp;/g, "&");
 }
 
+// table is an HTML table's rows as a GitHub table: the header row, a
+// delimiter row with its alignment, then the rest; a cell's "|" escaped.
+// The feed used to lose every table (the performance releases' numbers)
+// when GitHub's API was limited.
+function table(html) {
+  const rows = [...html.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)].map(([, tr]) =>
+    [...tr.matchAll(/<(th|td)\b([^>]*)>([\s\S]*?)<\/\1>/g)].map(([, , attrs, c]) => ({
+      text: inline(c).replace(/\|/g, "\\|"),
+      align: (attrs.match(/\balign="(left|right|center)"/) || [])[1] || "",
+    })),
+  ).filter((r) => r.length);
+  if (!rows.length) return "";
+  const line = (cells) => "| " + cells.join(" | ") + " |";
+  const mark = { left: ":---", right: "---:", center: ":---:", "": "---" };
+  return [line(rows[0].map((c) => c.text)), line(rows[0].map((c) => mark[c.align])), ...rows.slice(1).map((r) => line(r.map((c) => c.text)))].join("\n");
+}
+
 // inline is a piece of HTML as markdown text: bold, code and links kept,
 // every other tag dropped.
 function inline(html) {
@@ -1279,14 +1349,14 @@ function inline(html) {
 const HAN = /\p{Script=Han}/u;
 
 // notes turns a release's HTML (as the feed has it) back into markdown:
-// headings, bullets and paragraphs. GitHub drops the HTML comment the
-// Chinese notes start under, so it goes back before the first heading in
-// Chinese that follows an English one.
+// headings, bullets, paragraphs and tables. GitHub drops the HTML comment
+// the Chinese notes start under, so it goes back before the first heading
+// in Chinese that follows an English one.
 export function notes(html) {
   const lines = [];
   let english = false, zh = false, prev = "";
-  for (const [, tag, body] of html.matchAll(/<(h[1-6]|li|p|pre)\b[^>]*>([\s\S]*?)<\/\1>/g)) {
-    const text = tag === "pre" ? unhtml(body.replace(/<[^>]+>/g, "")).trim() : inline(body);
+  for (const [, tag, body] of html.matchAll(/<(h[1-6]|li|p|pre|table)\b[^>]*>([\s\S]*?)<\/\1>/g)) {
+    const text = tag === "pre" ? unhtml(body.replace(/<[^>]+>/g, "")).trim() : tag === "table" ? table(body) : inline(body);
     if (!text) continue;
     if (tag[0] === "h") {
       const isZh = HAN.test(text);
@@ -1325,6 +1395,77 @@ function inLang(notes, lang) {
     if (zh) return zh;
   }
   return notes.slice(0, i).trim();
+}
+
+// TABLES_FROM is the first app that draws a markdown table in its release
+// notes (whatsnew.js). An app before it showed each table line as a bullet
+// of its own: the header and the "| --- |" row among the numbers, and the
+// rows reordered by the ones that name your agents (WeltAn_X on X, asked to
+// update to v0.1.6280). The update's ask is drawn by the app being
+// replaced, so nothing in the new release can mend that; the notes sent to
+// it can. An app asking for notes is the one after which they start
+// (after; Settings' "this version and 10 before it", upto); an app that
+// draws tables says so (tables=1) and gets them as written.
+export const TABLES_FROM = "0.1.6070";
+
+export function drawsTables(after, upto, says) {
+  const app = after || upto;
+  return says || !app || !newer(TABLES_FROM, app);
+}
+
+// tablesAsLines is md with each GitHub table (a header row, a delimiter
+// row of as many cells, the rows under it, as the app's tableAt reads one)
+// written as a bullet per row that names its columns: "a 424 KB request:
+// Before 1.27 ms · After 0.78 ms · Change **−39%**". Lines that aren't a
+// table stay as they are.
+export function tablesAsLines(md) {
+  const lines = String(md || "").split(/\r?\n/), out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const tb = tableAt(lines, i);
+    if (!tb) {
+      out.push(lines[i]);
+      continue;
+    }
+    const zh = HAN.test(lines.slice(i, tb.end).join(""));
+    for (const row of tb.rows) {
+      const rest = row.slice(1).map((c, k) => (c ? (tb.cols[k + 1] ? tb.cols[k + 1] + " " : "") + c : "")).filter(Boolean).join(" · ");
+      const line = row[0] && rest ? row[0] + (zh ? "：" : ": ") + rest : row[0] || rest;
+      if (line) out.push("- " + line);
+    }
+    i = tb.end - 1;
+  }
+  return out.join("\n");
+}
+
+// tableAt and tableCells are internal/gui/assets/whatsnew.js's, which the
+// app draws a table by.
+function tableAt(lines, i) {
+  const head = lines[i], delim = lines[i + 1];
+  if (delim === undefined || !head.includes("|") || !delim.includes("|")) return null;
+  const cols = tableCells(head), marks = tableCells(delim);
+  if (cols.length !== marks.length || !marks.every((c) => /^:?-+:?$/.test(c))) return null;
+  const rows = [];
+  let end = i + 2;
+  for (; end < lines.length; end++) {
+    const l = lines[end];
+    if (!l.trim() || /^\s{0,3}(#{1,6}\s|[-*+]\s|>|```|~~~)/.test(l)) break;
+    const cells = tableCells(l).slice(0, cols.length);
+    while (cells.length < cols.length) cells.push("");
+    rows.push(cells);
+  }
+  return { cols, rows, end };
+}
+
+function tableCells(line) {
+  const s = line.trim(), cells = [];
+  let c = "";
+  for (let k = 0; k < s.length; k++) {
+    if (s[k] === "\\" && s[k + 1] === "|") c += s[++k];
+    else if (s[k] !== "|") c += s[k];
+    else if (k > 0) { cells.push(c.trim()); c = ""; }
+  }
+  if (c.trim() || !s.endsWith("|") || s.endsWith("\\|")) cells.push(c.trim());
+  return cells;
 }
 
 // newer says whether version a comes after b (x.y.z, a pre-release before
@@ -1420,8 +1561,6 @@ async function signature(tag, env, direct, viaAPI) {
 // looks: a plugin author's https picture would otherwise see the IP of
 // everyone who opened Discover. Nothing of the asker's request is passed
 // on, only the picture comes back, and Cloudflare keeps it a day.
-export const ICON_MAX = 1 << 20; // the app's MaxIcon
-
 export async function icon(raw) {
   let u;
   try {
@@ -1452,14 +1591,7 @@ export async function icon(raw) {
   if (b.byteLength > ICON_MAX) return new Response("the picture is over 1 MB\n", { status: 413 });
   const type = imageType(new Uint8Array(b));
   if (!type) return new Response("not a picture\n", { status: 415 });
-  return new Response(b, {
-    headers: {
-      "Content-Type": type,
-      "Cache-Control": "public, max-age=86400",
-      "X-Content-Type-Options": "nosniff",
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
-    },
-  });
+  return new Response(b, { headers: pictureHeaders(type, 86400) });
 }
 
 async function readUpTo(res, max) {
@@ -1484,19 +1616,6 @@ async function readUpTo(res, max) {
   return out.buffer;
 }
 
-// imageType is the picture's type by its bytes, as the app's StoreIcon
-// takes them: PNG, JPEG, GIF, WebP, ICO or SVG; "" for anything else.
-export function imageType(b) {
-  const at = (i, ...xs) => xs.every((x, k) => b[i + k] === x);
-  if (at(0, 0x89, 0x50, 0x4e, 0x47)) return "image/png";
-  if (at(0, 0xff, 0xd8, 0xff)) return "image/jpeg";
-  if (at(0, 0x47, 0x49, 0x46, 0x38)) return "image/gif";
-  if (at(0, 0x52, 0x49, 0x46, 0x46) && at(8, 0x57, 0x45, 0x42, 0x50)) return "image/webp";
-  if (at(0, 0, 0, 1, 0)) return "image/x-icon";
-  if (new TextDecoder().decode(b.subarray(0, 1024)).toLowerCase().includes("<svg")) return "image/svg+xml";
-  return "";
-}
-
 function json(v, status = 200, headers = {}) {
   return new Response(JSON.stringify(v), {
     status,
@@ -1512,9 +1631,9 @@ const TAGGED = [
   "https://raw.githubusercontent.com/magpie-community/plugins/dist/tagged.json",
   "https://cdn.jsdelivr.net/gh/magpie-community/plugins@dist/tagged.json",
 ];
-export async function taggedPlugins(ctx) {
+export async function taggedData(ctx) {
   const hit = await cached("tagged");
-  if (hit && Array.isArray(hit.plugins)) return json(hit, 200, { "Cache-Control": "public, max-age=600" });
+  if (hit && Array.isArray(hit.plugins)) return { data: hit, age: 600 };
   for (const u of TAGGED) {
     try {
       const res = await fetch(u, { headers: UA });
@@ -1523,13 +1642,18 @@ export async function taggedPlugins(ctx) {
       if (got.version !== 1 || !Array.isArray(got.plugins) || !got.plugins.length) continue;
       remember(ctx, "tagged", got, 600);
       remember(ctx, "tagged-good", got, KEEP);
-      return json(got, 200, { "Cache-Control": "public, max-age=600" });
+      return { data: got, age: 600 };
     } catch (e) {
       console.log("tagged", u, e);
     }
   }
   const good = await cached("tagged-good");
-  if (good && Array.isArray(good.plugins)) return json(good, 200, { "Cache-Control": "public, max-age=60" });
+  if (good && Array.isArray(good.plugins)) return { data: good, age: 60 };
+  return null;
+}
+export async function taggedPlugins(ctx) {
+  const got = await taggedData(ctx);
+  if (got) return json(got.data, 200, { "Cache-Control": `public, max-age=${got.age}` });
   return json({ error: "no list yet" }, 503, NO_STORE);
 }
 

@@ -97,28 +97,14 @@ func hiddenIn(list []hiddenGateway) func(agent, id string, last time.Time) bool 
 		m[h.Agent+"|"+h.ID] = h.Last
 	}
 	return func(agent, id string, last time.Time) bool {
-		at, ok := m[agent+"|"+id]
+		if len(m) == 0 {
+			return false
+		}
+		// asked of every session a list shows: no string made for it
+		var room [96]byte
+		at, ok := m[string(append(append(append(room[:0], agent...), '|'), id...))]
 		return ok && !last.After(at)
 	}
-}
-
-// GatewaySizes is what conversation text magpie keeps of each gateway
-// session, in bytes, read in one walk of the store.
-func GatewaySizes() func(agent, id string) int64 {
-	by := map[string]int64{}
-	gatewayMu.Lock()
-	root := gatewayDir()
-	gatewayMu.Unlock()
-	filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-		if err != nil || !d.Type().IsRegular() {
-			return nil
-		}
-		if fi, err := d.Info(); err == nil {
-			by[filepath.Base(filepath.Dir(p))] += fi.Size()
-		}
-		return nil
-	})
-	return func(agent, id string) int64 { return by[gatewayIdentity(agent, id)] }
 }
 
 // DeleteGateway deletes a gateway session as described above: last is its

@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/access"
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
@@ -42,9 +43,20 @@ var (
 // classifyTimeout is how long the classifier is given to answer, its
 // provider's failover included. It is Settings' Classifier timeout (#2934:
 // a Kiro subscription's haiku needed more than the 8 seconds it was fixed
-// at), read as each turn asks, in classifyUnit seconds.
+// at), read as each turn asks, in classifyUnit seconds. Each classifier a
+// request asks, the next of a group's list or a nested group's, is given
+// it whole, as the setting says, within classifyAllTimeout (askWaited).
 func classifyTimeout() time.Duration {
 	return settings.Shared().ClassifyWait() / time.Second * classifyUnit
+}
+
+// classifyAllTimeout is the most a request's classifiers are given
+// together, from the first one asked: the most Settings' timeout goes to
+// (ClassifyTimeoutMost), so classifiers that don't answer never hold a
+// turn past the unrouted watch's 2 minutes (heatonz on Discord), however
+// many groups or listed classifiers it goes through.
+func classifyAllTimeout() time.Duration {
+	return settings.ClassifyTimeoutMost * classifyUnit
 }
 
 // classifyUnit is a second of classifyTimeout: a test makes it shorter,
@@ -90,9 +102,9 @@ type before struct {
 	Thumb string
 	// Then: how many of the group's classifiers are left to ask after
 	// this one should it not answer (Group.Classifiers). One with others
-	// after it is given part of the request's wait, not all of it, and
-	// no patience for its accounts' rests (askWaited), so the next is
-	// still asked in time. Not part of the question: an answer is the
+	// after it has no patience for its accounts' rests (askChat), so the
+	// next is asked at once. Each is given the whole classifier wait
+	// (askWaited). Not part of the question: an answer is the
 	// same wherever in the list it was asked.
 	Then int
 	// Prompt: the asking group's own instructions for a classifier asked
@@ -170,10 +182,18 @@ type classifyFailure struct {
 type answerError struct{ error }
 
 // waitSpent is a classifier not asked, or cut off before its own wait
-// was out, because the groups above it in the request spent the
-// request's one classifier wait (askWaited): nothing says it is down, so
-// it isn't left to rest for it.
+// was out, because the classifiers asked before it in the request spent
+// what the request's classifiers are given together (askWaited,
+// classifyAllTimeout): nothing says it is down, so it isn't left to rest
+// for it.
 type waitSpent struct{ error }
+
+// notForAsker is a classifier that isn't asked for the agent the request
+// is from: its provider works in a folder on this computer, and the agent
+// isn't connected to magpie directly here (provider.StaysHere). It says
+// who asked and nothing of the classifier, which isn't left to rest for
+// it, and an agent here waiting on the same question asks it itself.
+type notForAsker struct{ error }
 
 // effortFailed is a chat classifier that told the message's intent but
 // not how hard the turn is, asked in a call of its own: the intent still
@@ -198,11 +218,12 @@ type intentFailed struct{ error }
 
 func (e intentFailed) Unwrap() error { return e.error }
 
-// cutShort is the waitSpent of a classifier given wait, what was left of
-// the request's classifier wait full, that didn't answer in it.
-func cutShort(model string, wait, full time.Duration) error {
-	return waitSpent{fmt.Errorf("%s gave no answer in the %s left of the request's classifier wait of %s, spent by the routing group above or a classifier before it",
-		model, wait.Round(time.Millisecond), full)}
+// cutShort is the waitSpent of a classifier given wait, less than its own
+// because that was what the request had left of classifyAllTimeout, that
+// didn't answer in it.
+func cutShort(model string, wait time.Duration) error {
+	return waitSpent{fmt.Errorf("%s gave no answer in the %s left of the request's classifier wait, the %s its classifiers are given together, spent by the routing group above or a classifier before it",
+		model, wait.Round(time.Millisecond), classifyAllTimeout())}
 }
 
 // classify is ask's answer for the message, from what was asked before
@@ -232,6 +253,9 @@ func classify(ask classifier, held access.Identity, model string, intents []stri
 	if c, ok := classified.inflight[key]; ok {
 		classified.Unlock()
 		<-c.done
+		if errors.As(c.err, new(notForAsker)) {
+			return classify(ask, held, model, intents, prev, effort, text)
+		}
 		return c.v, c.err == nil, c.err
 	}
 	if f, ok := classified.failed[rest]; ok && now.Sub(f.at) < classifyRest {
@@ -275,7 +299,7 @@ func classify(ask classifier, held access.Identity, model string, intents []stri
 	}
 	if err != nil {
 		f := classifyFailure{err: err.Error(), at: time.Now()}
-		if !errors.As(err, new(answerError)) && !errors.As(err, new(waitSpent)) {
+		if !errors.As(err, new(answerError)) && !errors.As(err, new(waitSpent)) && !errors.As(err, new(notForAsker)) {
 			classified.failed[rest] = f
 		}
 		if was, ok := classified.last[model]; !ok || was.err != f.err {
@@ -722,13 +746,18 @@ type chatFailed struct {
 
 // askWaited is the classifier a request's routing groups ask, each
 // question a wait ctx's watch knows of (noteWait): a routing group's
-// decision model is asked before the request's route is begun. Every
-// group the request goes through, nested ones included, shares the one
-// classifier wait Settings gives, from the first one asked: each level
-// given the whole wait held a request through three ruled groups three
-// waits before routing it, past the unrouted watch's 2 minutes (heatonz
-// on Discord, v0.1.2215). A group asked once the wait is spent goes by
-// its own order at once, as for a classifier that didn't answer.
+// decision model is asked before the request's route is begun. Each
+// classifier asked, the next of a group's list or a nested group's, is
+// given the whole wait Settings names (classifyTimeout), as its label
+// says: a first of two given two thirds of it was stopped at 10 of its 15
+// seconds (Yi_timeL on X). Together they are given no more than
+// classifyAllTimeout, from the first one asked: each level given the
+// whole wait with no bound held a request through three ruled groups
+// three waits before routing it, past the unrouted watch's 2 minutes
+// (heatonz on Discord, v0.1.2215). One asked with less than its wait left
+// gets what is left, and isn't rested if it doesn't answer in it
+// (cutShort); one asked once it is spent goes by its group's order at
+// once, as for a classifier that didn't answer.
 func (s *Server) askWaited(ctx context.Context) classifier {
 	var mu sync.Mutex
 	var until time.Time
@@ -737,42 +766,33 @@ func (s *Server) askWaited(ctx context.Context) classifier {
 	// for it (accountHolds): only the accounts, not the key's models, as
 	// the classifier is the group's pick, not the caller's. They are
 	// magpie's own requests: with those set to some accounts (OwnAgent),
-	// those hold them in place of the agent's
-	caller := access.Caller(ctx)
-	own := provider.AgentAccounts(OwnAgent)
-	if len(own) > 0 {
-		caller = beforeAgent(ctx)
-	}
+	// those hold them in place of the agent's (ownHold)
+	caller, agent, own, _ := ownHold(ctx)
 	return func(held access.Identity, model string, intents []string, prev before, effort bool, text string) (verdict, error) {
 		mu.Lock()
 		now := time.Now()
 		if until.IsZero() {
-			until = now.Add(classifyTimeout())
+			until = now.Add(classifyAllTimeout())
 		}
 		left := until.Sub(now)
 		mu.Unlock()
 		if left <= 0 {
-			return verdict{}, waitSpent{fmt.Errorf("%s not asked: the request's classifier wait of %s was spent by the routing group above or a classifier before it", model, classifyTimeout())}
+			return verdict{}, waitSpent{fmt.Errorf("%s not asked: the %s the request's classifiers are given together was spent by the routing group above or a classifier before it", model, classifyAllTimeout())}
 		}
 		defer noteWait(ctx, "decision model")()
-		who := access.Identity{Accounts: caller.Accounts, Group: caller.Group}
-		if len(own) > 0 {
-			who = who.HeldToAgent(OwnAgent, own)
+		// and masked as the request is: a key's or agent's own masking
+		// holds for what its classifier is told of its message too.
+		// So does the highest thinking level a key may use; its lowest is
+		// about the turn, not about how hard to weigh it (keyLevels)
+		who := access.Identity{Accounts: caller.Accounts, Group: caller.Group, Redact: access.Caller(ctx).Redact,
+			Efforts: catalog.EffortRange{Max: access.Caller(ctx).Efforts.Max}}
+		who = who.HeldToAgent(agent, own).HeldToGroup(held.Group, held.Accounts).AsJudged()
+		if askerElsewhere(ctx) {
+			// what it is told is the message of an agent that isn't
+			// connected to magpie directly on this computer
+			who = who.FromElsewhere()
 		}
-		who = who.HeldToGroup(held.Group, held.Accounts)
-		if prev.Then <= 0 {
-			return s.askClassifierIn(left, who, model, intents, prev, effort, text)
-		}
-		// others after it: it has the most of what is left, and they the
-		// rest, so one that hangs still leaves the next time to answer
-		part := left * time.Duration(prev.Then+1) / time.Duration(prev.Then+2)
-		v, err := s.askClassifierIn(part, who, model, intents, prev, effort, text)
-		if errors.As(err, new(waitSpent)) && !errors.As(err, new(effortFailed)) {
-			// no answer in its part is its own failure: rested, so the
-			// next turns ask the next one at once, as for a 502
-			err = fmt.Errorf("%s gave no answer in its %s of the request's classifier wait of %s", model, part.Round(time.Millisecond), classifyTimeout())
-		}
-		return v, err
+		return s.askClassifierIn(min(classifyTimeout(), left), who, model, intents, prev, effort, text)
 	}
 }
 
@@ -782,6 +802,37 @@ func (s *Server) askWaited(ctx context.Context) classifier {
 // call of its own, at once.
 func (s *Server) askClassifier(model string, intents []string, prev before, effort bool, text string) (verdict, error) {
 	return s.askClassifierIn(classifyTimeout(), access.Identity{}, model, intents, prev, effort, text)
+}
+
+// How a classifier is asked (Classified.Via): a decision model at its
+// provider's decision API, which the Routing page calls System One, or a
+// chat model in words.
+const (
+	classifySystemOne = "systemone"
+	classifyChat      = "chat"
+)
+
+// classifierVia is how askClassifierIn asks model, in its order: a
+// decision provider's model, an OpenAI key's gpt-6-luna while Decisions
+// serves the key, and a group of decision models are asked on System
+// One; any other model, and gpt-6-luna once Decisions turned its key
+// away (decisionsRefusedNow), in a chat request. Read after the ask, so
+// a refusal that sent it to chat says chat.
+func classifierVia(model string) string {
+	if p, m, ok := provider.Resolve(model); ok {
+		if p.DecidesModel(m) {
+			return classifySystemOne
+		}
+		if d, ok := p.OpenAIDecider(m); ok && !decisionsRefusedNow(d) {
+			return classifySystemOne
+		}
+	}
+	if provider.IsGroupRef(model) {
+		if g, _, ok := provider.FindGroup(model); ok && g.Decides() {
+			return classifySystemOne
+		}
+	}
+	return classifyChat
 }
 
 // askClassifierIn is askClassifier given wait to answer in, all of the
@@ -919,7 +970,8 @@ func readEffort(answer string) (string, float64, error) {
 // askChat sends a chat model body through the gateway and returns its
 // answer's text, if it comes in wait.
 // held, when it names accounts, holds it to them, as heldByGroup does a
-// request through a group.
+// request through a group; its Redact masks the body as the request the
+// question is about is masked (maskingFor).
 //
 // A call the wait ends is magpie's own limit running out, as an image's
 // description's is (sideTimedOut, #2318): the usage log said "the agent
@@ -941,7 +993,10 @@ func (s *Server) askChat(wait time.Duration, spare bool, held access.Identity, m
 	}
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("User-Agent", RouterAgent)
-	if len(held.Accounts) > 0 {
+	// its temperature 0 is magpie's, left out where the model refuses it
+	// (zyh6036 on X)
+	r = r.WithContext(forElsewhere(OwnSampling(r.Context()), held))
+	if len(held.Accounts) > 0 || held.Redact != "" || held.Judged() || !held.Efforts.Open() {
 		r = r.WithContext(access.WithIdentity(r.Context(), held))
 	}
 	if spare {
@@ -950,8 +1005,8 @@ func (s *Server) askChat(wait time.Duration, spare bool, held access.Identity, m
 	w := httptest.NewRecorder()
 	s.serve(w, r, provider.Chat, body)
 	if ctx.Err() != nil {
-		if full := classifyTimeout(); wait < full {
-			return "", cutShort(model, wait, full)
+		if wait < classifyTimeout() {
+			return "", cutShort(model, wait)
 		}
 		return "", fmt.Errorf("%s gave no answer in %s", model, wait)
 	}
@@ -972,6 +1027,9 @@ func (s *Server) askChat(wait time.Duration, spare bool, held access.Identity, m
 		msg := http.StatusText(w.Code)
 		if out.Error != nil && out.Error.Message != "" {
 			msg = out.Error.Message
+		}
+		if held.Elsewhere() && provider.LocalFolderRefused(w.Code, w.Body.Bytes()) {
+			return "", notForAsker{fmt.Errorf("%s: %s", model, msg)}
 		}
 		return "", chatFailed{fmt.Errorf("%s: %s", model, msg), w.Code, w.Body.Bytes()}
 	}

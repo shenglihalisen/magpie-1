@@ -166,7 +166,7 @@ func TestOwnAskChatCutIsAskedAgain(t *testing.T) {
 	}
 	prev := served.Swap(gateway.New())
 	t.Cleanup(func() { served.Store(prev) })
-	got, err := completeAs(served.Load(), gateway.OwnAgent, context.Background(), "idx/m", "", "s", "u")
+	got, err := completeAs(served.Load(), gateway.OwnAgent, "", context.Background(), "idx/m", "", "s", "u")
 	if err != nil || got != "done" {
 		t.Fatalf("%q %v", got, err)
 	}
@@ -183,6 +183,7 @@ func TestOwnAskChatCutIsAskedAgain(t *testing.T) {
 // translated before too.
 func TestTranslatePickedInSettings(t *testing.T) {
 	sandboxHome(t)
+	translateYes(t)
 	var u ownAskUp
 	up := u.server(t, func(path string, body map[string]any) string {
 		return `{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"[\"读取 PDF。\"]"}],"stop_reason":"end_turn","usage":{"input_tokens":9,"output_tokens":3}}`

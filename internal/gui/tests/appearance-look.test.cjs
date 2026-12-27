@@ -40,9 +40,10 @@ function serve(st, log) {
     const url = new URL(r.request().url());
     const json = (data) => r.fulfill({ json: data });
     if (url.pathname === "/boot.js") {
-      const look = (st.accent || "") + "," + (st.wallpaper || "");
-      const css = accentCSS(st.accent);
-      return r.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = ${JSON.stringify({ lang: st.lang || "en", theme: theme(), web: false, look })};` + (css ? `(function(){var e=document.createElement("style");e.id="lookCSS";e.textContent=${JSON.stringify(css)};document.head.appendChild(e)})();` : "") });
+      const look = (st.accent || "") + "," + (st.wallpaperOff ? "" : st.wallpaper || "");
+      const wall = st._wallCSS && st.wallpaper && !st.wallpaperOff ? `html:not(.omarchy) body:not(.panel){background:url("api/appearance/wallpaper?v=${st.wallpaper}")}\n` : "";
+      const css = accentCSS(st.accent) + wall;
+      return r.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = ${JSON.stringify({ lang: st.lang || "en", theme: theme(), web: !!st.web, look })};` + (css ? `(function(){var e=document.createElement("style");e.id="lookCSS";e.textContent=${JSON.stringify(css)};document.head.appendChild(e)})();` : "") });
     }
     if (url.pathname === "/wails/runtime.js") return r.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: settings() });
@@ -56,16 +57,32 @@ function serve(st, log) {
     }
     if (url.pathname === "/api/appearance/css") {
       log.push(["css"]);
-      return json({ css: accentCSS(st.accent), key: (st.accent || "") + "," + (st.wallpaper || "") });
+      const wall = st._wallCSS && st.wallpaper && !st.wallpaperOff ? `html:not(.omarchy) body:not(.panel){background:url("api/appearance/wallpaper?v=${st.wallpaper}")}\n` : "";
+      return json({ css: accentCSS(st.accent) + wall, key: (st.accent || "") + "," + (st.wallpaperOff ? "" : st.wallpaper || "") });
     }
     if (url.pathname === "/api/appearance/wallpaper") {
       if (r.request().method() === "POST") {
         const b = JSON.parse(r.request().postData());
         log.push(["wallpaper", b]);
-        st.wallpaper = b.remove ? 0 : 1700000000000 + log.length;
+        if (typeof b.off === "boolean") {
+          st.wallpaperOff = b.off;
+        } else if (b.remove) {
+          st.wallpaper = 0;
+          st.wallpaperOff = false;
+          st.wallpaperDir = "";
+        } else {
+          st.wallpaper = 1700000000000 + log.length;
+          st.wallpaperOff = false;
+          st.wallpaperDir = "";
+        }
         return json(settings());
       }
       return r.fulfill({ body: PNG, contentType: "image/png" });
+    }
+    if (url.pathname === "/api/appearance/folder") {
+      log.push(["folder", JSON.parse(r.request().postData())]);
+      Object.assign(st, { wallpaper: 1700000000000 + log.length, wallpaperOff: false, wallpaperDir: "/Users/test/Wallpapers" });
+      return json({ settings: settings(), folder: { dir: st.wallpaperDir, files: [], now: "", order: "", trash: true } });
     }
     if (url.pathname === "/api/providers") return json({ providers: [], presets: [], excluded: [], gateway: { running: true, window: true, url: "http://127.0.0.1:3999" } });
     if (url.pathname === "/api/groups") return json({ models: [], groups: [], pools: [] });
@@ -105,6 +122,31 @@ async function ownColor(page, hex) {
 const chosen = (page) => page.evaluate(() => [...document.querySelectorAll("#accentPick .swatch.on")].map((b) => b.dataset.accent ?? "own:" + b.style.getPropertyValue("--sw")));
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  test(`${engine}: the latest appearance read wins when an older reply arrives last`, async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    for (const lang of (process.env.LANGS || "en,zh,zh-TW,ja,de").split(",")) for (const width of [1000, 420]) {
+      await t.test(`${lang} ${width}px`, async () => {
+        const { page, errors } = await open(browser, { lang }, width);
+        try {
+          const waiting = [];
+          let arrived;
+          const both = new Promise((resolve) => arrived = resolve);
+          await page.route("**/api/appearance/css", (r) => { waiting.push(r); if (waiting.length === 2) arrived(); });
+          await page.evaluate(() => { window.appearanceReads = [lookPaint(), lookPaint()]; });
+          await both;
+          const latest = "#0d9488", older = "#db2777";
+          await waiting[1].fulfill({ json: { css: accentCSS(latest), key: latest + "," } });
+          await page.waitForFunction((wanted) => getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() === wanted, varOf(latest, "--accent"));
+          await waiting[0].fulfill({ json: { css: accentCSS(older), key: older + "," } });
+          await page.evaluate(() => Promise.all(window.appearanceReads));
+          assert.equal(await accentNow(page), varOf(latest, "--accent"), "an obsolete response must not replace the latest appearance");
+          assert.deepEqual(errors, []);
+        } finally { await page.context().close(); }
+      });
+    }
+  });
+
   test(`${engine}: an accent colour of the reader's own`, async (t) => {
     const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
     t.after(() => browser.close());
@@ -333,24 +375,58 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
   test(`${engine}: a picture behind the pages`, async (t) => {
     const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
     t.after(() => browser.close());
-    const st = {};
+    const st = { _wallCSS: true };
     const { page, errors, log } = await open(browser, st, 1000);
     const row = page.locator("#wallpaperPick");
-    assert.deepEqual(await row.locator("button").allTextContents(), ["Choose…"]);
+    assert.deepEqual(await row.locator("button").allTextContents(), ["Choose folder", "Choose image"]);
     await row.locator('input[type="file"]').setInputFiles({ name: "beach.png", mimeType: "image/png", buffer: PNG });
     await row.locator(".wall-thumb").waitFor();
     const sent = log.find(([k]) => k === "wallpaper")[1];
     assert.equal(sent.data, PNG.toString("base64"));
-    assert.deepEqual(await row.locator("button").allTextContents(), ["Change", "Remove"]);
-    assert.match(await row.locator(".wall-thumb").getAttribute("src"), /^\/api\/appearance\/wallpaper\?v=\d+$/);
+    assert.deepEqual(await row.locator("button").allTextContents(), ["Choose folder", "Choose image", "Remove"]);
+    const wallpaperURL = new URL(await row.locator(".wall-thumb").evaluate((img) => img.src));
+    assert.equal(wallpaperURL.origin, new URL(page.url()).origin);
+    assert.equal(wallpaperURL.pathname, "/api/appearance/wallpaper");
+    assert.match(wallpaperURL.search, /^\?v=\d+$/);
     // the look changed: the page takes the server's stylesheet again
     await page.waitForFunction(() => document.getElementById("lookCSS"));
     assert.ok(log.some(([k]) => k === "css"));
 
+    // desktop Choose folder asks for it in the system's picker, then shows
+    // its pictures (wall-folder.test.cjs) and its path on the row
+    await row.locator("button", { hasText: "Choose folder" }).click();
+    await page.locator("#modal .wall-folder").waitFor();
+    assert.deepEqual(log.filter(([k]) => k === "folder").at(-1)[1], { choose: true });
+    await page.locator("#modal .wall-folder button", { hasText: "Done" }).click();
+    await page.locator("#modal .wall-folder").waitFor({ state: "detached" });
+    assert.deepEqual(await row.locator("button.text").allTextContents(), ["Manage images", "Choose image", "Remove"]);
+    assert.equal(await page.locator("#wallpaperRow .wall-dir").textContent(), "/Users/test/Wallpapers");
+
+    // clicking the thumbnail mutes the wallpaper while keeping the folder & thumbnail with a yellow X (chen B15)
+    await row.locator(".wall-thumb-wrap").click();
+    await row.locator(".wall-thumb-wrap.off .wall-thumb-x").waitFor();
+    assert.deepEqual(log.filter(([k]) => k === "wallpaper").at(-1)[1], { off: true });
+    assert.equal(await row.locator(".wall-thumb-wrap").getAttribute("aria-pressed"), "true");
+    assert.equal(await row.locator(".wall-show").getAttribute("aria-disabled"), "true");
+    assert.equal(await page.locator("#wallpaperRow .wall-dir").textContent(), "/Users/test/Wallpapers");
+    assert.equal(await page.locator("#status").textContent(), "Background image hidden");
+    await page.waitForFunction(() => !(document.getElementById("lookCSS")?.textContent || "").includes("wallpaper?v="));
+
+    // clicking again (via keyboard Enter) re-enables the wallpaper and clears the X
+    await row.locator(".wall-thumb-wrap").focus();
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => !document.querySelector("#wallpaperPick .wall-thumb-x"));
+    assert.deepEqual(log.filter(([k]) => k === "wallpaper").at(-1)[1], { off: false });
+    assert.equal(await row.locator(".wall-thumb-wrap").getAttribute("aria-pressed"), "false");
+    assert.equal(await row.locator(".wall-show").getAttribute("aria-disabled"), null);
+    assert.equal(await page.locator("#status").textContent(), "Background image enabled");
+    await page.waitForFunction(() => (document.getElementById("lookCSS")?.textContent || "").includes("wallpaper?v="));
+
     await row.locator("button", { hasText: "Remove" }).click();
     await page.waitForFunction(() => !document.querySelector("#wallpaperPick .wall-thumb"));
     assert.deepEqual(log.filter(([k]) => k === "wallpaper").at(-1)[1], { remove: true });
-    assert.deepEqual(await row.locator("button").allTextContents(), ["Choose…"]);
+    assert.deepEqual(await row.locator("button").allTextContents(), ["Choose folder", "Choose image"]);
+    assert.equal(await page.locator("#wallpaperRow .wall-dir").count(), 0);
     assert.deepEqual(errors, []);
   });
 
@@ -362,10 +438,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const log = [];
     let release;
     const held = new Promise((r) => (release = r));
+    t.after(() => release());
     await page.route("**/*", serve({ wallpaper: 1700000000000 }, log));
     // appearance.js is held back, so the page shows the rows before their controls
     await page.route("**/appearance.js", async (r) => { await held; await r.fallback(); });
-    await page.goto("http://magpie.test/?view=settings");
+    // not "load": appearance.js asked for while the page still loads (an
+    // import from applyPrefs or the Settings page) holds the load event
+    // until it is let go, below, after goto (#9022)
+    await page.goto("http://magpie.test/?view=settings", { waitUntil: "domcontentloaded" });
     await page.locator("#colorblindRow").waitFor();
     const ids = ["accentRow", "wallpaperRow", "colorblindRow", "reduceMotionRow", "birdRow"];
     const heights = () => page.evaluate((ids) => ids.map((id) => [id, Math.round(document.getElementById(id)?.getBoundingClientRect().height)]), ids);

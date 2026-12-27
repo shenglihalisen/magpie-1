@@ -187,6 +187,11 @@ func scienceHere() *scienceHost {
 		id:  ScienceID,
 		bin: func() string { return scienceBin() },
 		run: func(bin, gw string, args ...string) ([]byte, error) {
+			// its CLI reaches the daemon running on this machine, which
+			// the preview's copy doesn't hold (disconnectDryRun)
+			if disconnectDryRun.Load() {
+				return nil, errPreviewLive
+			}
 			var env []string
 			if len(args) > 0 && args[0] == "serve" {
 				env = scienceEnv(gw)
@@ -195,7 +200,9 @@ func scienceHere() *scienceHost {
 		},
 		dir:  func() string { return scienceDir() },
 		stat: os.Stat,
-		gw:   gateway.URL,
+		// with the local key first in its path while one is asked here
+		// (keyPathAt): the daemon sends its Claude sign-in as its key
+		gw:   func() string { return gateway.URL() + keyPathAt(gateway.URL()) },
 		mark: scienceMarkPath,
 		keep: &scienceKeep,
 		mu:   &scienceMu,
@@ -386,6 +393,12 @@ func (h *scienceHost) on(on bool) error {
 
 func scienceCheck() string { return scienceHere().check() }
 
+// what check says
+var (
+	noticeScienceOwn = newNotice("{agent}'s daemon (pid {pid}) was started without magpie's gateway (its window starts its own when none runs); magpie starts its own in its place once no session runs in it.")
+	noticeScienceOld = newNotice("{agent}'s daemon was started for the gateway at {url}.")
+)
+
 // check is what of the wiring is gone, by the daemon's lock file: a
 // daemon running that magpie didn't start (the window, opened while none
 // ran, starts its own), or one started for the gateway's old address. One
@@ -400,10 +413,10 @@ func (h *scienceHost) check() string {
 		return ""
 	}
 	if st.PID != m.PID {
-		return fmt.Sprintf("%s's daemon (pid %d) was started without magpie's gateway (its window starts its own when none runs); magpie starts its own in its place once no session runs in it", scienceName, st.PID)
+		return noticeScienceOwn.say("agent", scienceName, "pid", strconv.Itoa(st.PID))
 	}
 	if m.URL != h.gw() {
-		return fmt.Sprintf("%s's daemon was started for the gateway at %s", scienceName, scienceShown(m.URL))
+		return noticeScienceOld.say("agent", scienceName, "url", scienceShown(m.URL))
 	}
 	return ""
 }
@@ -411,8 +424,10 @@ func (h *scienceHost) check() string {
 // scienceShown is a daemon's address as it is said: without the WSL key
 // a relay's carries (claudescience_wsl.go).
 func scienceShown(gw string) string {
-	if i := strings.Index(gw, "/wsl-"); i >= 0 {
-		return gw[:i]
+	for _, k := range []string{"/wsl-", "/local-"} {
+		if i := strings.Index(gw, k); i >= 0 {
+			return gw[:i]
+		}
 	}
 	return gw
 }
@@ -623,7 +638,7 @@ func scienceAgent(h *scienceHost) *Agent {
 		detect:      func() bool { return h.bin() != "" },
 		Launch: func() string {
 			if bin := h.bin(); bin != "" && h.wired() && h.id == ScienceID {
-				return ScienceLaunch(bin, gateway.URL())
+				return ScienceLaunch(bin, h.gw())
 			}
 			return ""
 		},

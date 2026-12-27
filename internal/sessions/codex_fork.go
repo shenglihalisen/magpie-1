@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -111,8 +110,8 @@ func codexCheckpointsOf(path string) (map[cxCheckpoint]bool, map[string]bool) {
 	var turns map[string]bool
 	err = eachLine(path, func(b []byte) {
 		h := b[:min(len(b), 1024)]
-		top, payload := typeAfter(h, cxType), typeAfter(h, cxPayload)
-		if top == "turn_context" || top == "event_msg" && payload == "task_started" {
+		top, payload := typeAfterBytes(h, cxType), typeAfterBytes(h, cxPayload)
+		if string(top) == "turn_context" || string(top) == "event_msg" && string(payload) == "task_started" {
 			var l struct {
 				Payload struct {
 					TurnID string `json:"turn_id"`
@@ -126,7 +125,7 @@ func codexCheckpointsOf(path string) (map[cxCheckpoint]bool, map[string]bool) {
 			}
 			return
 		}
-		if top != "event_msg" || payload != "token_count" || bytes.Contains(h, cxInfo) {
+		if string(top) != "event_msg" || string(payload) != "token_count" || bytes.Contains(h, cxInfo) {
 			return
 		}
 		total, ok := cxUsageIn(b, cxTotal)
@@ -147,41 +146,6 @@ func codexCheckpointsOf(path string) (map[cxCheckpoint]bool, map[string]bool) {
 	}
 	codexForks.Unlock()
 	return marks, turns
-}
-
-// codexRolloutOf is the rollout of thread id in the Codex folder that
-// holds the rollout at path, "" when there is none. Codex files a rollout
-// under sessions/YYYY/MM/DD, the local day it began, and a thread id is a
-// UUIDv7, which carries that time: the days around it are looked in
-// first, then every day, then archived_sessions.
-func codexRolloutOf(path, id string) string {
-	home := codexHomeOf(path)
-	if home == "" || strings.ContainsAny(id, `/\*?[`) {
-		return ""
-	}
-	name := "rollout-*-" + id + "*.jsonl*"
-	match := func(pattern string) string {
-		found, _ := filepath.Glob(pattern)
-		for _, p := range found {
-			if m := rolloutName.FindStringSubmatch(filepath.Base(p)); m != nil && m[1] == id && p != path {
-				return p
-			}
-		}
-		return ""
-	}
-	sessions := filepath.Join(home, "sessions")
-	if at, ok := uuidV7Time(id); ok {
-		for _, d := range []int{0, -1, 1} {
-			day := at.AddDate(0, 0, d).Local()
-			if p := match(filepath.Join(sessions, day.Format("2006"), day.Format("01"), day.Format("02"), name)); p != "" {
-				return p
-			}
-		}
-	}
-	if p := match(filepath.Join(sessions, "*", "*", "*", name)); p != "" {
-		return p
-	}
-	return match(filepath.Join(home, "archived_sessions", name))
 }
 
 // uuidV7Time is the time a UUIDv7 was made, its first 48 bits.

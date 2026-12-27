@@ -20,7 +20,7 @@ const at = new Date(now.getTime() - 60e3).toISOString();
 const credits = { id: "codex@me@example.com", provider: "codex", name: "Codex", kind: "account", who: "me@example.com", model: "gpt-5.5",
   known: true, used: 100, renews: [later], usedRenews: later, credits: true };
 const spent = { id: "codex@spare@example.com", provider: "codex", name: "Codex", kind: "account", who: "spare@example.com", model: "gpt-5.5",
-  known: true, used: 99, renews: [later], usedRenews: later };
+  known: true, used: 100, renews: [later], usedRenews: later }; // one under 100% would go first (#8141)
 const routes = [{ id: 7, seq: 7, time: at, agent: "codex", model: "gpt-5.5", provider: "codex", order: [credits, spent],
   tries: [
     { id: credits.id, model: "gpt-5.5", start: at, done: true, status: 429, ms: 300, fail: "quota", credits: true },
@@ -62,7 +62,7 @@ function serve(lang) {
 // a few words of each line, in each language, enough to know it
 const words = {
   en: { first: "goes on on its credits, which the vendor spends", aside: "goes on on its credits — ahead of those used up", again: "so it is asked again at once", answered: "never saw the 1 that failed first" },
-  zh: { first: "额度用完后供应商会改扣其 Credits", aside: "但仍可用 Credits 继续", again: "因此立即重试", answered: "" },
+  zh: { first: "额度用完后供应商改扣其积分", aside: "但仍可用 Credits 继续", again: "因此立即重试", answered: "" },
   ja: { first: "利用枠を使い切るとベンダーがクレジットを使うので", aside: "クレジットで続けられます", again: "すぐもう一度依頼します", answered: "" },
   de: { first: "es macht mit seinen Credits weiter", aside: "macht aber mit seinen Credits weiter", again: "also wird es sofort erneut gefragt", answered: "" },
 };

@@ -14,6 +14,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/dirent"
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
@@ -127,17 +129,80 @@ func ompRoot(home string) string {
 // it names.
 func ompDir(home string) (dir string, shared bool) {
 	root := ompRoot(home)
-	p, set := appdir.LookupEnv("OMP_PROFILE")
-	if !set {
-		p = appdir.Getenv("PI_PROFILE")
-	}
-	if p = strings.TrimSpace(p); ompProfileOK(p) {
+	if p := ompProfileEnv(); p != "" {
 		return filepath.Join(root, "profiles", p, "agent"), false
 	}
 	if d := appdir.Getenv("PI_CODING_AGENT_DIR"); filepath.IsAbs(d) {
 		return filepath.Clean(d), true
 	}
 	return filepath.Join(root, "agent"), false
+}
+
+// OmpConfigPath is omp's config.yml (or config.yaml when that is what is
+// there) on this machine under home, and whether its folder is shared
+// with Pi (PI_CODING_AGENT_DIR), so a missing file there is no sign of omp.
+func OmpConfigPath(home string) (path string, shared bool) {
+	dir, shared := ompDir(home)
+	yml := filepath.Join(dir, "config.yml")
+	if _, err := os.Stat(yml); err != nil {
+		yamlPath := filepath.Join(dir, "config.yaml")
+		if _, err := os.Stat(yamlPath); err == nil {
+			return yamlPath, shared
+		}
+	}
+	return yml, shared
+}
+
+// ompProfileEnv is the profile omp's variables pick (OMP_PROFILE, else
+// PI_PROFILE), "" for none or one omp refuses.
+func ompProfileEnv() string {
+	p, set := appdir.LookupEnv("OMP_PROFILE")
+	if !set {
+		p = appdir.Getenv("PI_PROFILE")
+	}
+	if p = strings.TrimSpace(p); ompProfileOK(p) {
+		return p
+	}
+	return ""
+}
+
+// OmpPluginsDir is the folder the omp a installs its plugins in (its
+// package.json, node_modules, omp-plugins.lock.json and the marketplace's
+// installed_plugins.json), found as omp's pi-utils 19.4.5 finds it
+// (dirs.ts getPluginsDir, DirResolver): plugins in the config root, ~/.omp
+// or a profile's ~/.omp/profiles/<name>; on Linux and macOS, once
+// $XDG_DATA_HOME/omp (a profile's $XDG_DATA_HOME/omp/profiles/<name>) is
+// there and the agent folder is omp's own, plugins there instead.
+// PI_CODING_AGENT_DIR moves the agent folder, never the plugins. "" for
+// an omp in WSL, or one that isn't omp.
+func OmpPluginsDir(a *Agent, home string) string {
+	if a == nil || a.WSL != "" {
+		return ""
+	}
+	profile := ""
+	if name, ok := strings.CutPrefix(a.ID, "omp#"); ok {
+		profile = name
+	} else if a.ID == "omp" {
+		profile = ompProfileEnv()
+	} else {
+		return ""
+	}
+	cfg := ompRoot(home)
+	if profile != "" {
+		cfg = filepath.Join(cfg, "profiles", profile)
+	}
+	if filepath.Clean(a.Dir) == filepath.Join(cfg, "agent") && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+		if x := appdir.Getenv("XDG_DATA_HOME"); x != "" {
+			app := filepath.Join(x, "omp")
+			if profile != "" {
+				app = filepath.Join(app, "profiles", profile)
+			}
+			if _, err := os.Stat(app); err == nil {
+				return filepath.Join(app, "plugins")
+			}
+		}
+	}
+	return filepath.Join(cfg, "plugins")
 }
 
 func omp(home string) *Agent {
@@ -191,11 +256,15 @@ func ompProfiles(home string) []*Agent {
 // distro's variables that move it aren't read. The omp there isn't the one
 // on Windows' PATH: its version is the one the distro's probe asked it
 // (whqtian on Discord: a WSL omp's max became xhigh while its version wasn't
-// known), and without one its models offer xhigh rather than a max an older
-// omp would refuse.
+// known), else the one ompMarkerFile names there, and without either its
+// models offer xhigh rather than a max an older omp would refuse.
 func ompIn(at place) *Agent {
-	return ompAt(at, at.join(".omp", "agent"), func() ompProviderEntry { return ompProviderAt(at.gw(), at.version) })
+	dir := at.join(".omp", "agent")
+	return ompAt(at, dir, func() ompProviderEntry { return ompProviderAt(at.gw(), at.ompVersion(dir)) })
 }
+
+// what Check says of a default role enabledModels leaves out (#1769)
+var noticeOmpLeftOut = newNotice("omp's enabledModels ({file}) leaves out {model}, so new sessions start on another of its models.")
 
 // ompAt is omp with its agent folder at dir, magpie's entry in its
 // models.yml being entry's.
@@ -213,7 +282,7 @@ func ompAt(at place, dir string, entry func() ompProviderEntry) *Agent {
 	// magpie's entry, on the protocol picked, laid over the one in the
 	// models file at path (ompKept), an api the user typed there kept
 	ompProvider := func(path string) any {
-		return ompKept(path, ompAPIKept(path, ompOn(entry(), ompProtocol(protocol))))
+		return ompKept(path, ompSamplingKept(path, ompRemoteCompactionKept(path, ompAPIKept(path, ompOn(entry(), ompProtocol(protocol))))))
 	}
 	path := pick("config")
 	// the entries of enabledModels a sync took out (scope_gone.go)
@@ -490,7 +559,7 @@ func ompAt(at place, dir string, entry func() ompProviderEntry) *Agent {
 		ListOnly:    true,
 		Sync: func() error {
 			models := pick("models")
-			if err := syncYAML(models, "providers."+magpieID, func() any { return ompProvider(models) }); err != nil {
+			if err := syncYAML(at, models, "providers."+magpieID, func() any { return ompProvider(models) }); err != nil {
 				return err
 			}
 			// an entry on a model magpie no longer gives omp names nothing
@@ -560,7 +629,7 @@ func ompAt(at place, dir string, entry func() ompProviderEntry) *Agent {
 			// starts; setting it again adds it there (#1769)
 			if def := roleGet("default")(); ompOnMagpie(def) {
 				if m := ompScopeLeavesOut(path, def); m != "" {
-					return "omp's enabledModels (" + filepath.Base(path) + ") leaves out " + m + ", so new sessions start on another of its models"
+					return noticeOmpLeftOut.say("file", filepath.Base(path), "model", m)
 				}
 			}
 			return ""
@@ -583,8 +652,7 @@ func ompAt(at place, dir string, entry func() ompProviderEntry) *Agent {
 		}), append(ompAdvisorFields(path), protocolField(at, protocol, pick("models"), func() (string, bool) {
 			models := pick("models")
 			v, _ := edit.GetYAML(models, "providers."+magpieID+".api")
-			_, has := edit.GetYAMLText(models, "providers."+magpieID)
-			return v, has
+			return v, edit.HasYAML(models, "providers."+magpieID)
 		}, writeMagpie, func() bool { return false }))...),
 	}
 }
@@ -613,6 +681,15 @@ type ompModel struct {
 	// without it omp takes a bundled model's its fuzzy id match finds, and
 	// a group/* id matches none, so its calls cost 0 (taotao7 on Discord).
 	Cost *ompCost `yaml:"cost,omitempty"`
+	// RemoteCompaction has omp ask the model's provider for its own
+	// compaction where the provider compacts natively
+	// (ompRemoteCompaction)
+	RemoteCompaction *ompRemoteCompaction `yaml:"remoteCompaction,omitempty"`
+	// Compat is what omp may send the model: magpie writes
+	// supportsSamplingParams: false on one that takes no temperature, and
+	// keeps the user's own keys (omp_sampling.go). omp lays it over the
+	// provider's compat key by key.
+	Compat map[string]any `yaml:"compat,omitempty"`
 }
 
 // ompCost is a model's cost in omp's models.yml (omp 18.9.1,
@@ -624,9 +701,13 @@ type ompCost struct {
 	CacheWrite float64 `yaml:"cacheWrite"`
 }
 
+// ompThinking is a model's levels in omp's models.yml: each by name, and for
+// an omp before ompEffortsSince the lowest and the highest (ompLevels).
 type ompThinking struct {
 	Mode    string   `yaml:"mode"`
 	Efforts []string `yaml:"efforts"`
+	Min     string   `yaml:"minLevel,omitempty"`
+	Max     string   `yaml:"maxLevel,omitempty"`
 }
 
 type ompProviderEntry struct {
@@ -658,6 +739,12 @@ const ompSessionSince = "16.0.6"
 // effort (pi-ai 16.4.0); 16.3.5's schema stops at xhigh and turns the whole
 // file away over a max.
 const ompMaxSince = "16.4.0"
+
+// ompEffortsSince is the first omp whose models.yml takes a model's levels
+// by name (thinking.efforts). One before it asks for minLevel and maxLevel,
+// and without them turns the whole file away, the user's own providers with
+// it (15.0.0 and 15.10.10 run on such a file, and 15.10.11, which reads it).
+const ompEffortsSince = "15.10.11"
 
 // ompNamedSince is the first omp that names itself to every provider: its
 // requests carry User-Agent omp/<version> (pi-ai 18.1.6, transportFetch's
@@ -697,8 +784,8 @@ func ompOwnUserAgent(v string) bool {
 
 var ompVersionRe = lazyre.New(`^v?[0-9]+(\.[0-9]+)*([-+][0-9A-Za-z.+-]*)?$`)
 
-// ompVersion is the version of the omp on PATH, "" when not known; a var so
-// tests can fake it.
+// ompVersion is the version of the omp magpie writes for (ompInUse), ""
+// when not known; a var so tests can fake it.
 var ompVersion = func() string { return (&Agent{ID: "omp", Bin: "omp"}).InstalledVersion() }
 
 // ompTakesMax says whether omp at version v takes max in models.yml. One
@@ -707,6 +794,20 @@ var ompVersion = func() string { return (&Agent{ID: "omp", Bin: "omp"}).Installe
 // level of a model that has both.
 func ompTakesMax(v string) bool {
 	return v != "" && !Newer(ompMaxSince, v)
+}
+
+// ompLevels says a model's efforts, in omp's order, the way omp at version
+// takes them. An omp before ompEffortsSince offers every level from the
+// lowest to the highest; the gateway fits one the model hasn't. A later one
+// lists the same levels with the two as without them (15.10.11, 16.0.0,
+// 16.3.15, 16.4.0, 18.0.0 and 19.8.14 run on both), so one whose version
+// isn't known is given both.
+func ompLevels(version, mode string, efforts []string) *ompThinking {
+	t := &ompThinking{Mode: mode, Efforts: efforts}
+	if version == "" || Newer(ompEffortsSince, version) {
+		t.Min, t.Max = efforts[0], efforts[len(efforts)-1]
+	}
+	return t
 }
 
 // ompProvider is magpie's entry in models.yml. The thinking efforts are the
@@ -730,9 +831,18 @@ func ompProvider() ompProviderEntry { return ompProviderAt(gateway.URL(), ompVer
 func ompProviderAt(gw, version string) ompProviderEntry {
 	takesMax := ompTakesMax(version)
 	takesImageCountBudget := version != "" && !Newer(ompImageCountBudgetSince, version)
+	compacts := ompCompactsNatively(version)
 	ms := []ompModel{}
-	for _, m := range sharedModels("omp") {
+	shared := sharedModels("omp")
+	noTemperature := noTemperatureIn(shared)
+	for _, m := range shared {
 		e := ompModel{ID: m.ID, Name: m.Name, Context: m.Context, MaxTokens: maxTokens(m)}
+		if noTemperature[m.ID] {
+			e.Compat = ompNoSampling()
+		}
+		if compacts != nil && compacts(m.ID) {
+			e.RemoteCompaction = ompRemoteCompactionOn()
+		}
 		if takesImageCountBudget {
 			e.ImageCountBudget = m.ImageCountBudget
 		}
@@ -790,7 +900,7 @@ func ompProviderAt(gw, version string) ompProviderEntry {
 		}
 		if len(efforts) > 0 {
 			e.Reasoning = true
-			e.Thinking = &ompThinking{Mode: mode, Efforts: efforts}
+			e.Thinking = ompLevels(version, mode, efforts)
 		}
 		ms = append(ms, e)
 	}
@@ -880,6 +990,8 @@ func ompGeminiMode(id string) string {
 // ProviderConfigSchema). Each stays; the address, API, auth, key and model
 // list are magpie's, an auth or key it no longer writes gone with it, so a
 // loopback's auth: none never sits beside the key a WSL omp needs (#2030).
+// What the user typed in one of those models' compat stays too
+// (ompSamplingKept).
 //
 // A User-Agent header is magpie's while it is one magpie writes
 // (ompOwnUserAgent): the one it writes now takes its place, or none, so an
@@ -942,34 +1054,15 @@ func ompKept(path string, e ompProviderEntry) any {
 // discovery has its models listed by omp asking it at run time, out of
 // magpie's sight, so it offers none here.
 func ompOwnOptions(modelsFile, cur string) []Option {
-	var f struct {
-		Providers map[string]struct {
-			Models []struct {
-				ID   string `yaml:"id"`
-				Name string `yaml:"name"`
-			} `yaml:"models"`
-		} `yaml:"providers"`
-	}
-	if b, err := os.ReadFile(modelsFile); err == nil {
-		yaml.Unmarshal(b, &f)
-	}
-	providers := make([]string, 0, len(f.Providers))
-	for p := range f.Providers {
-		if p != magpieID {
-			providers = append(providers, p)
-		}
-	}
-	sort.Strings(providers)
+	own, _ := filememo.Read("omp own models", modelsFile, ompOwnModels)
 	var opts []Option
-	for _, p := range providers {
-		name := catalog.ProviderName(p)
+	for _, p := range own {
+		name := catalog.ProviderName(p.id)
 		if name == "" {
-			name = p
+			name = p.id
 		}
-		for _, m := range f.Providers[p].Models {
-			if m.ID != "" {
-				opts = append(opts, Option{Value: p + "/" + m.ID, Note: m.Name, Icon: modelIcon(p, m.ID), Group: name, GroupIcon: providerIcon(p), Direct: name})
-			}
+		for _, m := range p.models {
+			opts = append(opts, Option{Value: p.id + "/" + m.ID, Note: m.Name, Icon: modelIcon(p.id, m.ID), Group: name, GroupIcon: providerIcon(p.id), Direct: name})
 		}
 	}
 	at := map[string]int{}
@@ -999,6 +1092,43 @@ func ompOwnOptions(modelsFile, cur string) []Option {
 	}
 	sort.SliceStable(out, func(i, j int) bool { return first[out[i].Group] < first[out[j].Group] })
 	return out
+}
+
+// ompOwnProvider is a provider the user added to omp's models.yml, with
+// its models that have an id.
+type ompOwnProvider struct {
+	id     string
+	models []ompOwnModel
+}
+
+type ompOwnModel struct {
+	ID   string `yaml:"id"`
+	Name string `yaml:"name"`
+}
+
+// ompOwnModels reads omp's models.yml for ompOwnOptions, its providers in
+// order, magpie's left out. It is kept with the file (filememo): each of
+// omp's ten role fields decoded all of models.yml for its options on every
+// read of the Agents page, 1.3 GB in a live magpie's first 15 minutes
+// with a 164 KB file. A file that isn't whole YAML gives what decoded
+// before the fault, as it did.
+func ompOwnModels(b []byte) ([]ompOwnProvider, error) {
+	var f struct {
+		Providers map[string]struct {
+			Models []ompOwnModel `yaml:"models"`
+		} `yaml:"providers"`
+	}
+	yaml.Unmarshal(b, &f)
+	out := make([]ompOwnProvider, 0, len(f.Providers))
+	for id, p := range f.Providers {
+		if id == magpieID {
+			continue
+		}
+		ms := slices.DeleteFunc(p.Models, func(m ompOwnModel) bool { return m.ID == "" })
+		out = append(out, ompOwnProvider{id, slices.Clip(ms)})
+	}
+	slices.SortFunc(out, func(a, b ompOwnProvider) int { return strings.Compare(a.id, b.id) })
+	return out, nil
 }
 
 // what omp says after a change (notice.go)

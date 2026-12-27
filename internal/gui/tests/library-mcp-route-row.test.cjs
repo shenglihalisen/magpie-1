@@ -7,6 +7,7 @@
 // language, Chromium and WebKit, 1100 and 390 wide: the tag sits clear of
 // its neighbours in the row, the cards keep their room, and nothing
 // scrolls sideways. No backend: the API is faked here.
+// The MCP tab opens on its servers' part (the Library's tabs are in parts).
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -77,7 +78,8 @@ const clear = (page) => page.evaluate(() => {
     const nm = b.parentElement, text = document.createRange();
     text.selectNodeContents(nm.firstChild);
     const rects = [...text.getClientRects()], last = rects[rects.length - 1];
-    if (last && Math.abs(last.top - r.top) < r.height && r.left - last.right < 4) out.push(`${row.dataset.server}: ${(r.left - last.right).toFixed(1)}px from its name`);
+    // beside it, not on a line of its own under it
+    if (last && Math.min(last.bottom, r.bottom) - Math.max(last.top, r.top) > r.height / 2 && r.left - last.right < 4) out.push(`${row.dataset.server}: ${(r.left - last.right).toFixed(1)}px from its name`);
   }
   return out;
 });
@@ -112,7 +114,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           for (const hubOn of [true, false]) {
             const calls = [];
             const ctx = await browser.newContext({ viewport: { width, height: 800 } });
-            await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "mcp"); } catch {} });
+            await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "mcp"); localStorage.setItem("magpie.mcpPart", "servers"); } catch {} });
             const page = await ctx.newPage();
             page.setDefaultTimeout(5000);
             page.setDefaultNavigationTimeout(60000);

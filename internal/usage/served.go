@@ -65,10 +65,11 @@ func bareModel(m string) string {
 // is the member another magpie's routing group sent it to (GroupRouted),
 // nor a vendor's own name for the deployment serving the model
 // (ServingName), nor the model a relay sold under a name of its own
-// (RelayRenamed), nor the model at a region's deployment (RegionTail).
+// (RelayRenamed), nor the model at a region's deployment (RegionTail),
+// nor the OpenUncensored build answered under its base name (UncensoredTail).
 func Swapped(sent, served string) bool {
 	a, b := bareModel(sent), bareModel(served)
-	return a != "" && b != "" && squash(a) != squash(b) && a != "auto" && squash(bareModel(provider.EffortFamily(a))) != squash(b) && !GroupRouted(sent, served) && !ServingName(sent, served) && !RelayRenamed(sent, served) && !VendorAlias(sent, served) && !RegionTail(sent, served)
+	return a != "" && b != "" && squash(a) != squash(b) && a != "auto" && squash(bareModel(provider.EffortFamily(a))) != squash(b) && !GroupRouted(sent, served) && !ServingName(sent, served) && !RelayRenamed(sent, served) && !VendorAlias(sent, served) && !RegionTail(sent, served) && !UncensoredTail(sent, served)
 }
 
 // regionTail is a region a vendor's id names its deployment of a model
@@ -91,6 +92,25 @@ func RegionTail(sent, served string) bool {
 	return (ra != a) != (rb != b) && ra != "" && squash(ra) == squash(rb)
 }
 
+// uncensoredTail is the word OpenUncensored puts after the model it tuned
+// (OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored). A vLLM deployment
+// serves that build under the aliases its served-model-name names, one of
+// them the repo's name and one the base model's own (DeepSeek-V4.1-Flash-1214),
+// so a reply under the base name is the same model asked for, not a swap.
+var uncensoredTail = lazyre.New(`[-_](?:uncensored)$`)
+
+// UncensoredTail reports whether one of sent and served is the other with
+// -uncensored after it: the same model, not another swapped in. A qualifier
+// that names a model of its own (-thinking, -fast) is not this.
+func UncensoredTail(sent, served string) bool {
+	a, b := bareModel(sent), bareModel(served)
+	if a == "" || b == "" {
+		return false
+	}
+	ua, ub := uncensoredTail.ReplaceAllString(a, ""), uncensoredTail.ReplaceAllString(b, "")
+	return (ua != a) != (ub != b) && ua != "" && squash(bareModel(ua)) == squash(bareModel(ub))
+}
+
 // vendorAlias is a vendor's own alias for one of its models, as the
 // vendor's docs state it, spelled as squash spells it: DeepSeek renamed
 // its V4.1 Flash deepseek-flash (api-docs.deepseek.com/updates,
@@ -110,12 +130,41 @@ var vendorAlias = map[string]string{
 // a model over time, and what its name stands for is its docs' word, so
 // only pairs the docs state go here; catalog's SameModel keeps the two ids
 // apart (the catalog lists deepseek-flash as an id of its own).
+//
+// Antigravity's names of Gemini models the Gemini API names without a
+// generation are such pairs too (provider.AntigravityGeminiName):
+// Antigravity lists Gemini Helium as gemini-4-helium, Google's API names it
+// gemini-helium, and a request for gemini-helium-high was answered as
+// gemini-4-helium and marked another model (NT51014991 on X, 12-21). The
+// level the request went out at is read as Swapped reads it: the model at
+// that level, answered under the model's own name.
 func VendorAlias(sent, served string) bool {
 	a, b := squash(bareModel(sent)), squash(bareModel(served))
 	if a == "" || b == "" {
 		return false
 	}
-	return vendorAlias[a] == b || vendorAlias[b] == a
+	if vendorAlias[a] == b || vendorAlias[b] == a {
+		return true
+	}
+	return agyGeminiAlias(sent, served)
+}
+
+// agyGeminiAlias reports whether one of sent (at any level) and served is
+// Antigravity's name of the Gemini model the other is the Gemini API's id
+// of.
+func agyGeminiAlias(sent, served string) bool {
+	if !strings.Contains(strings.ToLower(sent), "gemini") || !strings.Contains(strings.ToLower(served), "gemini") {
+		return false
+	}
+	s, b := bareModel(provider.EffortFamily(bareModel(sent))), bareModel(served)
+	if s == "" || b == "" {
+		return false
+	}
+	if m, ok := provider.AntigravityGeminiName(s); ok && squash(m) == squash(b) {
+		return true
+	}
+	m, ok := provider.AntigravityGeminiName(b)
+	return ok && squash(m) == squash(s)
 }
 
 // ListedAs reports whether served is the name the provider's own model

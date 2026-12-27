@@ -3,7 +3,6 @@ package cli
 import (
 	"cmp"
 	"encoding/json"
-	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -15,9 +14,11 @@ import (
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/budget"
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/oidc"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 func gatewayKeys(args []string) error { return gatewayKeysTo(os.Stdout, args) }
@@ -47,9 +48,17 @@ func gatewayKeysTo(out io.Writer, args []string) error {
 	if action == "groups" || action == "group" {
 		return gatewayKeyGroups(out, args[1:])
 	}
+	if action == "key-group" {
+		access.MigrateLegacyLANKeyBestEffort()
+		return gatewayKeyGroup(out, args[1:])
+	}
 	if action == "quotas" {
 		access.MigrateLegacyLANKeyBestEffort()
 		return gatewayKeyQuotas(out, args[1:])
+	}
+	if action == "kinds" {
+		access.MigrateLegacyLANKeyBestEffort()
+		return gatewayKeyKinds(out, args[1:])
 	}
 	if action == "concurrency" {
 		access.MigrateLegacyLANKeyBestEffort()
@@ -59,9 +68,17 @@ func gatewayKeysTo(out io.Writer, args []string) error {
 		access.MigrateLegacyLANKeyBestEffort()
 		return gatewayKeySessions(out, args[1:])
 	}
+	if action == "skydive" {
+		access.MigrateLegacyLANKeyBestEffort()
+		return gatewayKeySkydive(out, args[1:])
+	}
 	if action == "tier" {
 		access.MigrateLegacyLANKeyBestEffort()
 		return gatewayKeyTier(out, args[1:])
+	}
+	if action == "levels" {
+		access.MigrateLegacyLANKeyBestEffort()
+		return gatewayKeyLevels(out, args[1:])
 	}
 	if action == "routing" {
 		access.MigrateLegacyLANKeyBestEffort()
@@ -86,6 +103,14 @@ func gatewayKeysTo(out io.Writer, args []string) error {
 	if action == "memory" {
 		access.MigrateLegacyLANKeyBestEffort()
 		return gatewayKeyMemory(out, args[1:])
+	}
+	if action == "usage" {
+		access.MigrateLegacyLANKeyBestEffort()
+		return gatewayKeyUsage(out, args[1:])
+	}
+	if action == "library" {
+		access.MigrateLegacyLANKeyBestEffort()
+		return gatewayKeyLibrary(out, args[1:])
 	}
 	if action == "move" {
 		access.MigrateLegacyLANKeyBestEffort()
@@ -135,7 +160,7 @@ func gatewayKeysTo(out io.Writer, args []string) error {
 		args = args[:2]
 	}
 	if (action == "list" && len(args) != 1) || (action != "list" && len(args) != 2) {
-		return fmt.Errorf("usage: magpie gateway-key list | add <name> [--key <value> | --key -] [--read-only] | rotate <id> [--key <value> | --key -] | remove <id> | limit <id> [list | off | reset [<n>] | remove <n> | [add] day|week|month|total|<N>d|<N>h|account [--account <provider>/<account> --window <name> [--stop-at <percent>]] [--tokens N] [--cost USD] [--cache-reads] [--model <provider>/<model>|<provider>/* ...]] | models <id> [all | none | <provider>/<model>|<provider>/*|re:<regexp> ...] | aliases <id> [none | <name>=<provider>/<model> ...] | accounts <id> [all | <provider>/<account>|<provider>/<key id> ...] | quotas <id> [on | off] | concurrency <id> [<n> | off] | sessions <id> [<n> | off] | tier <id> [follow | standard | fast | ultrafast] | routing <id> [follow | smart | order | drain | pace-drain | rotate | usage | pace | weight | free | fast | cheap | expiring | free-cheap | fit | <plugin>/<name>] | redact <id> [follow | on | off] | mcp <id> [all | none | <server>|<server>/<tool> ...] | access <id> [read-only | full] | move <id> <place> | issue --ttl <duration> [--name <name>] [--models a,b] [--accounts a,b] [--tokens N] [--cost USD] [--read-only] [--from <id>] | issuer <id> [on | off] | oidc [list | add --key <id> --repo owner/name … | remove <rule id>]")
+		return fmt.Errorf("usage: magpie gateway-key list | add <name> [--key <value> | --key -] [--read-only] | rotate <id> [--key <value> | --key -] | remove <id> | limit <id> [list | off | reset [<n>] | remove <n> | [add] day|week|month|total|<N>d|<N>h|account [--reset-day <1-31> [--reset-at HH:MM] [--zone <IANA zone>]] [--account <provider>/<account> --window <name> [--stop-at <percent>]] [--tokens N] [--cost USD] [--cache-reads] [--model <provider>/<model>|<provider>/* ...]] | models <id> [all | none | <provider>/<model>|<provider>/*|re:<regexp> ...] | aliases <id> [none | <name>=<provider>/<model> ...] | accounts <id> [all | <provider>/<account>|<provider>/<key id> ...] | quotas <id> [on | off] | kinds <id> [all | chat] | concurrency <id> [<n> | off] | sessions <id> [<n> | off] | skydive <id> [<minutes> | off] | key-group <id> [<name> | none] | tier <id> [follow | standard | fast | ultrafast] | levels <id> [<lowest>|any <highest>|any | any] | routing <id> [follow | smart | order | drain | pace-drain | rotate | usage | pace | weight | free | fast | cheap | expiring | free-cheap | fit | <plugin>/<name>] | redact <id> [follow | on | off] | mcp <id> [all | none | <server>|<server>/<tool> ...] | access <id> [read-only | full] | usage <id> [on | off] | move <id> <place> | issue --ttl <duration> [--name <name>] [--models a,b] [--accounts a,b] [--tokens N] [--cost USD] [--read-only] [--from <id>] | issuer <id> [on | off] | oidc [list | add --key <id> --repo owner/name … | remove <rule id>]")
 	}
 	switch action {
 	case "list", "add", "rotate", "remove":
@@ -216,12 +241,17 @@ func gatewayKeysTo(out io.Writer, args []string) error {
 //
 //	magpie gateway-key limit <id> [list]                what it has used of each limit
 //	magpie gateway-key limit <id> off                   no limit
-//	magpie gateway-key limit <id> day|week|month|total|<N>d|<N>h|account [--account <provider>/<account> --window <name> [--stop-at <percent>]] [--tokens N] [--cost USD] [--cache-reads]
+//	magpie gateway-key limit <id> day|week|month|total|<N>d|<N>h|account [--reset-day <1-31> [--reset-at HH:MM] [--zone <IANA zone>]] [--account <provider>/<account> --window <name> [--stop-at <percent>]] [--tokens N] [--cost USD] [--cache-reads]
 //	                                                    its only limit, or the one of several with that window
 //	magpie gateway-key limit <id> add <window> [--tokens N] [--cost USD] [--cache-reads] [--model openai/*]
 //	                                                    one more limit; a request passes only while every one has something left
 //	magpie gateway-key limit <id> remove <n>            take off the nth limit
 //	magpie gateway-key limit <id> reset [<n>]           count from 0 again, every limit or the nth; a new N-day or N-hour cycle from now (#1509)
+//
+// --reset-day (a month limit's) renews the month on that day rather than
+// the 1st (OoopsHh on X), at --reset-at (00:00 when not given) in --zone
+// (Settings' time zone when not given), as a provider key's spend cap
+// with its own reset does: day 29 to 31 is a shorter month's last day.
 //
 // --model (again, or a comma list) makes a limit count only those models'
 // calls, "<provider>/<model>" or "<provider>/*" (zola_xynb on X): a cap for
@@ -232,7 +262,7 @@ func gatewayKeysTo(out io.Writer, args []string) error {
 // is that much used, as last read (pppuuu on Discord), whatever the key
 // spent itself; with no reading of it the key is refused too.
 func gatewayKeyLimit(out io.Writer, args []string) error {
-	usage := fmt.Errorf("usage: magpie gateway-key limit <id> [off | reset [<n>] | remove <n> | [add] day|week|month|total|<N>d|<N>h|account [--account <provider>/<account> --window <name> [--stop-at <percent>]] [--tokens N] [--cost USD] [--cache-reads] [--model <provider>/<model>|<provider>/* ...]]")
+	usage := fmt.Errorf("usage: magpie gateway-key limit <id> [off | reset [<n>] | remove <n> | [add] day|week|month|total|<N>d|<N>h|account [--reset-day <1-31> [--reset-at HH:MM] [--zone <IANA zone>]] [--account <provider>/<account> --window <name> [--stop-at <percent>]] [--tokens N] [--cost USD] [--cache-reads] [--model <provider>/<model>|<provider>/* ...]]")
 	if len(args) == 0 {
 		return usage
 	}
@@ -318,7 +348,7 @@ func gatewayKeyLimit(out io.Writer, args []string) error {
 			if len(have) > 1 {
 				v, _ := lim.Valid()
 				n := slices.IndexFunc(have, func(l *access.Limit) bool {
-					return v != nil && l.Period == v.Period && l.Days == v.Days && l.Hours == v.Hours && l.Scope() == v.Scope() &&
+					return v != nil && l.Period == v.Period && l.Days == v.Days && l.Hours == v.Hours && sameMonthly(l.Monthly, v.Monthly) && l.Scope() == v.Scope() &&
 						strings.EqualFold(l.Account, v.Account) && strings.EqualFold(l.AccountWindow, v.AccountWindow)
 				})
 				if n < 0 {
@@ -360,7 +390,17 @@ func gatewayKeyLimit(out io.Writer, args []string) error {
 			ends = "when the account's window resets (not readable now; counted from the earliest it can have begun)"
 		}
 		fmt.Fprintf(w, "Window\tthis %s, %s – %s (local time)\n", statusLimit(st).Per(), st.Start.Format("2006-01-02 15:04"), ends)
-		if st.TokenLimit > 0 {
+		if st.Unread != "" {
+			// what a magpie serving the gateway holds the key to meanwhile,
+			// the sum it read before, isn't known here
+			fmt.Fprintf(w, "Used\tunknown: %s\n", st.Unread)
+			if st.TokenLimit > 0 {
+				fmt.Fprintf(w, "Tokens\t? used of %d\n", st.TokenLimit)
+			}
+			if st.CostLimit > 0 {
+				fmt.Fprintf(w, "Cost\t? used of $%.2f\n", st.CostLimit)
+			}
+		} else if st.TokenLimit > 0 {
 			counted := "input, output and cache writes"
 			if st.CacheReads {
 				counted += ", and cache reads"
@@ -373,7 +413,9 @@ func gatewayKeyLimit(out io.Writer, args []string) error {
 		if st.Unpriced > 0 {
 			unpriced = fmt.Sprintf(", %d calls without a known price not in it", st.Unpriced)
 		}
-		if st.CostLimit > 0 {
+		if st.Unread != "" {
+			// said above
+		} else if st.CostLimit > 0 {
 			fmt.Fprintf(w, "Cost\t$%.2f used of $%.2f, $%.2f left (estimate at Usage prices%s)\n", st.Cost, st.CostLimit, st.CostLeft, unpriced)
 		} else {
 			fmt.Fprintf(w, "Cost\t$%.2f used, no cap (estimate%s)\n", st.Cost, unpriced)
@@ -424,12 +466,34 @@ func perPhrase(l *access.Limit) string {
 	if l.Period == "account" {
 		return "per " + l.Per()
 	}
+	if l.Period == "month" && l.Monthly != nil {
+		return "per month from " + monthlyPhrase(l.Monthly)
+	}
 	return "per " + l.Period
+}
+
+// monthlyPhrase is a month's own reset as the CLI says it: "day 15 at
+// 09:30 (Asia/Shanghai)"; with no zone, Settings' time zone's.
+func monthlyPhrase(r *access.MonthlyReset) string {
+	zone := r.Zone
+	if zone == "" {
+		zone = "magpie's time zone"
+	}
+	return fmt.Sprintf("day %d at %02d:%02d (%s)", r.Day, r.Hour, r.Minute, zone)
+}
+
+// sameMonthly: a and b renew a month at the same time, the 1st when both
+// are nil.
+func sameMonthly(a, b *access.MonthlyReset) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // statusLimit is the window of the limit st is the status of.
 func statusLimit(st budget.Status) *access.Limit {
-	return &access.Limit{Period: st.Period, Days: st.Days, Hours: st.Hours, Account: st.Account, AccountWindow: st.AccountWindow}
+	return &access.Limit{Period: st.Period, Days: st.Days, Hours: st.Hours, Monthly: st.Monthly, Account: st.Account, AccountWindow: st.AccountWindow}
 }
 
 // onModels is " on <models>" for a limit of some models, "" for one of the
@@ -524,6 +588,36 @@ func parseKeyLimit(window string, rest []string, usage error) (*access.Limit, er
 			} else {
 				lim.AccountWindow = v
 			}
+		case "--reset-day", "--reset-at", "--zone":
+			// a month of its own (OoopsHh on X): from day 15 at 09:30
+			v, err := next()
+			if err != nil {
+				return nil, err
+			}
+			if lim.Period != "month" {
+				return nil, fmt.Errorf("%s is for a month limit: limit <id> month --reset-day 15 [--reset-at 09:30] [--zone Asia/Shanghai]", flag)
+			}
+			if lim.Monthly == nil {
+				lim.Monthly = &access.MonthlyReset{}
+			}
+			switch flag {
+			case "--reset-day":
+				d, err := strconv.Atoi(strings.TrimSpace(v))
+				if err != nil || d < 1 || d > 31 {
+					return nil, fmt.Errorf("--reset-day is a day of the month from 1 to 31 (29 to 31 is a shorter month's last day): %q", v)
+				}
+				lim.Monthly.Day = d
+			case "--reset-at":
+				hh, mm, ok := strings.Cut(strings.TrimSpace(v), ":")
+				h, herr := strconv.Atoi(hh)
+				m, merr := strconv.Atoi(mm)
+				if !ok || herr != nil || merr != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+					return nil, fmt.Errorf("--reset-at is a 24-hour time, like 09:30: %q", v)
+				}
+				lim.Monthly.Hour, lim.Monthly.Minute = h, m
+			default:
+				lim.Monthly.Zone = strings.TrimSpace(v)
+			}
 		case "--model", "--models":
 			v, err := next()
 			if err != nil {
@@ -543,6 +637,9 @@ func parseKeyLimit(window string, rest []string, usage error) (*access.Limit, er
 			return nil, fmt.Errorf("say --tokens, --cost, --stop-at or more than one, or off for no limit")
 		}
 		return nil, fmt.Errorf("say --tokens, --cost or both, or off for no limit")
+	}
+	if lim.Monthly != nil && lim.Monthly.Day == 0 {
+		return nil, fmt.Errorf("--reset-at and --zone go with --reset-day, the day of the month the limit renews on: month --reset-day 15 --reset-at 09:30")
 	}
 	if lim.Period == "account" && (lim.Account == "" || lim.AccountWindow == "") {
 		return nil, fmt.Errorf("an account limit names the account and its window: --account codex/me@example.com --window 5h")
@@ -598,7 +695,8 @@ func gatewayKeyModels(out io.Writer, args []string) error {
 		_, err = fmt.Fprintf(out, "%s: no model, MCP servers only\n", k.Name)
 		return err
 	}
-	_, err = fmt.Fprintf(out, "%s: only %s\n", k.Name, strings.Join(k.Models, ", "))
+	// a picked account's provider beside the models (access.HeldModels)
+	_, err = fmt.Fprintf(out, "%s: only %s\n", k.Name, strings.Join(access.HeldModels(k.Models, access.ExpandGroups(k.Accounts)), ", "))
 	return err
 }
 
@@ -705,10 +803,14 @@ func limitWords(k access.Key, now time.Time) string {
 	var each []string
 	for _, st := range all {
 		var parts []string
-		if st.TokenLimit > 0 {
+		if st.Unread != "" && st.TokenLimit > 0 {
+			parts = append(parts, fmt.Sprintf("?/%d tokens", st.TokenLimit))
+		} else if st.TokenLimit > 0 {
 			parts = append(parts, fmt.Sprintf("%d/%d tokens", st.Tokens, st.TokenLimit))
 		}
-		if st.CostLimit > 0 {
+		if st.Unread != "" && st.CostLimit > 0 {
+			parts = append(parts, fmt.Sprintf("?/$%.2f", st.CostLimit))
+		} else if st.CostLimit > 0 {
 			parts = append(parts, fmt.Sprintf("$%.2f/$%.2f", st.Cost, st.CostLimit))
 		}
 		if st.UsedPct > 0 && st.AccountUsedUnknown {
@@ -723,6 +825,8 @@ func limitWords(k access.Key, now time.Time) string {
 			} else {
 				s += " (spent until " + st.Reset.Format("01-02 15:04") + ")"
 			}
+		} else if st.Unread != "" {
+			s += " (" + st.Unread + ")"
 		}
 		each = append(each, s)
 	}
@@ -904,28 +1008,23 @@ func gatewayKeyQuotas(out io.Writer, args []string) error {
 	return err
 }
 
-// gatewayKeyConcurrency shows or sets how many of a key's requests may
-// be in flight at once (young02036 on Discord); one more waits its turn,
-// as over a provider's concurrency:
+// gatewayKeyKinds shows or sets whether a key's /v1/models lists its
+// image, video, embedding and rerank models too, as Cherry Studio's does,
+// for an app that can't ask for them with ?kind= (hanzai on Discord).
 //
-//	magpie gateway-key concurrency <id>           its cap, or none
-//	magpie gateway-key concurrency <id> <n>|off   at most n at once, or no cap
-func gatewayKeyConcurrency(out io.Writer, args []string) error {
-	usage := fmt.Errorf("usage: magpie gateway-key concurrency <id> [<n> | off], n a whole number from 1 to %d", access.MaxKeyConcurrency)
+//	magpie gateway-key kinds <id>           which it lists
+//	magpie gateway-key kinds <id> all|chat  every kind, or chat models alone
+func gatewayKeyKinds(out io.Writer, args []string) error {
+	usage := fmt.Errorf("usage: magpie gateway-key kinds <id> [all | chat]")
 	if len(args) == 0 || len(args) > 2 {
 		return usage
 	}
 	id := args[0]
 	if len(args) == 2 {
-		n := 0
-		if args[1] != "off" {
-			v, err := strconv.Atoi(args[1])
-			if err != nil || v < 1 || v > access.MaxKeyConcurrency {
-				return usage
-			}
-			n = v
+		if args[1] != "all" && args[1] != "chat" {
+			return usage
 		}
-		if _, err := access.Update("concurrency-key", access.Change{Key: id, MaxConcurrency: n}); err != nil {
+		if _, err := access.Update("kinds-key", access.Change{Key: id, Kinds: args[1] == "all"}); err != nil {
 			return err
 		}
 	}
@@ -937,13 +1036,83 @@ func gatewayKeyConcurrency(out io.Writer, args []string) error {
 	if i < 0 {
 		return fmt.Errorf("Key not found")
 	}
+	if k := keys[i]; k.Kinds {
+		_, err = fmt.Fprintf(out, "%s: /v1/models lists its image, video, embedding and rerank models too\n", k.Name)
+	} else {
+		_, err = fmt.Fprintf(out, "%s: /v1/models lists its chat models, and other kinds when asked with ?kind=\n", k.Name)
+	}
+	return err
+}
+
+// gatewayKeyConcurrency shows or sets how many of a key's requests may
+// be in flight at once (young02036 on Discord); one more waits its turn,
+// as over a provider's concurrency, or with no-queue (hxy920830 on X) is
+// turned away at once:
+//
+//	magpie gateway-key concurrency <id>                    its cap, or none
+//	magpie gateway-key concurrency <id> <n>|off            at most n at once, or no cap
+//	magpie gateway-key concurrency <id> [<n>] no-queue|queue  past it turned away at once, or waiting
+func gatewayKeyConcurrency(out io.Writer, args []string) error {
+	usage := fmt.Errorf("usage: magpie gateway-key concurrency <id> [<n> | off] [no-queue | queue], n a whole number from 1 to %d", access.MaxKeyConcurrency)
+	if len(args) == 0 || len(args) > 3 {
+		return usage
+	}
+	id := args[0]
+	var n *int
+	var noQueue *bool
+	for _, a := range args[1:] {
+		switch {
+		case (a == "no-queue" || a == "queue") && noQueue == nil:
+			v := a == "no-queue"
+			noQueue = &v
+		case a == "off" && n == nil:
+			v := 0
+			n = &v
+		case n == nil:
+			v, err := strconv.Atoi(a)
+			if err != nil || v < 1 || v > access.MaxKeyConcurrency || strconv.Itoa(v) != a {
+				return usage
+			}
+			n = &v
+		default:
+			return usage
+		}
+	}
+	keys, err := access.List()
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(keys, func(k access.Key) bool { return k.ID == id })
+	if n != nil || noQueue != nil {
+		ch := access.Change{Key: id, NoQueue: noQueue}
+		if n != nil {
+			ch.MaxConcurrency = *n
+		} else if i >= 0 {
+			// the queue alone: the cap stays as it is
+			ch.MaxConcurrency = keys[i].MaxConcurrency
+		}
+		if _, err := access.Update("concurrency-key", ch); err != nil {
+			return err
+		}
+		if keys, err = access.List(); err != nil {
+			return err
+		}
+		i = slices.IndexFunc(keys, func(k access.Key) bool { return k.ID == id })
+	}
+	if i < 0 {
+		return fmt.Errorf("Key not found")
+	}
 	k := keys[i]
 	if k.MaxConcurrency > 0 {
 		reqs := "requests"
 		if k.MaxConcurrency == 1 {
 			reqs = "request"
 		}
-		_, err = fmt.Fprintf(out, "%s: at most %d %s at once, the rest wait their turn\n", k.Name, k.MaxConcurrency, reqs)
+		rest := "the rest wait their turn"
+		if k.NoQueue {
+			rest = "one more is turned away at once (no queue)"
+		}
+		_, err = fmt.Fprintf(out, "%s: at most %d %s at once, %s\n", k.Name, k.MaxConcurrency, reqs, rest)
 	} else {
 		_, err = fmt.Fprintf(out, "%s: no concurrency limit\n", k.Name)
 	}
@@ -996,6 +1165,107 @@ func gatewayKeySessions(out io.Writer, args []string) error {
 	return err
 }
 
+// gatewayKeySkydive shows or sets how many minutes a day a key's Skydive
+// sessions may go on, together; a key with a limit of another kind has
+// none without it:
+//
+//	magpie gateway-key skydive <id>                its time, and what is used
+//	magpie gateway-key skydive <id> <minutes>|off  that many a day, or no limit
+func gatewayKeySkydive(out io.Writer, args []string) error {
+	usage := fmt.Errorf("usage: magpie gateway-key skydive <id> [<minutes> | off], a whole number of minutes a day from 1 to %d", access.MaxSkydiveMinutes)
+	if len(args) == 0 || len(args) > 2 {
+		return usage
+	}
+	id := args[0]
+	if len(args) == 2 {
+		n := 0
+		if args[1] != "off" {
+			v, err := strconv.Atoi(args[1])
+			if err != nil || v < 1 || v > access.MaxSkydiveMinutes {
+				return usage
+			}
+			n = v
+		}
+		if _, err := access.Update("skydive-key", access.Change{Key: id, SkydiveMinutes: n}); err != nil {
+			return err
+		}
+	}
+	keys, err := access.List()
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(keys, func(k access.Key) bool { return k.ID == id })
+	if i < 0 {
+		return fmt.Errorf("Key not found")
+	}
+	k := keys[i]
+	switch {
+	case k.SkydiveMinutes > 0:
+		used, err := access.SkydiveUsed(k.ID)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(out, "%s: %d min of Skydive a day, %d used today\n", k.Name, k.SkydiveMinutes, int(used.Minutes()))
+		return err
+	case len(k.Limits()) > 0:
+		_, err = fmt.Fprintf(out, "%s: no Skydive, as the key has a limit and no Skydive minutes\n", k.Name)
+	default:
+		_, err = fmt.Fprintf(out, "%s: no limit on Skydive\n", k.Name)
+	}
+	return err
+}
+
+// gatewayKeyGroup shows or sets the key group a key is in (Firefox on
+// Discord): the keys of a group share their models, model names,
+// accounts, MCP servers, limits and how their requests go, and each
+// counts its own usage. A key joining a group takes the group's settings.
+//
+//	magpie gateway-key key-group <id>               its group and the keys in it
+//	magpie gateway-key key-group <id> <name>|none   put it in a group, or take it out
+func gatewayKeyGroup(out io.Writer, args []string) error {
+	if len(args) == 0 || len(args) > 2 {
+		return fmt.Errorf("usage: magpie gateway-key key-group <id> [<name> | none]")
+	}
+	id := args[0]
+	if len(args) == 2 {
+		if err := notFlag(args[1], "a group name"); err != nil {
+			return err
+		}
+		g := args[1]
+		if g == "none" {
+			g = ""
+		}
+		if _, err := access.Update("group-key", access.Change{Key: id, Group: g}); err != nil {
+			return err
+		}
+	}
+	keys, err := access.List()
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(keys, func(k access.Key) bool { return k.ID == id })
+	if i < 0 {
+		return fmt.Errorf("Key not found")
+	}
+	k := keys[i]
+	if k.Group == "" {
+		_, err = fmt.Fprintf(out, "%s: in no group\n", k.Name)
+		return err
+	}
+	var names []string
+	for _, o := range keys {
+		if o.Group == k.Group && o.ID != k.ID {
+			names = append(names, o.Name)
+		}
+	}
+	if len(names) == 0 {
+		_, err = fmt.Fprintf(out, "%s: in group %s, the only key in it\n", k.Name, k.Group)
+		return err
+	}
+	_, err = fmt.Fprintf(out, "%s: in group %s, with %s\n", k.Name, k.Group, strings.Join(names, ", "))
+	return err
+}
+
 // gatewayKeyTier shows or sets the service tier a key's OpenAI-API requests
 // are sent at whatever the client asked (JackyFill on X):
 //
@@ -1022,6 +1292,48 @@ func gatewayKeyTier(out io.Writer, args []string) error {
 	k := keys[i]
 	word := map[string]string{"": "follows the request", settings.CodexTierStandard: "standard", "priority": "fast", "ultrafast": "ultrafast"}[k.ServiceTier]
 	_, err = fmt.Fprintf(out, "%s: service tier %s\n", k.Name, word)
+	return err
+}
+
+// gatewayKeyLevels shows or sets the range of thinking levels a key's
+// requests are sent at (Yi_timeL on X): one above it goes at the highest,
+// one below it at the lowest:
+//
+//	magpie gateway-key levels <id>                      its range
+//	magpie gateway-key levels <id> <lowest> <highest>   set it, any for an open end
+//	magpie gateway-key levels <id> any                  any level
+func gatewayKeyLevels(out io.Writer, args []string) error {
+	if len(args) == 0 || len(args) > 3 || len(args) == 2 && args[1] != "any" {
+		return fmt.Errorf("usage: magpie gateway-key levels <id> [<lowest> <highest> | any], each of %s, or any", strings.Join(catalog.EffortRank[1:], ", "))
+	}
+	id := args[0]
+	if len(args) > 1 {
+		in := access.Change{Key: id, EffortMin: args[1], EffortMax: args[len(args)-1]}
+		if _, err := access.Update("efforts-key", in); err != nil {
+			return err
+		}
+	}
+	keys, err := access.List()
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(keys, func(k access.Key) bool { return k.ID == id })
+	if i < 0 {
+		return fmt.Errorf("Key not found")
+	}
+	k := keys[i]
+	word := "any"
+	switch {
+	case k.EffortMin != "" && k.EffortMin == k.EffortMax:
+		word = k.EffortMin
+	case k.EffortMin != "" && k.EffortMax != "":
+		word = k.EffortMin + " to " + k.EffortMax
+	case k.EffortMin != "":
+		word = k.EffortMin + " and above"
+	case k.EffortMax != "":
+		word = "up to " + k.EffortMax
+	}
+	_, err = fmt.Fprintf(out, "%s: thinking levels %s\n", k.Name, word)
 	return err
 }
 
@@ -1055,7 +1367,7 @@ func gatewayKeyRouting(out io.Writer, args []string) error {
 	return err
 }
 
-// gatewayKeyRedact shows or sets whether Settings › Privacy's masking
+// gatewayKeyRedact shows or sets whether Settings › Privacy & Security's masking
 // applies to a key's requests (access.Key.Redact, y0ngb1n on X):
 //
 //	magpie gateway-key redact <id>                      its setting
@@ -1079,7 +1391,7 @@ func gatewayKeyRedact(out io.Writer, args []string) error {
 		return fmt.Errorf("Key not found")
 	}
 	k := keys[i]
-	word := map[string]string{"": "follows Settings › Privacy", access.RedactOn: "on", access.RedactOff: "off"}[k.Redact]
+	word := map[string]string{"": "follows Settings › Privacy & Security", access.RedactOn: "on", access.RedactOff: "off"}[k.Redact]
 	_, err = fmt.Fprintf(out, "%s: masking %s\n", k.Name, word)
 	return err
 }
@@ -1175,6 +1487,47 @@ func gatewayKeyAdmin(out io.Writer, args []string) error {
 	return err
 }
 
+// gatewayKeyLibrary shows or sets whether a key may write the Library's
+// instructions and skills through the management API's /library/ routes,
+// and only those (new_niu_ma on X):
+//
+//	magpie gateway-key library <id> [off | local | any]
+//
+// Only here and in the app: the API itself never sets it.
+func gatewayKeyLibrary(out io.Writer, args []string) error {
+	usage := fmt.Errorf("usage: magpie gateway-key library <id> [off | local | any]")
+	if len(args) == 0 || len(args) > 2 {
+		return usage
+	}
+	id := args[0]
+	if len(args) == 2 {
+		if _, err := access.CleanAdmin(args[1]); err != nil {
+			return usage
+		}
+		if _, err := access.Update("library-key", access.Change{Key: id, Library: args[1]}); err != nil {
+			return err
+		}
+	}
+	keys, err := access.List()
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(keys, func(k access.Key) bool { return k.ID == id })
+	if i < 0 {
+		return fmt.Errorf("Key not found")
+	}
+	k := keys[i]
+	switch k.Library {
+	case access.AdminLocal:
+		_, err = fmt.Fprintf(out, "%s: may write the Library's instructions and skills (/v1/magpie/admin/library/) from this computer\n", k.Name)
+	case access.AdminAny:
+		_, err = fmt.Fprintf(out, "%s: may write the Library's instructions and skills (/v1/magpie/admin/library/) from this computer and, while magpie is shared, from other machines\n", k.Name)
+	default:
+		_, err = fmt.Fprintf(out, "%s: may not write the Library\n", k.Name)
+	}
+	return err
+}
+
 // gatewayKeyMemory shows or sets whether a key's agents on another
 // computer may use Magpie Memory (/mcp/magpie/memory and the hub's
 // magpie-memory), reading and saving what is known about this computer's
@@ -1209,9 +1562,48 @@ func gatewayKeyMemory(out io.Writer, args []string) error {
 		return fmt.Errorf("Key not found")
 	}
 	if k := keys[i]; k.Memory {
-		_, err = fmt.Fprintf(out, "%s: its agents on other computers may read and save Magpie Memory, while magpie is shared\n", k.Name)
+		_, err = fmt.Fprintf(out, "%s: its agents on other computers may read and save Magpie Memory, and are given the Library's skills, while magpie is shared\n", k.Name)
 	} else {
 		_, err = fmt.Fprintf(out, "%s: Magpie Memory only for the agents on this computer\n", k.Name)
+	}
+	return err
+}
+
+// gatewayKeyUsage shows or sets whether the magpie on another computer that
+// has the key shows this computer's usage and routing (#6211):
+//
+//	magpie gateway-key usage <id> [on | off]
+func gatewayKeyUsage(out io.Writer, args []string) error {
+	usage := fmt.Errorf("usage: magpie gateway-key usage <id> [on | off]")
+	if len(args) == 0 || len(args) > 2 {
+		return usage
+	}
+	id := args[0]
+	if len(args) == 2 {
+		var on bool
+		switch strings.ToLower(args[1]) {
+		case "on":
+			on = true
+		case "off":
+		default:
+			return usage
+		}
+		if _, err := access.Update("usage-key", access.Change{Key: id, Usage: on}); err != nil {
+			return err
+		}
+	}
+	keys, err := access.List()
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(keys, func(k access.Key) bool { return k.ID == id })
+	if i < 0 {
+		return fmt.Errorf("Key not found")
+	}
+	if k := keys[i]; k.Usage {
+		_, err = fmt.Fprintf(out, "%s: a magpie with this key shows every request here (time, model, tokens, cost) and what rests; no text, no account names\n", k.Name)
+	} else {
+		_, err = fmt.Fprintf(out, "%s: this computer's usage is not shown on other computers\n", k.Name)
 	}
 	return err
 }

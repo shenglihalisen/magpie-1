@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // ---- Google Gemini API (client side) ----------------------------------------
@@ -43,9 +46,11 @@ type gPart struct {
 		Output  string `json:"output,omitempty"`
 	} `json:"codeExecutionResult,omitempty"`
 	FunctionCall *struct {
-		ID   string          `json:"id,omitempty"`
-		Name string          `json:"name"`
-		Args json.RawMessage `json:"args,omitempty"`
+		ID           string          `json:"id,omitempty"`
+		Name         string          `json:"name"`
+		Args         json.RawMessage `json:"args,omitempty"`
+		PartialArgs  json.RawMessage `json:"partialArgs,omitempty"`
+		WillContinue bool            `json:"willContinue,omitempty"`
 	} `json:"functionCall,omitempty"`
 	FunctionResponse *struct {
 		ID       string          `json:"id,omitempty"`
@@ -65,6 +70,7 @@ type gContent struct {
 type gRequest struct {
 	Model             string          `json:"model"`
 	Stream            bool            `json:"stream"`
+	ServiceTier       string          `json:"serviceTier,omitempty"`
 	Contents          []gContent      `json:"contents"`
 	SystemInstruction json.RawMessage `json:"systemInstruction,omitempty"`
 	Tools             []struct {
@@ -138,41 +144,36 @@ func geminiBodyEffort(body []byte) string {
 // {parts:[{text}]}. droid sends no stream field; Factory answers SSE either
 // way, and a client that asked for JSON is given it after the fact.
 func buildGemini(r *Request, model string) ([]byte, error) {
-	req, err := geminiRequest(r, model, "gemini")
-	if err != nil {
-		return nil, err
-	}
+	req := geminiRequest(r, model, "gemini")
 	req["model"] = model
 	return marshalBody(req, "")
 }
 
 // geminiRequest is the request inside the Code Assist envelope that
-// buildCodeAssistSent builds for agent, unwrapped, with no stream field
-// and a systemInstruction with no role.
-func geminiRequest(r *Request, model, agent string) (map[string]any, error) {
-	var wrap struct {
-		Request map[string]any `json:"request"`
-	}
-	if err := json.Unmarshal(buildCodeAssistSent(r, model, agent), &wrap); err != nil {
-		return nil, err
-	}
-	if wrap.Request == nil {
-		return nil, fmt.Errorf("empty Gemini request")
-	}
-	if si, ok := wrap.Request["systemInstruction"].(map[string]any); ok {
+// buildCodeAssistSent builds for agent, with a systemInstruction with no
+// role.
+func geminiRequest(r *Request, model, agent string) map[string]any {
+	req := codeAssistInner(r, model, agent, false)
+	if si, ok := req["systemInstruction"].(map[string]any); ok {
 		delete(si, "role")
 	}
-	delete(wrap.Request, "stream")
+	if streamsGeminiArgs(r, model) {
+		if tc, ok := req["toolConfig"].(map[string]any); ok {
+			if fc, ok := tc["functionCallingConfig"].(map[string]any); ok {
+				fc["streamFunctionCallArguments"] = true
+			}
+		}
+	}
 	// the rest of what a Gemini client asked, as it sent it (#3937): the
 	// Gemini API and Vertex AI speak the request's own shape, so their
 	// generationConfig carries what magpie doesn't read beside what it
 	// rebuilt — magpie's word for a field it sets stands (a draw model's
 	// responseModalities).
 	if len(r.GenConfig) > 0 {
-		gen, ok := wrap.Request["generationConfig"].(map[string]any)
+		gen, ok := req["generationConfig"].(map[string]any)
 		if !ok {
 			gen = map[string]any{}
-			wrap.Request["generationConfig"] = gen
+			req["generationConfig"] = gen
 		}
 		for k, v := range r.GenConfig {
 			if _, set := gen[k]; !set {
@@ -180,7 +181,10 @@ func geminiRequest(r *Request, model, agent string) (map[string]any, error) {
 			}
 		}
 	}
-	return wrap.Request, nil
+	if r.GeminiServiceTier != "" {
+		req["serviceTier"] = r.GeminiServiceTier
+	}
+	return req
 }
 
 // geminiCamel spells a Gemini request's fields in camelCase. Google's API
@@ -271,10 +275,10 @@ var genReadOrBuilt = map[string]bool{
 func parseGemini(body []byte) (*Request, error) {
 	body = geminiCamel(body)
 	var g gRequest
-	if err := json.Unmarshal(body, &g); err != nil {
+	if err := decodeJSON(body, &g); err != nil {
 		return nil, fmt.Errorf("invalid request: %v", err)
 	}
-	r := &Request{Model: g.Model, Stream: g.Stream, hideThoughts: true}
+	r := &Request{Model: g.Model, Stream: g.Stream, hideThoughts: true, GeminiServiceTier: tierWord(g.ServiceTier)}
 	r.System = geminiText(g.SystemInstruction)
 	if r.System != "" {
 		r.systemParts = []string{r.System}
@@ -315,7 +319,7 @@ func parseGemini(body []byte) (*Request, error) {
 		var raw struct {
 			GenerationConfig map[string]json.RawMessage `json:"generationConfig"`
 		}
-		if json.Unmarshal(body, &raw) == nil {
+		if decodeJSON(body, &raw) == nil {
 			for k, v := range raw.GenerationConfig {
 				if !genReadOrBuilt[k] && len(v) > 0 && string(v) != "null" {
 					if r.GenConfig == nil {
@@ -330,7 +334,37 @@ func parseGemini(body []byte) (*Request, error) {
 	// clients send only the name, matched to the first call of that name
 	// still unanswered, as Gemini lists a turn's responses in its calls'
 	// order (two calls of one function each get their own answer), else to
-	// the latest call of that name
+	// the latest call of that name.
+	//
+	// Id-less calls get deterministic per-request ordinal IDs (call_g_1,
+	// call_g_2, …) skipping any explicit IDs in g.Contents, so replaying the
+	// same history on later turns produces byte-identical translated prefixes
+	// for upstream prompt caching and agy-tui continuation (#10257).
+	var usedIDs map[string]bool
+	synthSeq := 0
+	nextSynthID := func() string {
+		if usedIDs == nil {
+			usedIDs = map[string]bool{}
+			for _, c := range g.Contents {
+				for _, p := range c.Parts {
+					if p.FunctionCall != nil && p.FunctionCall.ID != "" {
+						usedIDs[p.FunctionCall.ID] = true
+					}
+					if p.FunctionResponse != nil && p.FunctionResponse.ID != "" {
+						usedIDs[p.FunctionResponse.ID] = true
+					}
+				}
+			}
+		}
+		for {
+			synthSeq++
+			cand := "call_g_" + strconv.Itoa(synthSeq)
+			if !usedIDs[cand] {
+				usedIDs[cand] = true
+				return cand
+			}
+		}
+	}
 	names := map[string]string{}
 	open := map[string][]string{} // calls of each name not yet answered
 	for _, c := range g.Contents {
@@ -371,7 +405,7 @@ func parseGemini(body []byte) (*Request, error) {
 				fc := p.FunctionCall
 				id := fc.ID
 				if id == "" {
-					id = "call_" + newID()
+					id = nextSynthID()
 				}
 				names[fc.Name] = id
 				open[fc.Name] = append(open[fc.Name], id)
@@ -439,7 +473,7 @@ func parseGemini(body []byte) (*Request, error) {
 	var rawTools struct {
 		Tools []map[string]json.RawMessage `json:"tools"`
 	}
-	if json.Unmarshal(body, &rawTools) == nil {
+	if decodeJSON(body, &rawTools) == nil {
 		for _, t := range rawTools.Tools {
 			search, kept := googleTools(t, false)
 			r.WebSearch = r.WebSearch || search
@@ -725,6 +759,10 @@ func (u Usage) gemini() map[string]any {
 	if u.Reasoning > 0 {
 		out["thoughtsTokenCount"] = u.Reasoning
 	}
+	switch strings.ToLower(u.Tier) {
+	case "standard", "flex", "priority":
+		out["serviceTier"] = u.Tier
+	}
 	return out
 }
 
@@ -772,9 +810,14 @@ type geminiEncoder struct {
 	model   string
 	id      string
 	started bool
-	tool    *Part // function call whose arguments are still arriving
-	args    strings.Builder
-	col     collector
+	// opened: when the encoder was made. A Gemini stream opens with no
+	// event of its own, so its 200 waits for the first part, or for a
+	// keepalive geminiHeadersAfter on: an error before either is
+	// answered as its status (see KError)
+	opened time.Time
+	tool   *Part // function call whose arguments are still arriving
+	args   strings.Builder
+	col    collector
 }
 
 func (e *geminiEncoder) chunk(parts []map[string]any, finish string, usage map[string]any) {
@@ -788,7 +831,7 @@ func (e *geminiEncoder) chunk(parts []map[string]any, finish string, usage map[s
 	if finish != "" {
 		cand["finishReason"] = finish
 	}
-	msg := map[string]any{"candidates": []map[string]any{cand}, "modelVersion": e.model, "responseId": e.id}
+	msg := map[string]any{"candidates": []map[string]any{cand}, "modelVersion": e.w.modelName(e.model), "responseId": e.id}
 	if usage != nil {
 		msg["usageMetadata"] = usage
 	}
@@ -798,7 +841,25 @@ func (e *geminiEncoder) chunk(parts []map[string]any, finish string, usage map[s
 // keepalive sends nothing: Google's SDK takes a stream's "data: " lines
 // one after another from the front and gets stuck on anything else, a
 // comment too, and there is no event without content to send instead.
-func (e *geminiEncoder) keepalive() {}
+// keepalive sends the stream's headers, Gemini's stream having no
+// comment of its own to keep a client alive with: once the reply has been
+// waited for geminiHeadersAfter, the client is told it has begun, rather
+// than wait on its headers until the first part.
+func (e *geminiEncoder) keepalive() {
+	if !e.w.begun && time.Since(e.opened) >= geminiHeadersAfter {
+		e.w.begin()
+	}
+}
+
+// geminiHeadersAfter is how long a Gemini stream's 200 waits for its
+// first part before a keepalive sends it: an upstream's error in that
+// time (a plugin's 429 for a spent quota, after the role chunk its
+// stream opened with) is answered as its HTTP status, with its
+// Retry-After, which a caller tells apart from an error said inside the
+// stream (agy2api's upstream_rate_limited, not upstream_stream_error).
+// Chat streams answered by agy-tui say ": working" every 15s, and
+// keepThroughSilence keeps a quiet one every keepaliveEvery.
+var geminiHeadersAfter = 10 * time.Second
 
 func (e *geminiEncoder) start(ev Event) {
 	if e.started {
@@ -812,7 +873,7 @@ func (e *geminiEncoder) start(ev Event) {
 	if ev.Model != "" {
 		e.model = ev.Model
 	}
-	e.w.begin()
+	// no 200 yet: the stream's first part, or a keepalive, sends it
 }
 
 // flushTool sends the function call that was being assembled.
@@ -858,11 +919,48 @@ func (e *geminiEncoder) event(ev Event) {
 		e.flushTool()
 		if g := grounding([]Part{{Kind: Search, Text: ev.Text, Hits: ev.Hits}}); g != nil {
 			e.w.event("", map[string]any{"candidates": []map[string]any{{"content": map[string]any{"role": "model", "parts": []map[string]any{}},
-				"index": 0, "groundingMetadata": g}}, "modelVersion": e.model, "responseId": e.id})
+				"index": 0, "groundingMetadata": g}}, "modelVersion": e.w.modelName(e.model), "responseId": e.id})
 		}
 	case KError:
 		code := cmp.Or(ev.Status, 502)
-		e.w.event("", map[string]any{"error": map[string]any{"code": code, "message": ev.Text, "status": geminiStatus(code)}})
+		failed := map[string]any{"code": code, "message": ev.Text, "status": geminiStatus(code)}
+		var details []any
+		if ev.VendorCode != "" {
+			// the vendor's own code, as Google says its own reason
+			// (google.rpc.ErrorInfo): insufficient_quota is an account out
+			// of credit, where 429 alone said a rate limit (#9421)
+			details = append(details, map[string]any{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": ev.VendorCode})
+		}
+		wait := ev.Wait
+		if wait <= 0 && !ev.Resets.IsZero() {
+			wait = time.Until(ev.Resets)
+		}
+		if !e.w.begun && code >= 400 && code < 600 {
+			// nothing of the reply sent: the error is the answer's own
+			// status, as Google answers one before its stream, with the
+			// wait as Retry-After (a far one said as RetryInfo, the
+			// turn ending, by retryCapped)
+			if len(details) > 0 {
+				failed["details"] = details
+			}
+			retryAfterOn(e.w.w, wait)
+			e.w.answered = code
+			if b, err := json.Marshal(failed); err == nil {
+				e.w.answeredSaid = string(b)
+			}
+			writeJSON(e.w.w, code, map[string]any{"error": failed})
+			break
+		}
+		if wait > 0 {
+			// the wait, where Google says it (google.rpc.RetryInfo): a
+			// stream's error has no Retry-After, and a caller in front of
+			// magpie rests the account by it, as Gemini CLI waits by it
+			details = append(details, map[string]any{"@type": geminiRetryInfo, "retryDelay": strconv.FormatInt(int64(math.Ceil(wait.Seconds())), 10) + "s"})
+		}
+		if len(details) > 0 {
+			failed["details"] = details
+		}
+		e.w.event("", map[string]any{"error": failed})
 	}
 	e.col.add(ev)
 }

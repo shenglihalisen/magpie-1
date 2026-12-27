@@ -4,8 +4,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -76,5 +78,116 @@ func TestProviderSaveSocket(t *testing.T) {
 	post(`{"id":"chat","name":"Chat","key":"sk-c","chat":"https://chat.example/v1","icon":"generic","new":true}`)
 	if info("chat").TakesSocket {
 		t.Error("a provider without a Responses URL is offered the socket")
+	}
+}
+
+func TestProviderSaveCodexSocketEntry(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"models":[]}`))
+	}))
+	t.Cleanup(up.Close)
+	was := provider.CodexBase
+	provider.CodexBase = up.URL + "/backend-api/codex"
+	t.Cleanup(func() { provider.CodexBase = was })
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	dir := filepath.Join(home, ".codex")
+	t.Setenv("CODEX_HOME", dir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"socket-test","account_id":"acct-socket"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	providerRoutes(mux, nil)
+	for _, c := range []struct{ value, want string }{{`"off"`, "off"}, {`null`, "off"}, {`"auto"`, "auto"}, {`"on"`, "on"}, {`"default"`, ""}} {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("POST", "/api/provider/save", strings.NewReader(`{"id":"codex","from":"codex","socket":`+c.value+`}`)))
+		if w.Code != 200 {
+			t.Errorf("socket=%s: %d %s", c.value, w.Code, w.Body.String())
+			continue
+		}
+		p, err := provider.Find("codex")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if in := providerInfo(*p, nil); in.Socket != c.want || !in.TakesSocket {
+			t.Errorf("socket=%s after save: socket %q, takes %v", c.value, in.Socket, in.TakesSocket)
+		}
+	}
+	for _, body := range []string{
+		`{"id":"codex","from":"codex","socket":"sometimes"}`,
+	} {
+		before, err := os.ReadFile(provider.Path())
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("POST", "/api/provider/save", strings.NewReader(body)))
+		if w.Code < 400 {
+			t.Errorf("unsupported socket accepted: %d %s", w.Code, w.Body.String())
+		}
+		after, err := os.ReadFile(provider.Path())
+		if err != nil || string(before) != string(after) {
+			t.Errorf("a rejected socket changed providers.json: %v", err)
+		}
+	}
+}
+
+func TestProviderSocketDefaultAndFallback(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", os.Getenv("HOME"))
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	until := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	was := socketFallbackOf
+	socketFallbackOf = func(host string) (time.Time, string, bool) {
+		switch host {
+		case "opencode.ai", "api.openai.com", "chatgpt.com":
+			return until, "404 Not Found", true
+		}
+		return time.Time{}, "", false
+	}
+	t.Cleanup(func() { socketFallbackOf = was })
+
+	// Relay/OpenCode Go: default is off (HTTP only), so fallback shows only in auto.
+	relayOff := provider.Provider{ID: "ocg", Name: "OpenCode Go", Key: "sk-1", Responses: "https://opencode.ai/zen/go/v1"}
+	if got := providerInfo(relayOff, nil); got.SocketDefault || got.SocketFallback != nil {
+		t.Fatalf("relay default: socketDefault=%v fallback=%+v, want false/nil", got.SocketDefault, got.SocketFallback)
+	}
+	relayAuto := relayOff
+	relayAuto.Socket = provider.SocketAuto
+	if got := providerInfo(relayAuto, nil); got.SocketDefault || got.SocketFallback == nil || got.SocketFallback.Reason != "404 Not Found" || !got.SocketFallback.Until.Equal(until) {
+		t.Fatalf("relay auto: socketDefault=%v fallback=%+v", got.SocketDefault, got.SocketFallback)
+	}
+	relayOn := relayOff
+	relayOn.Socket = provider.SocketOn
+	if got := providerInfo(relayOn, nil); got.SocketFallback != nil {
+		t.Fatalf("relay on should not report HTTP fallback hold: %+v", got.SocketFallback)
+	}
+
+	// OpenAI API: default is auto, so fallback shows under default and hides under off.
+	oai := provider.Provider{ID: "openai", Name: "OpenAI", Key: "sk-2", Responses: "https://api.openai.com/v1"}
+	if got := providerInfo(oai, nil); !got.SocketDefault || got.SocketFallback == nil || got.SocketFallback.Reason != "404 Not Found" {
+		t.Fatalf("openai default: socketDefault=%v fallback=%+v", got.SocketDefault, got.SocketFallback)
+	}
+	oaiOff := oai
+	oaiOff.Socket = provider.SocketOff
+	if got := providerInfo(oaiOff, nil); !got.SocketDefault || got.SocketFallback != nil {
+		t.Fatalf("openai off: socketDefault=%v fallback=%+v", got.SocketDefault, got.SocketFallback)
+	}
+
+	// Built-in ChatGPT (Codex): default is auto and uses CodexBase host.
+	wasBase := provider.CodexBase
+	provider.CodexBase = "https://chatgpt.com/backend-api/codex"
+	t.Cleanup(func() { provider.CodexBase = wasBase })
+	codex := provider.Provider{ID: "codex", Name: "Codex", Account: &provider.Account{Agent: "codex"}}
+	if got := providerInfo(codex, nil); !got.TakesSocket || !got.SocketDefault || got.SocketFallback == nil || got.SocketFallback.Reason != "404 Not Found" {
+		t.Fatalf("codex default: takes=%v default=%v fallback=%+v", got.TakesSocket, got.SocketDefault, got.SocketFallback)
 	}
 }

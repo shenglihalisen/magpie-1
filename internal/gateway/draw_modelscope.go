@@ -21,10 +21,10 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// isModelScope is a provider at ModelScope's API-Inference, a preset's or
-// one added by hand.
+// isModelScope is a provider at ModelScope's API-Inference, China's or
+// the global site's, a preset's or one added by hand.
 var isModelScope = func(p provider.Provider) bool {
-	return provider.HostOf(p.Base(provider.Chat)) == "api-inference.modelscope.cn"
+	return provider.IsModelScopeHost(provider.HostOf(p.Base(provider.Chat)))
 }
 
 var (
@@ -38,7 +38,7 @@ var (
 
 func (s *Server) drawModelScope(ctx context.Context, p provider.Provider, model string, d drawing) (drawn, int, error) {
 	base := strings.TrimRight(p.Base(provider.Chat), "/")
-	req := map[string]any{"model": model, "prompt": d.Prompt}
+	req := map[string]any{"model": provider.UpstreamName(p, model), "prompt": d.Prompt}
 	if d.Size != "" && d.Size != "auto" {
 		req["size"] = d.Size
 	}

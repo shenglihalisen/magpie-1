@@ -1,6 +1,7 @@
 package usage
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"math"
@@ -36,6 +37,11 @@ type ModelSpeed struct {
 	SpeedN int     `json:"tps_n,omitempty"`
 	// TTFT is the median ms to the first token, over Requests
 	TTFT int64 `json:"ttft_ms,omitempty"`
+	// Took is the median ms each request took in all (Row.Millis), its
+	// first token's wait and the writing after it, over Requests
+	// (Jiabubu on Discord: what a request costs in time, beside its
+	// first token)
+	Took int64 `json:"ms,omitempty"`
 }
 
 // speedHist counts values by the 2% bin they fall in, so a chunk of
@@ -75,7 +81,15 @@ func (h speedHist) MarshalJSON() ([]byte, error) {
 	return append(out, '}'), nil
 }
 
+// UnmarshalJSON reads what MarshalJSON wrote straight into the bins: a
+// map first took most of a page file's read (~13 MB for an 11 MB file),
+// one for every cell's speeds. Anything else, a map's order or spaces,
+// is read through the map.
 func (h *speedHist) UnmarshalJSON(b []byte) error {
+	if out, ok := readHist(b); ok {
+		*h = out
+		return nil
+	}
 	var m map[uint16]uint32
 	if err := json.Unmarshal(b, &m); err != nil {
 		return err
@@ -87,6 +101,49 @@ func (h *speedHist) UnmarshalJSON(b []byte) error {
 	slices.SortFunc(out, func(a, b histCount) int { return cmp.Compare(a.bin, b.bin) })
 	*h = out
 	return nil
+}
+
+// readHist is b as MarshalJSON writes it, bins rising, or false.
+func readHist(b []byte) (speedHist, bool) {
+	if len(b) < 2 || b[0] != '{' || b[len(b)-1] != '}' {
+		return nil, false
+	}
+	out := make(speedHist, 0, bytes.Count(b, []byte{':'}))
+	i, end := 1, len(b)-1
+	digits := func(limit uint64) (uint64, bool) {
+		at := i
+		var v uint64
+		for i < end && b[i] >= '0' && b[i] <= '9' {
+			if v = v*10 + uint64(b[i]-'0'); v > limit {
+				return 0, false
+			}
+			i++
+		}
+		return v, i > at && (b[at] != '0' || i-at == 1)
+	}
+	for i < end {
+		if len(out) > 0 {
+			if b[i] != ',' {
+				return nil, false
+			}
+			i++
+		}
+		if i >= end || b[i] != '"' {
+			return nil, false
+		}
+		i++
+		bin, ok := digits(math.MaxUint16)
+		if !ok || i+1 >= end || b[i] != '"' || b[i+1] != ':' {
+			return nil, false
+		}
+		i += 2
+		n, ok := digits(math.MaxUint32)
+		if !ok || len(out) > 0 && out[len(out)-1].bin >= uint16(bin) {
+			return nil, false
+		}
+		out = append(out, histCount{uint16(bin), uint32(n)})
+	}
+	return out, true
 }
 
 const (
@@ -201,6 +258,7 @@ type modelHist struct {
 	Requests int       `json:"n"`
 	Speed    speedHist `json:"s,omitempty"`
 	TTFT     speedHist `json:"t,omitempty"`
+	Took     speedHist `json:"d,omitempty"`
 	Tries    int       `json:"r,omitempty"`
 	Failed   int       `json:"f,omitempty"`
 	Swapped  int       `json:"w,omitempty"`
@@ -220,9 +278,9 @@ func rankKey(model, provider string) string { return model + "\x00" + provider }
 // Nexus's auto was one row of the table whichever model answered).
 func rankedModel(model, served string) string {
 	if p := Picked(model, served); p != "" {
-		return model + pickedArrow + p
+		return strings.ToLower(model) + pickedArrow + strings.ToLower(p)
 	}
-	return model
+	return strings.ToLower(model)
 }
 
 // rankOf is the model and provider of a rankKey.
@@ -263,6 +321,9 @@ func (s speedRank) add(r *Row) {
 	}
 	m.Requests++
 	m.TTFT.inc(histBin(float64(r.TTFT)), 1)
+	if r.Millis > 0 {
+		m.Took.inc(histBin(float64(r.Millis)), 1)
+	}
 	if n, w := r.Decode(); w > 0 && n >= MinRankTokens {
 		m.Speed.inc(histBin(float64(n)*1000/float64(w)), 1)
 	}
@@ -278,6 +339,7 @@ func (s speedRank) merge(o speedRank) {
 		m.Swapped += x.Swapped
 		m.Speed = m.Speed.plus(x.Speed)
 		m.TTFT = m.TTFT.plus(x.TTFT)
+		m.Took = m.Took.plus(x.Took)
 	}
 }
 
@@ -309,11 +371,103 @@ func (h speedHist) plus(o speedHist) speedHist {
 	return slices.Clip(out)
 }
 
+// add counts o's values in h too, in place, growing h as append does: h
+// is its holder's alone, shared with nothing. A sum built over many cells
+// counts into one histogram this way; plus makes a new one each time,
+// which a Rates needs, since it is shared once made.
+func (h *speedHist) add(o speedHist) {
+	if len(o) == 0 {
+		return
+	}
+	a := *h
+	if len(a) == 0 {
+		*h = append(a, o...)
+		return
+	}
+	extra, i := 0, 0
+	for _, c := range o {
+		for i < len(a) && a[i].bin < c.bin {
+			i++
+		}
+		if i == len(a) || a[i].bin != c.bin {
+			extra++
+		}
+	}
+	if extra == 0 {
+		i = 0
+		for _, c := range o {
+			for a[i].bin < c.bin {
+				i++
+			}
+			a[i].n += c.n
+		}
+		return
+	}
+	n := len(a)
+	a = slices.Grow(a, extra)[:n+extra]
+	// from the back, so each value moves once and none is read after it
+	// is written over
+	i, j := n-1, len(o)-1
+	for k := len(a) - 1; j >= 0; k-- {
+		switch {
+		case i >= 0 && a[i].bin > o[j].bin:
+			a[k] = a[i]
+			i--
+		case i >= 0 && a[i].bin == o[j].bin:
+			a[k] = histCount{a[i].bin, a[i].n + o[j].n}
+			i--
+			j--
+		default:
+			a[k] = o[j]
+			j--
+		}
+	}
+	*h = a
+}
+
+// ownRates are the Rates a page's builder made for the sums it holds,
+// each held by one sum alone while it is built: their counts go in in
+// place. Rates.plus makes a new Rates for every cell a sum adds, copying
+// the sum's histograms each time (~40% of what a warm Usage page
+// allocated). Once the sums are built, nothing counts into them again,
+// and they are Rates as any other, never changed.
+type ownRates map[*Rates]bool
+
+// plus counts d in t, as t.plus(d) does.
+func (o ownRates) plus(t, d *Totals) {
+	r, dr := t.Rates, d.Rates
+	if r == nil || dr == nil {
+		t.plus(d) // takes d's Rates as they are, or keeps t's
+		return
+	}
+	if !o[r] {
+		r = &Rates{Speed: slices.Clone(r.Speed), Floor: slices.Clone(r.Floor)}
+		o[r] = true
+	}
+	t.Rates = nil
+	t.plus(d)
+	t.Rates = r
+	r.Speed.add(dr.Speed)
+	r.Floor.add(dr.Floor)
+}
+
+// done lets go of the room the Rates grew into, past a quarter.
+func (o ownRates) done() {
+	for r := range o {
+		if cap(r.Speed) > len(r.Speed)+len(r.Speed)/4 {
+			r.Speed = slices.Clone(r.Speed)
+		}
+		if cap(r.Floor) > len(r.Floor)+len(r.Floor)/4 {
+			r.Floor = slices.Clone(r.Floor)
+		}
+	}
+}
+
 // clip lets go of the room s's histograms grew into: a chunk's part
 // keeps them for as long as the chunk is read.
 func (s speedRank) clip() {
 	for _, m := range s {
-		m.Speed, m.TTFT = slices.Clip(m.Speed), slices.Clip(m.TTFT)
+		m.Speed, m.TTFT, m.Took = slices.Clip(m.Speed), slices.Clip(m.TTFT), slices.Clip(m.Took)
 	}
 }
 
@@ -326,7 +480,7 @@ func (m *modelHist) speedOf(model string) ModelSpeed {
 	}
 	return ModelSpeed{
 		Model: model, Asked: asked, Requests: m.Requests, SpeedN: m.Speed.total(),
-		TTFT: int64(m.TTFT.median() + 0.5), Speed: m.Speed.median(),
+		TTFT: int64(m.TTFT.median() + 0.5), Took: int64(m.Took.median() + 0.5), Speed: m.Speed.median(),
 	}
 }
 

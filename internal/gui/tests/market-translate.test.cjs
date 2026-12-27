@@ -76,7 +76,8 @@ async function open(t, engine, lang, kind, fake) {
     await page.evaluate(() => new Promise((ok) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(ok)))));
   };
   await page.route("**/*", serve(lang, fake));
-  await page.addInitScript((tab) => { try { localStorage.setItem("magpie.libTab", tab); } catch {} }, kind);
+  // the market is the tab's Discover part
+  await page.addInitScript((tab) => { try { localStorage.setItem("magpie.libTab", tab); localStorage.setItem("magpie.mcpPart", "discover"); localStorage.setItem("magpie.skillPart", "discover"); } catch {} }, kind);
   await page.goto("http://magpie.test/?view=library");
   const box = page.locator(`#view-library .mk[data-market="${kind}"]`);
   await box.locator(".mk-card").first().waitFor();
@@ -142,7 +143,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     for (const it of asked) {
       const i = skills.findIndex((s) => s.description === it.text);
       assert.equal(after[i].text, zh(it.text));
-      assert.equal(after[i].title, zh(it.text));
+      // and says on hover it was translated, and where that is turned off
+      assert.equal(after[i].title, zh(it.text) + "\n\n" + "由模型翻译。可在 设置 › 模型 › 高级 › 翻译 关闭。");
       assert.equal(after[i].h, before[i].h, `card ${i} changed height`);
     }
 

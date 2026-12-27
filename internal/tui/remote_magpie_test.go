@@ -43,8 +43,10 @@ func TestTUIAddsARemoteMagpieWithItsAddress(t *testing.T) {
 	}
 	m = typeIn(m, "sk-magpie-test")
 	m = press(t, m, "enter")
-	// nothing answers there: added, and said why it has no models
-	wantFlash(t, m, false, "added Remote magpie · no model list")
+	// nothing takes the port there: added, and said what to check on that
+	// computer (remote_reach.go; EKvan on Discord)
+	wantFlash(t, m, false, "added Remote magpie · nothing on 127.0.0.1 takes connections on port 1")
+	wantFlash(t, m, false, "Share on local network")
 	p, err := provider.Find("remote-magpie")
 	if err != nil {
 		t.Fatal(err)
@@ -72,6 +74,11 @@ func TestTUIAddsARemoteMagpieWithItsAddress(t *testing.T) {
 	if p.Chat != "http://127.0.0.1:2/v1" || p.Anthropic != "http://127.0.0.1:2" || p.Key != "sk-magpie-test" {
 		t.Fatalf("after w: %q %q key %q", p.Chat, p.Anthropic, p.Key)
 	}
+	// m fetches its list again: nothing there still, and said what to
+	// check on that computer
+	m = press(t, m, "m")
+	wantFlash(t, m, false, "Remote magpie: no model list · nothing on 127.0.0.1 takes connections on port 2")
+	wantFlash(t, m, false, "m asks again")
 
 	// a vendor of its own address has none to change (a provider of the
 	// user's own does: TestTUIEditsACustomProvidersBaseURL)
@@ -213,4 +220,30 @@ func TestTUIFetchesAProvidersModels(t *testing.T) {
 	if m.pk.input.Value() != "r" {
 		t.Fatalf("filter %q", m.pk.input.Value())
 	}
+}
+
+// m on a provider of several keys, some of them refused, counts the
+// models the others list and says how many keys weren't read (#9997).
+func TestTUIFetchCountsTheKeysNotRead(t *testing.T) {
+	home(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer sk-b" {
+			http.Error(w, "too many requests", http.StatusTooManyRequests)
+			return
+		}
+		w.Write([]byte(`{"data":[{"id":"m1"},{"id":"m2"}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	if err := provider.Save(provider.Provider{ID: "nv", Name: "NVIDIA", Chat: srv.URL + "/v1", Key: "sk-a", Keys: []provider.KeyAccount{{Key: "sk-b"}, {Key: "sk-c"}}}); err != nil {
+		t.Fatal(err)
+	}
+	m := press(t, model{w: 160, h: 40}, "2")
+	for i, q := range m.provs {
+		if q.ID == "nv" {
+			m.prow = i
+		}
+	}
+	m = press(t, m, "m")
+	wantFlash(t, m, true, "NVIDIA: 2 models from its list")
+	wantFlash(t, m, true, " · 2 of 3 keys not read")
 }

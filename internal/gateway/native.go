@@ -26,11 +26,13 @@ package gateway
 //     own, never a subscription's, an OAuth sign-in's or a plugin's, whose
 //     tokens aren't API keys and whose vendors don't take their own API
 //     asked with them;
+//   - a request that names a model the user turned off is refused, wherever
+//     it names it (native_off.go);
 //   - a path that stays on the provider's host (nativeTarget): no "." or
 //     ".." segment, encoded or not, no scheme, no second host;
 //   - the caller's own auth headers (and its gateway key in ?key=) never
 //     go on; the provider's key goes in as the provider takes it (Sign);
-//   - with Settings › Privacy masking, a JSON body's strings are masked
+//   - with Settings › Privacy & Security masking, a JSON body's strings are masked
 //     (fails closed; another body is refused) and put back in the answer;
 //   - each request is a Requests row and a usage record, with the tokens
 //     its answer says when it says them (usageSniffer).
@@ -48,6 +50,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/tidwall/gjson"
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/lazyre"
@@ -98,13 +102,18 @@ func (s *Server) native(w http.ResponseWriter, r *http.Request) {
 		writeError(w, provider.Chat, code, msg)
 		s.record(*call)
 	}
+	refuse := refusing(call, fail)
 	if k := access.Caller(r.Context()); nativeHeld(k) {
-		fail(http.StatusForbidden, fmt.Sprintf("The gateway key %q is held to some models, accounts or a spend limit, which magpie can't hold a vendor's own API to: use /v1/images/generations and /v1/videos, which pass on the vendor's own fields too", k.KeyName))
+		refuse(http.StatusForbidden, fmt.Sprintf("The gateway key %q is held to some models, accounts or a spend limit, which magpie can't hold a vendor's own API to: use /v1/images/generations and /v1/videos, which pass on the vendor's own fields too", k.KeyName))
 		return
 	}
 	found, err := provider.Find(id)
 	if err != nil || !found.On() || found.DecideOnly() {
-		fail(http.StatusNotFound, fmt.Sprintf("magpie has no provider %q turned on", id))
+		refuse(http.StatusNotFound, fmt.Sprintf("magpie has no provider %q turned on", id))
+		return
+	}
+	if slices.Contains(barredFor(heldAs(r)), found.ID) {
+		refuse(http.StatusForbidden, fmt.Sprintf("%s is kept to other agents (the provider's settings in magpie, Advanced, Allowed agents)", found.ID))
 		return
 	}
 	// on the account or key its agent is set to use (agentHeld)
@@ -114,7 +123,7 @@ func (s *Server) native(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if found.ServesNone() {
-		fail(http.StatusForbidden, fmt.Sprintf("%s is set to Select none, so it serves no chat model through the native route: use its Ark media paths where it has them, or /v1/images/generations and /v1/videos, which its media key may still serve", found.Name))
+		refuse(http.StatusForbidden, fmt.Sprintf("%s is set to Select none, so it serves no chat model through the native route: use its Ark media paths where it has them, or /v1/images/generations and /v1/videos, which its media key may still serve", found.Name))
 		return
 	}
 	s.nativeAny(w, r, p, call, fail)
@@ -124,6 +133,7 @@ func (s *Server) native(w http.ResponseWriter, r *http.Request) {
 // to the key's base (/api/v3), as the route first served them.
 func (s *Server) nativeArk(w http.ResponseWriter, r *http.Request, p provider.Provider, call *Call, fail func(int, string)) {
 	start, path := call.Time, r.PathValue("path")
+	refuse := refusing(call, fail)
 	var body []byte
 	if r.Method == http.MethodPost {
 		in, admitted := s.requestBody(w, r, provider.Chat)
@@ -134,25 +144,25 @@ func (s *Server) nativeArk(w http.ResponseWriter, r *http.Request, p provider.Pr
 		dec := json.NewDecoder(bytes.NewReader(in))
 		dec.UseNumber() // a seed or an id goes as it came
 		if err := dec.Decode(&v); err != nil {
-			fail(http.StatusBadRequest, fmt.Sprintf("the request isn't JSON: %v", err))
+			refuse(http.StatusBadRequest, fmt.Sprintf("the request isn't JSON: %v", err))
 			return
 		}
 		obj, _ := v.(map[string]any)
 		if obj == nil {
-			fail(http.StatusBadRequest, "the request is a JSON object, as Ark takes")
+			refuse(http.StatusBadRequest, "the request is a JSON object, as Ark takes")
 			return
 		}
 		model, _ := obj["model"].(string)
 		call.Model = model
 		if msg, off := modelOff(p, model, p.ID+"/"+model); model != "" && off {
-			fail(http.StatusForbidden, msg)
+			refuse(http.StatusForbidden, msg)
 			return
 		}
 		// as nativeAny's: one the user set to go unmasked goes as written
 		var hits maskHits
 		if !p.SkipsRedaction() {
 			if err := maskStrings(r.Context(), obj, &hits); err != nil { // fails closed
-				fail(maskStatus(err), err.Error())
+				refuse(maskStatus(err), err.Error())
 				return
 			}
 			if hits.n > 0 {
@@ -164,6 +174,7 @@ func (s *Server) nativeArk(w http.ResponseWriter, r *http.Request, p provider.Pr
 		body, _ = json.Marshal(obj)
 	}
 	w, done := restoring(w)
+	keepURLs(w) // images and video tasks alone (nativeArkPath)
 	defer done()
 	// the model the body names, for its own proxy (Via) and the headers
 	// the user gave it (Sign)
@@ -190,13 +201,19 @@ func (s *Server) nativeArk(w http.ResponseWriter, r *http.Request, p provider.Pr
 	}
 	res, err := p.Do(s.client, req)
 	if err != nil {
-		fail(http.StatusBadGateway, fmt.Sprintf("%s didn't answer: %v", p.Name, err))
+		code, err := agentLeft(r, http.StatusBadGateway, fmt.Errorf("%s didn't answer: %v", p.Name, err))
+		fail(code, err.Error())
 		return
 	}
 	defer res.Body.Close()
 	call.Status, call.Millis = res.StatusCode, time.Since(start).Milliseconds()
 	if res.StatusCode >= 400 {
 		call.Error = fmt.Sprintf("%s answered %d", p.Name, res.StatusCode)
+		if res.StatusCode == http.StatusUnauthorized && r.Context().Err() == nil {
+			s.restSuspendedSide(candidateOf(p, call.Model), res.StatusCode, call.Error)
+		}
+	} else {
+		servedSideKey(candidateOf(p, call.Model))
 	}
 	s.record(*call)
 	appendUsage(r, usage.Record{Operation: "native", Time: start, Agent: call.Agent, Via: call.Via, Provider: p.ID, Host: p.Where(), Model: call.Model, Requested: call.Model, ProviderAccount: accountOf(p),
@@ -242,6 +259,21 @@ func nativeProto(p provider.Provider) provider.Protocol {
 		}
 	}
 	return provider.Chat
+}
+
+// nativeEndpoint is the base URL whose host p's own API lives at and the
+// protocol p's key is signed with. On Google's Gemini API host
+// (generativelanguage.googleapis.com), Google's own endpoints refuse an
+// API key as a Bearer token and want x-goog-api-key (#10755), even when
+// p's Chat base is set (as the google preset's is) and whether or not
+// p.Gemini is also set.
+func nativeEndpoint(p provider.Provider) (string, provider.Protocol) {
+	proto := nativeProto(p)
+	base := p.Base(proto)
+	if provider.HostOf(base) == aiStudioHost {
+		return base, provider.Gemini
+	}
+	return base, proto
 }
 
 // schemeLike is a first segment that reads as a URL's scheme ("http:",
@@ -363,19 +395,34 @@ func nativeSniffed(proto provider.Protocol, path string) provider.Protocol {
 // host (nativeTarget), as it came.
 func (s *Server) nativeAny(w http.ResponseWriter, r *http.Request, p provider.Provider, call *Call, fail func(int, string)) {
 	start := call.Time
+	refuse := refusing(call, fail)
 	if !nativeKeyed(p) {
-		fail(http.StatusForbidden, fmt.Sprintf("%s isn't reached with an API key, so its own API isn't passed on: the native route serves a provider added with a key (a vendor's or your own), never a subscription's, a sign-in's or a plugin's account", p.Name))
+		refuse(http.StatusForbidden, fmt.Sprintf("%s isn't reached with an API key, so its own API isn't passed on: the native route serves a provider added with a key (a vendor's or your own), never a subscription's, a sign-in's or a plugin's account", p.Name))
 		return
 	}
-	proto := nativeProto(p)
+	base, proto := nativeEndpoint(p)
 	call.To = proto
 	// the path after the provider, as the caller escaped it
 	rest := strings.TrimPrefix(r.URL.EscapedPath(), NativePath)
 	_, raw, _ := strings.Cut(rest, "/")
-	at, err := nativeTarget(p.Base(proto), raw, nativeQuery(r.URL.RawQuery))
+	raw = nativePathWithinKeyLevels(r.Context(), p, raw)
+	at, err := nativeTarget(base, raw, nativeQuery(r.URL.RawQuery))
 	if err != nil {
-		fail(http.StatusBadRequest, err.Error())
+		refuse(http.StatusBadRequest, err.Error())
 		return
+	}
+	// a model the user turned off, wherever the request names it
+	// (native_off.go)
+	off := nativeOffOf(p)
+	if off != nil {
+		off.query(at.RawQuery)
+		if asksOfPath(r) {
+			off.path(raw)
+		}
+		if off.msg != "" {
+			refuse(http.StatusForbidden, off.msg)
+			return
+		}
 	}
 	var body []byte
 	masked := false
@@ -388,19 +435,27 @@ func (s *Server) nativeAny(w http.ResponseWriter, r *http.Request, p provider.Pr
 	}
 	if len(body) > 0 {
 		trimmed := bytes.TrimSpace(body)
-		// the model, read where a JSON body names one, for a model the
-		// user turned off and the record
-		if len(trimmed) > 0 && trimmed[0] == '{' && len(trimmed) <= 32<<20 {
-			var m struct {
-				Model any `json:"model"`
-			}
-			if json.Unmarshal(trimmed, &m) == nil {
-				call.Model, _ = m.Model.(string)
+		// the model, read where a JSON body names one, for the record and
+		// the model's own proxy and headers
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			if v := topGet(body, "model"); v.Type == gjson.String {
+				call.Model = strings.Clone(v.String())
 			}
 		}
-		if msg, off := modelOff(p, call.Model, p.ID+"/"+call.Model); call.Model != "" && off {
-			fail(http.StatusForbidden, msg)
-			return
+		if off != nil {
+			if err := off.body(r.Header.Values("Content-Type"), body); err != nil {
+				refuse(http.StatusBadRequest, err.Error())
+				return
+			}
+			if off.msg != "" {
+				refuse(http.StatusForbidden, off.msg)
+				return
+			}
+		}
+		// at a thinking level the calling key may use, where the body says
+		// one in words magpie reads (key_levels_routes.go)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			body, call.Model = s.nativeWithinKeyLevels(r.Context(), p, raw, call.Model, body)
 		}
 		var hits maskHits
 		if redactionWantedFor(r.Context()) && !p.SkipsRedaction() {
@@ -408,13 +463,13 @@ func (s *Server) nativeAny(w http.ResponseWriter, r *http.Request, p provider.Pr
 			dec := json.NewDecoder(bytes.NewReader(body))
 			dec.UseNumber() // a seed or an id goes as it came
 			if err := dec.Decode(&v); err != nil || dec.More() {
-				fail(http.StatusUnsupportedMediaType, "Settings › Privacy masks what goes to a vendor, and magpie masks a JSON body only: this one isn't JSON, so nothing was sent. Send JSON, or set this provider to go unmasked")
+				refuse(http.StatusUnsupportedMediaType, "Settings › Privacy & Security masks what goes to a vendor, and magpie masks a JSON body only: this one isn't JSON, so nothing was sent. Send JSON, or set this provider to go unmasked")
 				return
 			}
 			// the value inside a list, so a lone string is masked as well
 			box := []any{v}
 			if err := maskStrings(r.Context(), box, &hits); err != nil { // fails closed
-				fail(maskStatus(err), err.Error())
+				refuse(maskStatus(err), err.Error())
 				return
 			}
 			if hits.n > 0 {
@@ -423,7 +478,7 @@ func (s *Server) nativeAny(w http.ResponseWriter, r *http.Request, p provider.Pr
 				enc := json.NewEncoder(&b)
 				enc.SetEscapeHTML(false)
 				if err := enc.Encode(v); err != nil {
-					fail(http.StatusBadRequest, err.Error())
+					refuse(http.StatusBadRequest, err.Error())
 					return
 				}
 				body, masked = bytes.TrimSuffix(b.Bytes(), []byte("\n")), true
@@ -435,6 +490,9 @@ func (s *Server) nativeAny(w http.ResponseWriter, r *http.Request, p provider.Pr
 	if masked {
 		var done func()
 		w, done = restoring(w)
+		if nativeMakesFiles(at.Path) {
+			keepURLs(w)
+		}
 		defer done()
 	}
 	// the model the body names, for its own proxy (Via) and the headers
@@ -451,16 +509,28 @@ func (s *Server) nativeAny(w http.ResponseWriter, r *http.Request, p provider.Pr
 		}
 	}
 	stampUA(ctx, p, req.Header)
+	if v := commandCodeSession(p, r.Header, body, "", ""); v != "" {
+		req.Header.Set(provider.CommandCodeSessionHeader, v)
+	}
 	if err := p.Sign(ctx, req, proto, body); err != nil {
 		fail(http.StatusBadGateway, err.Error())
 		return
 	}
 	res, err := p.Do(s.client, req)
+	if err == nil && proto == provider.Gemini {
+		// a relay's Gemini API that takes the key as a Bearer token alone
+		// (provider/gemini_relay.go, #9764)
+		res, err = provider.RetryGeminiBearer(p, req, res, func(q *http.Request) (*http.Response, error) { return p.Do(s.client, q) })
+	}
 	if err != nil {
-		fail(http.StatusBadGateway, fmt.Sprintf("%s didn't answer: %v", p.Name, err))
+		code, err := agentLeft(r, http.StatusBadGateway, fmt.Errorf("%s didn't answer: %v", p.Name, err))
+		fail(code, err.Error())
 		return
 	}
 	defer res.Body.Close()
+	if in, ok := r.Context().Value(nativeAnswerKey{}).(func(*http.Response)); ok {
+		in(res)
+	}
 	ct := res.Header.Get("Content-Type")
 	var sn *usageSniffer
 	if strings.Contains(ct, "json") || strings.HasPrefix(ct, "text/event-stream") {
@@ -495,6 +565,11 @@ func (s *Server) nativeAny(w http.ResponseWriter, r *http.Request, p provider.Pr
 	call.Status, call.Millis = res.StatusCode, time.Since(start).Milliseconds()
 	if res.StatusCode >= 400 {
 		call.Error = fmt.Sprintf("%s answered %d", p.Name, res.StatusCode)
+		if res.StatusCode == http.StatusUnauthorized && r.Context().Err() == nil {
+			s.restSuspendedSide(candidateOf(p, call.Model), res.StatusCode, call.Error)
+		}
+	} else {
+		servedSideKey(candidateOf(p, call.Model))
 	}
 	var u Usage
 	if sn != nil && res.StatusCode < 400 {
@@ -506,4 +581,40 @@ func (s *Server) nativeAny(w http.ResponseWriter, r *http.Request, p provider.Pr
 		ProviderKeyID: provider.KeyID(p.Key), ProviderKeyName: p.KeyName,
 		Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, CacheWrite1h: u.CacheWrite1h, Reasoning: u.Reasoning,
 		Millis: call.Millis, Status: call.Status, Session: sessionOf(r.Header)}, u)
+}
+
+// nativeAnswerKey holds, in a native request's context, a func(*http.Response)
+// the vendor's answer goes through as the vendor wrote it: before any of it
+// is read, and before the values masked in the request are put back.
+type nativeAnswerKey struct{}
+
+// madeFiles are the parts of a path that name an API making images or
+// videos: OpenAI's and those that follow it, Ark's contents/generations,
+// MiniMax's, and DashScope's under services/aigc, whose
+// multimodal-generation talks as well but writes a URL only for a picture.
+var madeFiles = map[string]bool{"images": true, "videos": true, "generations": true,
+	"image_generation": true, "video_generation": true,
+	"image-generation": true, "video-generation": true, "image-synthesis": true, "video-synthesis": true,
+	"text2image": true, "image2image": true, "image2video": true, "multimodal-generation": true}
+
+// nativeMakesFiles says path, one of a vendor's own API, makes images or
+// videos, so its answer says where the vendor keeps what it made
+// (keepURLs). In any other path's answer a URL can be a tool call's own
+// argument, and the values are put back in it.
+func nativeMakesFiles(path string) bool {
+	for seg := range strings.SplitSeq(path, "/") {
+		if madeFiles[seg] {
+			return true
+		}
+	}
+	return false
+}
+
+// refusing is fail for a refusal of magpie's own, made before the vendor
+// is asked (Call.refused).
+func refusing(call *Call, fail func(int, string)) func(int, string) {
+	return func(code int, msg string) {
+		call.refused = true
+		fail(code, msg)
+	}
 }

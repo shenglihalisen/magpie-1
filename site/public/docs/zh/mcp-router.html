@@ -153,7 +153,7 @@
     <h2 id="on"><a class="anchor" href="#on">打开</a></h2>
     <ol class="steps">
       <li><b>打开页面</b>进入 <span class="ui">资源库</span> → <span class="ui">MCP</span>。</li>
-      <li><b>打开开关</b>在服务器列表下方打开 <span class="ui">MCP 路由</span>。每个勾选了资源库服务器、且能通过 HTTP（Streamable HTTP）连接服务器的 Agent，会得到一个 <code>magpie</code> 条目，地址是 magpie 网关上的 <code>/mcp/magpie/hub/&lt;agent&gt;</code>，那些服务器原来的条目会从它的配置里移除。</li>
+      <li><b>打开开关</b>在 MCP 页的第一个子页 <span class="ui">MCP 路由</span> 里打开开关。每个勾选了资源库服务器、且能通过 HTTP（Streamable HTTP）连接服务器的 Agent，会得到一个 <code>magpie</code> 条目，地址是 magpie 网关上的 <code>/mcp/magpie/hub/&lt;agent&gt;</code>，那些服务器原来的条目会从它的配置里移除。</li>
       <li><b>重启 Agent</b>Agent 重新启动后才会读到改动。</li>
     </ol>
     <p>关闭后，每个服务器自己的条目会写回去，只移除 magpie 写入的那个 <code>magpie</code> 条目，MCP 路由启动的服务器也会全部停掉。命令行：</p>
@@ -171,7 +171,7 @@ magpie library mcp router off</pre>
       <li><b><code>find_tools</code></b>：按任务需要的关键词查找匹配的工具，最匹配的 5 个附带描述和参数，其后最多再列 15 个工具名。它自己的描述里列出了每个服务器和它的工具，模型知道有哪些可找。</li>
       <li><b><code>call_tool</code></b>：按名字运行一个工具，并传入参数。</li>
     </ul>
-    <p>自己会搜索 MCP 工具的 Agent 仍会拿到全部工具，由它自己的工具搜索把工具挡在每次请求之外：Claude Code、Claude Desktop、Codex、Pi、Droid 和 omp。工具不超过 10 个的 Agent，以及连接 <a href="#apps">其他应用</a> 地址的应用（magpie 无法知道是哪个应用），也拿到全部工具。连接这个地址的应用如果不会自己搜索工具，可以要求按需加载：在地址后面加上 <code>?tools=on-demand</code>，例如 <code>http://127.0.0.1:3425/mcp/magpie/hub?tools=on-demand</code>。</p>
+    <p>自己会搜索 MCP 工具的 Agent 仍会拿到全部工具，由它自己的工具搜索把工具挡在每次请求之外：Claude Code、Claude Desktop、Codex、Pi、Droid、omp 和 OpenCode 2。工具不超过 10 个的 Agent，以及连接 <a href="#apps">其他应用</a> 地址的应用（magpie 无法知道是哪个应用），也拿到全部工具。连接这个地址的应用如果不会自己搜索工具，可以要求按需加载：在地址后面加上 <code>?tools=on-demand</code>，例如 <code>http://127.0.0.1:3425/mcp/magpie/hub?tools=on-demand</code>。</p>
     <p>想让所有 Agent 都拿到全部工具，在 <span class="ui">资源库</span> → <span class="ui">MCP</span> 的 <span class="ui">MCP 路由</span> 下关闭 <span class="ui">按需加载工具</span>，然后重启 Agent。</p>
 
     <h2 id="apps"><a class="anchor" href="#apps">其他应用</a></h2>
@@ -182,7 +182,7 @@ magpie library mcp router off</pre>
     <p>另一台电脑上的应用，拿到的比 magpie 所在电脑上的应用少。经隧道或代理连进来的应用也算，Docker 里的 magpie 所在主机上的应用也算，因为它是从容器外面连进来的。</p>
     <ul>
       <li><b>在这里以程序运行的服务器</b>（<code>npx …</code>、<code>uvx …</code> 这类命令，或插件提供的工具）只给不限模型、账号和花费的网关密钥。限定了其中任何一项的密钥，只拿到资源库里的 URL 服务器。</li>
-      <li><b>以你的身份在这里操作的服务器</b>从不给：magpie 的图片、会话和设置服务器，以及另一个 magpie 的路由。带着网关密钥的话，magpie 的图片服务器照样给：它由 magpie 自己提供，不以你的身份运行，遵守密钥对模型、账号和花费的限制。</li>
+      <li><b>以你的身份在这里操作的服务器</b>从不给：magpie 的图片、会话、设置和信箱服务器，以及另一个 magpie 的路由。带着网关密钥的话，magpie 的图片服务器照样给：它由 magpie 自己提供，不以你的身份运行，遵守密钥对模型、账号和花费的限制。</li>
       <li><b>magpie 的图片、图片识别和联网搜索服务器</b>给任何网关密钥，有限制的密钥也给，由 magpie 自己在密钥的限制内提供。图片识别在这里只读网址的图片，不读这台电脑上的文件。</li>
       <li><b>Magpie Browser</b> 给任何网关密钥，但只能用同一个密钥连上的浏览器。</li>
       <li><b>Magpie Memory</b> 只给允许使用记忆的密钥（见 <a href="/docs/zh/remote#memory">其他电脑使用记忆</a>）。</li>

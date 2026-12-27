@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yetone/magpie/internal/proc"
 )
 
 // testTap is a tap in a folder of the test's, telling l, and a func that
@@ -94,6 +96,11 @@ func TestTapStreamsBeforeWhole(t *testing.T) {
 // A message the transcript has before its stream begins waits for it: a
 // stream is open, and its message_start comes after.
 func TestTapMessageWaitsForItsStream(t *testing.T) {
+	// long, as a loaded runner can stall the stream's writer past a short
+	// one (#7370); the message is told as soon as its stream begins
+	old := tapWait
+	tapWait = 10 * time.Second
+	t.Cleanup(func() { tapWait = old })
 	l := &lines{}
 	tp, write := testTap(t, l)
 	tr := newTranslator(l)
@@ -122,8 +129,11 @@ func TestTapMessageWaitsForItsStream(t *testing.T) {
 // whole, and its stream, come late, says nothing.
 func TestTapMessageWithoutStream(t *testing.T) {
 	old := tapWait
-	tapWait = 200 * time.Millisecond
 	t.Cleanup(func() { tapWait = old })
+	// a message told at once takes no time of its own, and a loaded
+	// runner can stall it past a short tapWait's half (#7370): a long
+	// one tells "at once" from "waited out"
+	tapWait = 10 * time.Second
 	l := &lines{}
 	tp, write := testTap(t, l)
 	tr := newTranslator(l)
@@ -134,6 +144,8 @@ func TestTapMessageWithoutStream(t *testing.T) {
 	if took := time.Since(start); took > tapWait/2 {
 		t.Fatalf("a message with no stream open waited %s", took)
 	}
+	// one that waits waits all of tapWait, however loaded: a short one
+	tapWait = 200 * time.Millisecond
 	write(`{"s":1,"open":true}`)
 	start = time.Now()
 	tr.row(whole("msg_1"))
@@ -178,6 +190,10 @@ func TestTapCutStreamStops(t *testing.T) {
 // A Claude Code that isn't Bun, or doesn't load the tap, writes nothing
 // to it: its messages are told whole, at once.
 func TestTapNotLoaded(t *testing.T) {
+	// long, as a loaded runner can stall a message told at once (#7370)
+	old := tapWait
+	tapWait = 10 * time.Second
+	t.Cleanup(func() { tapWait = old })
 	for _, first := range []string{"", `{"tap":"none"}`} {
 		l := &lines{}
 		tp, write := testTap(t, l)
@@ -222,7 +238,7 @@ func TestTapEnv(t *testing.T) {
 	defer tp.drop()
 	js := filepath.Join(tp.dir, "tap.js")
 	if runtime.GOOS == "windows" {
-		js = filepath.ToSlash(shortPath(js))
+		js = filepath.ToSlash(proc.ShortPath(js))
 	}
 	if want := []string{"BUN_OPTIONS=--smol --preload " + js, tapEnv + "=" + filepath.Join(tp.dir, "tap.jsonl")}; !slices.Equal(env, want) {
 		t.Fatalf("env %q, want %q", env, want)
@@ -236,12 +252,21 @@ func TestTapEnv(t *testing.T) {
 	if want := []string{"BUN_OPTIONS=--preload /mnt/c/tap.js", tapEnv + "=/mnt/c/tap.jsonl"}; !slices.Equal(env, want) {
 		t.Fatalf("WSL env %q, want %q", env, want)
 	}
-	// the bridge's guard file, where Claude Code reads it (#4804)
+	// the bridge's guard file, where Claude Code reads it (#4804), handed
+	// down under a neutral name so Claude Code's env has no MAGPIE_* var
 	t.Setenv(GuardEnv, filepath.Join(tmp, "guard.json"))
 	guarded, env := newTap(func(p string) string { return "/mnt/c/" + filepath.Base(p) })
 	defer guarded.drop()
-	if want := []string{"BUN_OPTIONS=--preload /mnt/c/tap.js", tapEnv + "=/mnt/c/tap.jsonl", GuardEnv + "=/mnt/c/guard.json"}; !slices.Equal(env, want) {
+	if want := []string{"BUN_OPTIONS=--preload /mnt/c/tap.js", tapEnv + "=/mnt/c/tap.jsonl", tapGuardEnv + "=/mnt/c/guard.json"}; !slices.Equal(env, want) {
 		t.Fatalf("guarded env %q, want %q", env, want)
+	}
+	if strings.Contains(strings.ToLower(tp.dir), "magpie") {
+		t.Fatalf("tap dir %q names magpie", tp.dir)
+	}
+	for _, kv := range env {
+		if strings.Contains(strings.ToLower(kv), "magpie") {
+			t.Fatalf("tap env %q names magpie", kv)
+		}
 	}
 	if runtime.GOOS != "windows" {
 		spaced := filepath.Join(tmp, "a b")

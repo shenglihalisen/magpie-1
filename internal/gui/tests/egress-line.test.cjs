@@ -13,13 +13,13 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
-const { provPrefsProviders, openProvPrefs, inEditor } = require("./reader.cjs");
+const { provPrefsProviders, openProvPrefs, inEditor, recordNavigationErrors } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const L = {
   en: { head: "Claude's way out to the internet is in China", why: "isn't on Anthropic's list of supported regions", held: "Claude requests are held until it changes", again: "Check again", name: "Hold requests outside supported regions", sub: "A lookup that fails holds nothing", off: "Off", on: "On" },
-  zh: { head: /Claude 的网络出口在中国(大陆)?/, why: "不在 Anthropic 支持的地区列表中", held: "Claude 请求会被暂停", again: "重新检测", name: "在不支持的地区时暂停请求", sub: "检测失败时不会暂停任何请求", off: "关闭", on: "开启" },
-  "zh-TW": { head: /Claude 的網路出口在中國(大陸)?/, why: "不在 Anthropic 支援的地區列表中", held: "Claude 請求會被暫停", again: "重新檢測", name: "在不支援的地區時暫停請求", sub: "檢測失敗時不會暫停任何請求", off: "關閉", on: "開啟" },
+  zh: { head: /Claude 的网络出口在中国(大陆)?/, why: "不在 Anthropic 支持的地区列表中", held: "暂停所有 Claude 请求", again: "重新检测", name: "在不支持的地区时暂停请求", sub: "无法检测出口时不暂停", off: "关闭", on: "开启" },
+  "zh-TW": { head: /Claude 的網路出口在中國(大陸)?/, why: "不在 Anthropic 支援的地區列表中", held: "暫停所有 Claude 請求", again: "重新檢測", name: "在不支援的地區時暫停請求", sub: "無法檢測出口時不暫停", off: "關閉", on: "開啟" },
   ja: { head: /Claude のネットワーク出口が中国(本土)?にあります/, why: "サポート対象地域の一覧にありません", held: "Claude のリクエストは保留されます", again: "再確認", name: "サポート対象外の地域ではリクエストを保留", sub: "確認に失敗したときは何も保留しません", off: "オフ", on: "オン" },
   de: { head: "Claudes Weg ins Internet führt über China", why: "steht nicht auf Anthropics Liste unterstützter Regionen", held: "werden zurückgehalten", again: "Erneut prüfen", name: "Anfragen außerhalb unterstützter Regionen zurückhalten", sub: "Eine fehlgeschlagene Prüfung hält nichts zurück", off: "Aus", on: "An" },
 };
@@ -71,7 +71,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000);
       const errors = [], saved = [], checks = [];
-      page.on("pageerror", (e) => { if (engine === "webkit" && /due to access control checks/.test(e.message)) return; errors.push(e.message); }); // a goto in WebKit can cut off a fetch (#1350)
+      recordNavigationErrors(page, engine, errors); // a goto in WebKit can cut off a fetch (#1350)
       const egress = { now: { state: "unsupported", loc: "CN", via: "direct" } };
       const settings = { lang, theme: "light", redact: true, claudeNoExtraUsage: true };
       await page.route("**/*", serve(lang, w, egress, settings, saved, checks));
@@ -134,7 +134,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     page.setDefaultTimeout(5000);
     page.setDefaultNavigationTimeout(60000);
     const errors = [];
-    page.on("pageerror", (e) => { if (engine === "webkit" && /due to access control checks/.test(e.message)) return; errors.push(e.message); }); // a goto in WebKit can cut off a fetch (#1350)
+    recordNavigationErrors(page, engine, errors); // a goto in WebKit can cut off a fetch (#1350)
     const egress = { now: { state: "unknown", loc: "XX", via: "direct" } };
     const settings = { lang: "en", theme: "light" };
     await page.route("**/*", serve("en", L.en, egress, settings, [], []));

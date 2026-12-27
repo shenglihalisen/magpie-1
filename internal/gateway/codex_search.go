@@ -187,12 +187,13 @@ func chatGPTSearchers(r *http.Request, model string) ([]provider.Provider, strin
 	}
 	all = append(all, p.AlsoOn()...)
 	var ready, later []provider.Provider
+	signedOut := provider.SignedOut() // revoked or refused its refresh (signed_out.go)
 	for _, o := range all {
 		c := candidate{p: o, model: bare, rest: o.ID}
 		if !accountAllowed(who, c) {
 			continue
 		}
-		if resting(c) || provider.SignInMarked(o.Account) {
+		if resting(c) || signedOut(o) {
 			later = append(later, o)
 			continue
 		}
@@ -235,7 +236,10 @@ func (s *Server) alphaSearchAsked(w http.ResponseWriter, r *http.Request, body [
 			who = "OpenAI (" + on.AccountShown(on.Account.User) + "): "
 		}
 		ctx := on.Via(r.Context())
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.url, bytes.NewReader(withModel(body, model)))
+		// the level Codex may name beside the search, within the calling
+		// key's (key_levels.go)
+		asked := s.namedWithinKeyLevels(r.Context(), body, on, model)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.url, bytes.NewReader(withModel(asked, model)))
 		if err != nil {
 			errs = append(errs, who+err.Error())
 			continue
@@ -245,6 +249,10 @@ func (s *Server) alphaSearchAsked(w http.ResponseWriter, r *http.Request, body [
 				req.Header[k] = vs
 			}
 		}
+		if on.Account != nil {
+			// the model searched on, as the body names it
+			provider.CodexTurnModelHeader(req.Header, req.URL.Path, model)
+		}
 		if on.Account == nil {
 			// a relay is asked as Codex asks it: its originator, and its
 			// User-Agent where the provider passes it on
@@ -252,6 +260,7 @@ func (s *Server) alphaSearchAsked(w http.ResponseWriter, r *http.Request, body [
 				req.Header.Set("originator", o)
 			}
 			req.Header.Set("User-Agent", userAgentFor(on, r.Header.Get("User-Agent")))
+			orcaAsTUI(req.Header)
 		}
 		req.Header.Set("Content-Type", "application/json")
 		// a nil body: the search is answered in JSON, not streamed
@@ -321,6 +330,7 @@ func (s *Server) alphaSearchHere(w http.ResponseWriter, r *http.Request, q alpha
 		return
 	}
 	ctx := withWebAccess(context.WithValue(r.Context(), searchForKey{}, &CallFor{Agent: callerOf(r).agent, Model: q.Model}), q.Settings.ExternalWebAccess)
+	ctx = withAdviseFor(ctx, r.Header)
 	var said []string
 	for _, query := range queries {
 		found, _, err := s.webSearch(ctx, query)

@@ -94,10 +94,12 @@ type Filter struct {
 	Zone      *time.Location
 	CallerKey string
 	RouteID   int64
-	Model     string // exact model selected in the ranking
-	Agent     string
-	Provider  string // a provider's id, as the ledger's rows have it
-	Purpose   string // PurposeOf's key; empty keeps every purpose
+	// Model, Agent and Provider each keep one, or any of several PickSep
+	// apart
+	Model    string // exact model selected in the ranking
+	Agent    string
+	Provider string // a provider's id, as the ledger's rows have it
+	Purpose  string // PurposeOf's key; empty keeps every purpose
 	// Account narrows to the calls a subscription account answered, by its
 	// name as Record.Account gives it (#557)
 	Account string
@@ -195,6 +197,26 @@ func sameGroupModel(recorded, filtered string) bool {
 		provider.CanonicalRef(recorded) == filtered
 }
 
+// PickSep parts the picks of a filter that keeps several of one kind
+// (Model, Agent, Provider: yapechan on Discord), as "a\nb": the Filter stays
+// a value that compares and keys a cache, and no id has a line break.
+const PickSep = "\n"
+
+// anyPicked is whether one of picks, PickSep apart, is the one keep wants:
+// read in place, as it runs for every record a filter passes over.
+func anyPicked(picks string, keep func(string) bool) bool {
+	for {
+		one, rest, more := strings.Cut(picks, PickSep)
+		if one != "" && keep(one) {
+			return true
+		}
+		if !more {
+			return false
+		}
+		picks = rest
+	}
+}
+
 func (f Filter) keepsRecord(r *Record, codexIdentity bool, subagent, parentAgent string) bool {
 	if f.Day != "" {
 		var day [len(time.DateOnly)]byte
@@ -208,13 +230,13 @@ func (f Filter) keepsRecord(r *Record, codexIdentity bool, subagent, parentAgent
 	if f.RouteID != 0 && r.RouteID != f.RouteID {
 		return false
 	}
-	if f.Model != "" && r.Model != f.Model && !sameGroupModel(r.Model, f.Model) {
+	if f.Model != "" && !anyPicked(f.Model, func(m string) bool { return strings.EqualFold(r.Model, m) || sameGroupModel(r.Model, m) }) {
 		return false
 	}
-	if f.Agent != "" && ReportedAs(r.Agent) != f.Agent {
+	if f.Agent != "" && !anyPicked(f.Agent, func(a string) bool { return ReportedAs(r.Agent) == a }) {
 		return false
 	}
-	if f.Provider != "" && r.Provider != f.Provider {
+	if f.Provider != "" && !anyPicked(f.Provider, func(p string) bool { return r.Provider == p }) {
 		return false
 	}
 	if f.Purpose != "" && PurposeOf(r.Kind) != f.Purpose {
@@ -447,7 +469,7 @@ func gatewayMatchesDetails(recs []Record, logs []sessions.Call) (map[int]bool, m
 		responsePairs[rowRef{gateway, record}] = rowRef{local, call}
 	}
 	matched := map[int]bool{}
-	for ref := range matchedBlocks([]*rowChunk{gateway}, []*rowChunk{local}, deduplicate, responsePairs, time.Time{}, false).all() {
+	for ref := range matchedBlocks([]*rowChunk{gateway}, []*rowChunk{local}, deduplicate, withMessagePairs([]*rowChunk{gateway}, []*rowChunk{local}, deduplicate, responsePairs), time.Time{}, false).all() {
 		matched[ref.Index] = true
 	}
 	for index := range duplicates {
@@ -497,8 +519,8 @@ func ledgerMatched(since, until time.Time, f Filter, recs []Record, logs []sessi
 		if !f.keepsRow(&row) {
 			return
 		}
-		if pr != nil && r.Input+r.Output > 0 {
-			row.Cost, row.Priced = r.CostAt(*pr), true
+		if r.pricedBy(pr) {
+			row.Cost, row.Priced = r.costBy(pr), true
 		}
 		row.Agent, row.Client = reportedAs(r.Agent)
 		if !r.IsRejected() {
@@ -903,18 +925,24 @@ func timeline(p Period, now, first time.Time) (since time.Time, bucket string, p
 	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	bucket, pts = "day", []Point{}
 	var n, hours int
-	// a rolling window ends now: an hour each of two days or less, else a
-	// day each from when it began (#2075)
+	// a rolling window ends now: clock hours (:00) through now's hour for two
+	// days or less, else calendar days from its first day (#2075). Call
+	// filtering still uses exact p.Since(now) = now-d.
 	if d := p.Last(); d > 0 {
 		since = now.Add(-d)
 		if d <= 48*time.Hour {
 			bucket = "hour"
-			for h := 0; h <= int(d.Hours()); h++ {
-				t := since.Add(time.Duration(h) * time.Hour)
+			floorHour := func(t time.Time) time.Time {
+				return t.Add(-time.Duration(t.Minute())*time.Minute - time.Duration(t.Second())*time.Second - time.Duration(t.Nanosecond()))
+			}
+			since = floorHour(since)
+			end := floorHour(now)
+			for t := since; !t.After(end); t = t.Add(time.Hour) {
 				pts = append(pts, Point{Label: hourLabel(t), Time: t})
 			}
 		} else {
-			n = int(d.Hours())/24 + 1
+			since = time.Date(since.Year(), since.Month(), since.Day(), 0, 0, 0, 0, since.Location())
+			n = calendarDays(since, day) + 1
 			for i := 0; i < n; i++ {
 				t := since.AddDate(0, 0, i)
 				pts = append(pts, Point{Label: t.Format("Jan 2"), Time: t})
@@ -1039,7 +1067,7 @@ func (t *Totals) addRow(r Row) {
 	switch {
 	case r.Priced:
 		t.Cost += r.Cost
-	case r.Input+r.Output > 0:
+	case r.billable():
 		t.Unpriced++
 	}
 }
@@ -1200,7 +1228,12 @@ func (f Filter) Without(d string) Filter {
 	case "model":
 		f.Model = ""
 	case "modelAt":
-		f.Model, f.Provider = "", ""
+		// A "Model · provider" pick sets both provider and model; a filter on
+		// provider alone (or model alone) still narrows this breakdown so
+		// filtering by one provider doesn't list every other provider beside it.
+		if f.Provider != "" && f.Model != "" {
+			f.Model, f.Provider = "", ""
+		}
 	case "callerKey":
 		f.CallerKey = ""
 	}
@@ -1219,7 +1252,7 @@ func (r *Row) key(by string) string {
 	case "agent":
 		return r.Agent
 	case "modelAt":
-		return ModelAtKey(r.Provider, r.Model)
+		return ModelAtKey(r.Provider, strings.ToLower(r.Model))
 	case "callerKey":
 		if r.CallerKeyID == "" {
 			return NoCallerKey
@@ -1231,7 +1264,7 @@ func (r *Row) key(by string) string {
 		}
 		return r.Computer
 	}
-	return r.Model
+	return strings.ToLower(r.Model)
 }
 
 // keyer is Row.key for many rows, made once for each provider and model:
@@ -1251,14 +1284,14 @@ func (m keyer) key(r *Row, by string) string {
 	if by != "modelAt" && by != "model" {
 		return r.key(by)
 	}
-	model := r.Model
-	if m.public != nil {
-		var ok bool
-		model, ok = m.models[r.Model]
-		if !ok {
-			model = m.public(r.Model)
-			m.models[r.Model] = model
+	model, ok := m.models[r.Model]
+	if !ok {
+		model = r.Model
+		if m.public != nil {
+			model = m.public(model)
 		}
+		model = strings.ToLower(model)
+		m.models[r.Model] = model
 	}
 	if by == "model" {
 		return model
@@ -1354,7 +1387,7 @@ func (p *Part) add(r Row) {
 		if n, w := r.Decode(); w > 0 {
 			p.DecodeMs += w
 			p.DecodeOut += n
-			p.speeds = p.speeds.plus(speedHist{{rateBin(n, w), 1}})
+			p.speeds.inc(rateBin(n, w), 1)
 		}
 	}
 }
@@ -1370,7 +1403,7 @@ func (p *Part) plus(d *Totals) {
 	p.DecodeMs += d.DecodeMs
 	p.DecodeOut += d.DecodeOut
 	if d.Rates != nil {
-		p.speeds = p.speeds.plus(d.Rates.Speed)
+		p.speeds.add(d.Rates.Speed) // its own: settle lets go of it
 	}
 	p.UpBytes += d.UpBytes
 	p.DownBytes += d.DownBytes

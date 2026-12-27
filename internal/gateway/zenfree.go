@@ -33,14 +33,16 @@ import (
 //     Code's Read, Edit, Glob and Grep) is offered under the lowercase name,
 //     and the model's calls of it go back to the client under the client's
 //     own;
-//   - every other tool of the client's (Claude Code's Bash, Agent,
+//   - every other tool of the client's (Claude Code's Agent,
 //     ScheduleWakeup) is offered under a name made from a hash of its own
 //     (zenWireName), in the tool list, the calls so far and tool_choice,
 //     and the model's calls of it go back under the client's name; a call
 //     the model makes by the client's own name goes back as it came;
 //   - each description of the client's goes with its spaces no-break
 //     (zenSpaced); its parameters go as they came;
-//   - a missing core tool (Claude Code's Bash is not shell) is offered as
+//   - a compatible Bash tool stands in for shell, with its parameters and
+//     calls translated both ways by zenShellTool;
+//   - a missing core tool is offered as
 //     a stub that says never to call it, with OpenCode's own parameters.
 //     On Chat each tool says strict false, as OpenCode's do. tool_choice
 //     is left as the client sent it. A call of a stub is never handed on:
@@ -51,7 +53,8 @@ import (
 //     prompt (zenPrompt): its harness prompt, the model it runs, its Code
 //     Mode catalog, skills, the date and its environment block, for the
 //     folder the agent says it works in (the home folder when it says
-//     none), unless the prompt is OpenCode's already;
+//     none; an agent on another computer's own folder and system,
+//     provider.OpenCodePlace), unless the prompt is OpenCode's already;
 //   - on Chat, the body goes with max_completion_tokens, OpenCode's
 //     output limit when the client named none, and its members in
 //     OpenCode's order (openCodeChatBody).
@@ -63,6 +66,7 @@ import (
 type zenTools struct {
 	back  map[string]string // name offered under → the client's name
 	stubs map[string]bool   // names offered as stubs
+	shell *zenShellTool
 }
 
 // zenStubNote is the reply to a turn that called nothing but a stub.
@@ -89,6 +93,21 @@ func zenFreeTools(r *Request) *zenTools {
 				tools[i].Name = need
 			}
 			continue
+		}
+		if need == "shell" {
+			for j, t := range tools {
+				if stand := zenShellStand(t); stand != nil {
+					z.shell, z.back[need] = stand, t.Name
+					tools[j].Name = need
+					tools[j].Schema = json.RawMessage(provider.OpenCodeToolSchemas[need])
+					tools[j].Strict = false
+					i = j
+					break
+				}
+			}
+			if i >= 0 {
+				continue
+			}
 		}
 		tools = append(tools, Tool{Name: need, Description: provider.OpenCodeStub, Schema: json.RawMessage(provider.OpenCodeToolSchemas[need])})
 		z.stubs[need] = true
@@ -133,6 +152,9 @@ func zenFreeTools(r *Request) *zenTools {
 			}
 			if named {
 				parts[j].Name = hide(p.Name)
+				if p.Kind == ToolCall && z.shell != nil && p.Name == z.shell.name {
+					parts[j].Args = z.shell.upstream(p.Args)
+				}
 			}
 			if len(p.Loads) > 0 {
 				loads := make([]string, len(p.Loads))
@@ -183,9 +205,10 @@ func zenSpaced(s string) string {
 // (provider.OpenCodePrompt) in front of r's system prompt, for the folder
 // the agent says it works in (the home folder when it says none), as
 // OpenCode opens every request with it, and a user's instructions after
-// it. A request whose system prompt is OpenCode's already (OpenCode's own,
-// through magpie) is left as it came.
-func zenPrompt(r *Request, p provider.Provider, model string) {
+// it. A request from another computer (elsewhere) is always told its own
+// folder and system (provider.OpenCodePlace). A request whose system prompt
+// is OpenCode's already (OpenCode's own, through magpie) is left as it came.
+func zenPrompt(r *Request, p provider.Provider, model string, elsewhere bool) {
 	if provider.OpenCodeHasPrompt(r.System) {
 		return
 	}
@@ -199,7 +222,12 @@ func zenPrompt(r *Request, p provider.Provider, model string) {
 			}
 		}
 	}
-	prompt := p.OpenCodePrompt(model, openCodeDir(workDir(r)), time.Now())
+	var prompt string
+	if elsewhere {
+		prompt = p.OpenCodePromptAt(model, workPlaceElsewhere(r), time.Now())
+	} else {
+		prompt = p.OpenCodePrompt(model, openCodeDir(workDir(r)), time.Now())
+	}
 	if r.System == "" {
 		r.System = prompt
 	} else {
@@ -224,25 +252,41 @@ func openCodeDir(dir string) string {
 // names, and no call of a stub. One is made for each reply.
 type zenReply struct {
 	z        *zenTools
-	dropping bool // the open tool call is a stub's
-	stubbed  bool // a stub was called
-	calls    int  // calls handed on
-	said     bool // text handed on
+	dropping bool   // the open tool call is a stub's
+	stubbed  bool   // a stub was called
+	calls    int    // calls handed on
+	said     bool   // text handed on
+	shell    *Event // the open call awaiting its complete Bash parameters
+	args     strings.Builder
 }
 
 func (f *zenReply) see(ev Event, emit func(Event)) {
+	// Text and reasoning can arrive between fragments of the open call.
+	switch ev.Kind {
+	case KStart, KToolStart, KStop, KError:
+		f.releaseShell(emit)
+	}
 	switch ev.Kind {
 	case KToolStart:
 		if f.dropping = f.z.stubs[ev.Name]; f.dropping {
 			f.stubbed = true
 			return
 		}
+		standIn := ev.Name == "shell" && f.z.shell != nil
 		if own, ok := f.z.back[ev.Name]; ok {
 			ev.Name = own
 		}
 		f.calls++
+		if standIn {
+			f.shell = &ev
+			return
+		}
 	case KToolArgs:
 		if f.dropping {
+			return
+		}
+		if f.shell != nil {
+			f.args.WriteString(ev.Text)
 			return
 		}
 	case KText:
@@ -262,9 +306,19 @@ func (f *zenReply) see(ev Event, emit func(Event)) {
 	emit(ev)
 }
 
+func (f *zenReply) releaseShell(emit func(Event)) {
+	if f.shell != nil {
+		emit(*f.shell)
+		emit(Event{Kind: KToolArgs, Text: f.z.shell.downstream(f.args.String())})
+		f.args.Reset()
+		f.shell = nil
+	}
+}
+
 // end is the reply ending: one that called nothing but a stub, and said
 // nothing, says so.
 func (f *zenReply) end(emit func(Event)) {
+	f.releaseShell(emit)
 	if f.stubbed && f.calls == 0 && !f.said {
 		emit(Event{Kind: KText, Text: zenStubNote})
 		f.said = true
@@ -277,6 +331,42 @@ func zenSee(f *zenReply, emit func(Event)) func(Event) {
 		return emit
 	}
 	return func(ev Event) { f.see(ev, emit) }
+}
+
+// textCallAliases maps the client's original tool names (renamed by
+// zenFreeTools, e.g. bash -> shell or a custom tool -> zenWireName) back
+// to the names offered in request.Tools, so a text-written call that uses
+// the client's name from the system prompt (#9967) is still parsed and
+// mapped through zenReply into a real tool call.
+func (f *zenReply) textCallAliases(names map[string]bool) map[string]string {
+	if f == nil || f.z == nil || len(f.z.back) == 0 {
+		return nil
+	}
+	var aliases map[string]string
+	add := func(alias, offered string) {
+		if alias == "" || names[alias] {
+			return
+		}
+		if aliases == nil {
+			aliases = map[string]string{}
+		}
+		if _, exists := aliases[alias]; !exists {
+			aliases[alias] = offered
+		}
+	}
+	for offered, own := range f.z.back {
+		if !names[offered] {
+			continue
+		}
+		add(own, offered)
+		if low := strings.ToLower(own); low != own {
+			add(low, offered)
+		}
+	}
+	if f.z.shell != nil && names["shell"] {
+		add("bash", "shell")
+	}
+	return aliases
 }
 
 // zenRound is ask with each round's reply turned back into the client's,

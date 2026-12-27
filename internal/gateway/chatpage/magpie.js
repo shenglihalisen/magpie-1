@@ -73,9 +73,13 @@
   // The sidebar's head ("magpie chat") is 20px text in a 22px line that
   // clips what overflows it, so the g and p lost their descenders (Kevin8,
   // Chrome on Windows). A 28px line holds the font's whole height, and it
-  // stays centred where it was in its 48px row.
+  // stays centred where it was in its 48px row, with magpie's bird icon
+  // tinted in the head's own colour before the name (Kevin8 on Discord).
   var head = document.createElement("style");
-  head.textContent = ".appName-ac14ac{line-height:28px}";
+  head.textContent = [
+    ".appName-ac14ac{line-height:28px}",
+    '.appName-ac14ac::before{content:"";display:inline-block;vertical-align:-3px;width:20px;height:20px;margin-right:6px;background:currentColor;-webkit-mask:url("favicon.svg") center/contain no-repeat;mask:url("favicon.svg") center/contain no-repeat}',
+  ].join("\n");
   document.head.appendChild(head);
 
   // An image a model draws comes as a markdown image at magpie's image
@@ -85,21 +89,22 @@
   // link says so.
   var FILES = "/mcp/magpie/image/files/";
   var WORDS = {
-    en: { gone: "Images are kept for an hour; this one has expired.", draw: "To draw images, pick a model in magpie: Settings › Models › Images" },
-    zh: { gone: "图片只保留一小时，这张已过期。", draw: "要生成图片，请在 magpie 的 设置 › 模型 › 图像 中选择模型" },
-    "zh-TW": { gone: "圖片只保留一小時，這張已過期。", draw: "要生成圖片，請在 magpie 的 設定 › 模型 › 影像 中選擇模型" },
-    ja: { gone: "画像は 1 時間だけ保存されます。この画像は期限切れです。", draw: "画像を生成するには、magpie の 設定 › モデル › 画像 でモデルを選んでください" },
-    de: { gone: "Bilder werden eine Stunde lang aufbewahrt; dieses ist abgelaufen.", draw: "Zum Erzeugen von Bildern ein Modell in magpie wählen: Einstellungen › Modelle › Bilder" },
+    en: { gone: "Images are kept for an hour; this one has expired.", draw: "To draw images, pick a model in magpie: Settings › Models › Images", group: "Routing group" },
+    zh: { gone: "图片只保留一小时，这张已过期。", draw: "要生成图片，请在 magpie 的 设置 › 模型 › 图像 中选择模型", group: "路由组" },
+    "zh-TW": { gone: "圖片只保留一小時，這張已過期。", draw: "要生成圖片，請在 magpie 的 設定 › 模型 › 影像 中選擇模型", group: "路由組" },
+    ja: { gone: "画像は 1 時間だけ保存されます。この画像は期限切れです。", draw: "画像を生成するには、magpie の 設定 › モデル › 画像 でモデルを選んでください", group: "ルーティンググループ" },
+    de: { gone: "Bilder werden eine Stunde lang aufbewahrt; dieses ist abgelaufen.", draw: "Zum Erzeugen von Bildern ein Modell in magpie wählen: Einstellungen › Modelle › Bilder", group: "Weiterleitungsgruppe" },
+    ko: { gone: "이미지는 1시간만 보관돼요. 이 이미지는 만료됐어요.", draw: "이미지를 생성하려면 magpie의 설정 › 모델 › 이미지에서 모델을 선택해 주세요", group: "라우팅 그룹" },
   };
   // The page speaks zh-CN or en-US (its <html lang>): its Chinese is in
   // Traditional characters where the browser is, and its English is
-  // the browser's Japanese or German, which the page doesn't have.
+  // the browser's Japanese, German or Korean, which the page doesn't have.
   function words() {
     var page = (document.documentElement.lang || "").toLowerCase();
     var nav = (navigator.language || "en").toLowerCase();
     if (page.indexOf("zh") === 0) return /^zh-(tw|hk|mo|hant)/.test(nav) ? WORDS["zh-TW"] : WORDS.zh;
     if (page === "" && nav.indexOf("zh") === 0) return /^zh-(tw|hk|mo|hant)/.test(nav) ? WORDS["zh-TW"] : WORDS.zh;
-    return WORDS[nav.slice(0, 2) === "ja" || nav.slice(0, 2) === "de" ? nav.slice(0, 2) : "en"];
+    return WORDS[/^(ja|de|ko)/.test(nav) ? nav.slice(0, 2) : "en"];
   }
   var shot = document.createElement("style");
   shot.textContent = [
@@ -161,18 +166,67 @@
   }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["href"] });
   shows(document);
 
+  // A reply says which model wrote it (toastiety on Discord: "how do I
+  // know what model it's using?"): chatpage.go's chatByTo leaves a
+  // .magpie-by with the model's id at the end of the reply's actions, and
+  // its name is written here, the picker's name for it once the list is
+  // read, else the id (a model no longer listed). One that shares its name
+  // with another model says its provider too.
+  var models = Object.create(null);
+  // A Remote magpie's model is by a provider there, via the Remote: the
+  // menu says both. The button and the reply say the one there alone,
+  // unless another model of the name is by one called the same.
+  function ofIt(m) { return m.group ? words().group : m.by || ""; }
+  function byOf(m) { return m.via && !m.alone ? m.via + " \u203a " + ofIt(m) : ofIt(m); }
+  function nameOf(id) {
+    var m = models[id];
+    if (!m) return id;
+    var by = m.shared && byOf(m);
+    return m.name + (by ? " \u00b7 " + by : "");
+  }
+  var by = document.createElement("style");
+  by.textContent = ".magpie-by{font-size:12px;line-height:20px;color:var(--dsw-alias-label-tertiary,#8e8e93);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:320px;cursor:default}";
+  document.head.appendChild(by);
+  function label(s) {
+    var id = s.getAttribute("data-model") || "";
+    var text = nameOf(id);
+    if (s.textContent !== text) s.textContent = text;
+  }
+  function labels(root) {
+    if (root.classList && root.classList.contains("magpie-by")) label(root);
+    var all = root.querySelectorAll ? root.querySelectorAll(".magpie-by") : [];
+    for (var i = 0; i < all.length; i++) label(all[i]);
+  }
+  new MutationObserver(function (records) {
+    for (var i = 0; i < records.length; i++) {
+      var r = records[i];
+      if (r.type === "attributes") { label(r.target); continue; }
+      for (var j = 0; j < r.addedNodes.length; j++) if (r.addedNodes[j].nodeType === 1) labels(r.addedNodes[j]);
+    }
+  }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-model"] });
+
   var css = [
-    "#magpie-model{position:fixed;top:12px;right:64px;z-index:2147483000;font:13px/1.2 system-ui,-apple-system,sans-serif;color-scheme:inherit}",
+    // 20px line-height on the button and menu spans so descenders (g, p, q, y)
+    // in custom routing group names aren't clipped by overflow:hidden on
+    // Windows Segoe UI / Microsoft YaHei (Kevin8 on Discord).
+    "#magpie-model{position:fixed;top:12px;right:64px;z-index:2147483000;font:13px/20px system-ui,-apple-system,sans-serif;color-scheme:inherit}",
     "#magpie-model button{all:unset;box-sizing:border-box;cursor:pointer}",
     "#magpie-model .mm-btn{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border-radius:8px;max-width:260px;color:#3a3a3c;color:light-dark(#3a3a3c,#e5e5ea);background:transparent;transition:background-color .15s ease}",
-    "#magpie-model .mm-btn span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+    "#magpie-model .mm-btn span{line-height:20px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+    "#magpie-model .mm-btn .mm-by{flex:none;max-width:110px}",
     "#magpie-model .mm-btn svg{flex:none;opacity:.6}",
     "@media (hover:hover) and (pointer:fine){#magpie-model .mm-btn:hover{background:rgba(127,127,127,.12)}}",
     "#magpie-model .mm-btn:active{transform:scale(.97)}",
-    "#magpie-model .mm-menu{position:absolute;top:36px;right:0;min-width:220px;max-width:min(360px,calc(100vw - 24px));max-height:min(420px,calc(100vh - 72px));overflow:auto;padding:4px;border-radius:10px;background:#fff;background:light-dark(#fff,#2c2c2e);box-shadow:0 0 0 .5px rgba(0,0,0,.12),0 8px 28px rgba(0,0,0,.16);transform-origin:top right;opacity:0;transform:scale(.95);transition:opacity .15s cubic-bezier(.23,1,.32,1),transform .15s cubic-bezier(.23,1,.32,1);pointer-events:none}",
+    "#magpie-model .mm-menu{position:absolute;top:36px;right:0;min-width:220px;max-width:min(420px,calc(100vw - 68px));max-height:min(420px,calc(100vh - 72px));overflow:auto;padding:4px;border-radius:10px;background:#fff;background:light-dark(#fff,#2c2c2e);box-shadow:0 0 0 .5px rgba(0,0,0,.12),0 8px 28px rgba(0,0,0,.16);transform-origin:top right;opacity:0;transform:scale(.95);transition:opacity .15s cubic-bezier(.23,1,.32,1),transform .15s cubic-bezier(.23,1,.32,1);pointer-events:none}",
     "#magpie-model.open .mm-menu{opacity:1;transform:none;pointer-events:auto;transition-duration:.2s}",
-    "#magpie-model .mm-item{display:flex;align-items:center;gap:8px;width:100%;padding:7px 10px;border-radius:6px;color:#1c1c1e;color:light-dark(#1c1c1e,#f2f2f7)}",
-    "#magpie-model .mm-item span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+    "#magpie-model .mm-item{display:flex;align-items:center;gap:8px;width:100%;padding:5px 10px;border-radius:6px;color:#1c1c1e;color:light-dark(#1c1c1e,#f2f2f7)}",
+    "#magpie-model .mm-item span{flex:1;line-height:20px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+    "#magpie-model .mm-item .mm-by{flex:none;max-width:45%}",
+    // a long Remote's name gives way before its provider's
+    "#magpie-model .mm-by.mm-far{display:inline-flex}",
+    "#magpie-model .mm-far i{all:unset;white-space:pre;overflow:hidden;text-overflow:ellipsis;flex:none;max-width:calc(100% - 2em)}",
+    "#magpie-model .mm-far .mm-via{flex:0 1 auto;min-width:2em;max-width:none}",
+    "#magpie-model .mm-by{font-size:12px;color:#8e8e93;color:light-dark(#6e6e73,#98989d)}",
     "#magpie-model .mm-item:hover,#magpie-model .mm-item:focus-visible{background:rgba(127,127,127,.14)}",
     "#magpie-model .mm-item .mm-on{visibility:hidden}",
     "#magpie-model .mm-item[aria-checked=true] .mm-on{visibility:visible}",
@@ -191,8 +245,34 @@
     return e;
   }
 
+  // far writes who serves m in e, the Remote it is behind first when all
+  // of it is said.
+  function far(e, m, all) {
+    var via = all && m.via;
+    e.classList.toggle("mm-far", !!via);
+    e.textContent = via ? "" : ofIt(m);
+    if (!via) return;
+    var a = el("i", "mm-via"), b = el("i");
+    a.textContent = m.via;
+    b.textContent = " \u203a " + ofIt(m);
+    e.append(a, b);
+  }
+
   function mount(list) {
     if (!list.data || !list.data.length || document.getElementById("magpie-model")) return;
+    var named = Object.create(null);
+    list.data.forEach(function (m) {
+      var name = m.display_name || m.id, key = name.toLowerCase();
+      models[m.id] = { name: name, by: m.by, via: m.via, group: m.group };
+      (named[key] = named[key] || []).push(models[m.id]);
+    });
+    Object.keys(named).forEach(function (k) {
+      named[k].forEach(function (m) {
+        m.shared = named[k].length > 1;
+        m.alone = !named[k].some(function (o) { return o !== m && ofIt(o).toLowerCase() === ofIt(m).toLowerCase(); });
+      });
+    });
+    labels(document.body);
     var current = list.data.some(function (m) { return m.id === picked; }) ? picked : list["default"];
     var style = el("style");
     style.textContent = css;
@@ -203,22 +283,20 @@
     btn.setAttribute("aria-haspopup", "menu");
     btn.setAttribute("aria-expanded", "false");
     var name = el("span");
+    var by = el("span", "mm-by");
     btn.appendChild(name);
     btn.insertAdjacentHTML("beforeend", chevron);
     var menu = el("div", "mm-menu");
     menu.setAttribute("role", "menu");
-    var shown = function (id) {
-      var m = list.data.filter(function (x) { return x.id === id; })[0];
-      return (m && (m.display_name || m.id)) || id;
-    };
     list.data.forEach(function (m) {
       var it = el("button", "mm-item");
       it.setAttribute("role", "menuitemradio");
       it.dataset.id = m.id;
       it.title = m.id;
       var s = el("span");
-      s.textContent = m.display_name || m.id;
+      s.textContent = models[m.id].name;
       it.appendChild(s);
+      if (m.group || m.by) it.appendChild(el("span", "mm-by"));
       it.insertAdjacentHTML("beforeend", check);
       it.addEventListener("click", function () {
         current = m.id;
@@ -230,17 +308,25 @@
       });
       menu.appendChild(it);
     });
+    // the menu says every model's provider; the button only where the name
+    // alone could be another model's
     function draw() {
-      name.textContent = shown(current);
+      var m = models[current] || { name: current };
+      name.textContent = m.name;
+      if (m.shared) far(by, m, !m.alone); else by.textContent = "";
+      if (by.textContent) name.after(by); else by.remove();
       btn.title = current;
       menu.querySelectorAll(".mm-item").forEach(function (it) {
         it.setAttribute("aria-checked", String(it.dataset.id === current));
+        var of = it.querySelector(".mm-by");
+        if (of) far(of, models[it.dataset.id], true);
       });
     }
     function toggle(open) {
       box.classList.toggle("open", open);
       btn.setAttribute("aria-expanded", String(open));
       if (open) {
+        draw(); // in the language the page is in now
         if (note) note.textContent = words().draw;
         var on = menu.querySelector('[aria-checked="true"]');
         if (on) { on.scrollIntoView({ block: "nearest" }); on.focus(); }

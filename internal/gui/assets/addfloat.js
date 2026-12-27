@@ -1,27 +1,27 @@
-// addToolsFloat: the add sheet's tools (search, Custom provider, Import…)
-// scrolled out of sight show in the title bar's empty right, as Library's,
-// Plugins' and Settings' tools do beside the sidebar (app.css
-// .add-tools.afloat); scrolled back they are in their row again. The group
-// itself is pinned, never a copy, so there is one search, its words and
-// focus kept. A narrow window has no room in its bar: the sheet's head is
-// held at the top of the page while the sheet is under it, as Settings'
-// is (app.css). Each change fades in; a fade only, so reduced motion keeps it.
-// app.js renderAdd imports this as the sheet first opens.
-window.addToolsFloat = function (drawn) {
-  const v = $("#view-providers"), g = v.querySelector("#addSheet:not([hidden]) .add-tools");
-  if (!g) return;
-  const head = g.parentElement, sheet = head.parentElement, top = v.getBoundingClientRect().top;
-  const side = document.body.classList.contains("side-nav");
-  const h = head.getBoundingClientRect();
-  const up = side && !v.hidden && h.bottom <= top + 2;
-  head.classList.toggle("stuck", !side && h.top - sheet.getBoundingClientRect().top > 6.5);
-  if (up === g.classList.contains("afloat")) return;
-  g.classList.toggle("afloat", up);
-  self.sideTools?.();
-  if (!drawn) g.animate([{ opacity: 0 }, { opacity: 1 }], { duration: up ? 180 : 140, easing: "cubic-bezier(.23, 1, .32, 1)" });
+// addToolsFloat: the Providers page's heads stay pinned at the top of
+// #view-providers on every width (app.css): the list's (#pvHead: the
+// search, Select, Hide accounts, Add provider; chen on Discord) and the
+// add sheet's (Back to added, the single search, Custom provider,
+// Import…), so none of them scrolls away. Once something scrolls under
+// one, .stuck fades in its frosted backdrop. app.js renderProviders
+// imports this as the page first draws.
+window.addToolsFloat = function () {
+  const v = $("#view-providers");
+  for (const head of v.querySelectorAll("#pvHead, #addSheet > .row-head")) {
+    // where the head stands in the flow: under the last thing drawn before
+    // it, else at the top of its box (the view's own scrolls)
+    let p = head.previousElementSibling;
+    while (p && !p.getClientRects().length) p = p.previousElementSibling;
+    const box = head.parentElement, at = p ? p.getBoundingClientRect().bottom + parseFloat(getComputedStyle(p).marginBottom)
+      : box.getBoundingClientRect().top + box.clientTop + parseFloat(getComputedStyle(box).paddingTop) - (box === v ? v.scrollTop : 0);
+    head.classList.toggle("stuck", !v.hidden && !head.closest("[hidden]") && head.getBoundingClientRect().top - at > 2);
+  }
 };
 $("#view-providers").addEventListener("scroll", () => addToolsFloat(), { passive: true });
 addEventListener("resize", () => addToolsFloat());
+// its height (--head-h) is where the Select bar holds and the room a row
+// brought into view stops under
+headRoom.observe($("#pvHead"));
 
 // wholeHint: the add sheet's search never cuts its hint off (WJaunita45604
 // on X: 输入框里面的提示的字显示不全); app.js calls it as the sheet draws
@@ -37,6 +37,12 @@ window.wholeHint = function (q, short) {
   // sizes the box and picks; --hint-s keeps the short hint room on a
   // phone-wide row
   let due = 0;
+  // the sheet is drawn again at each step of a sign-in: a new box starts at
+  // the size last measured, or a frame later its row wrapped and pushed the
+  // tiles down
+  const size = (at) => { for (const k in at) q.style.setProperty(k, at[k]); };
+  const seen = (window.wholeHint.at ||= {});
+  size(seen[long]);
   const fit = new ResizeObserver(() => {
     if (!q.isConnected) return fit.disconnect();
     due ||= requestAnimationFrame(() => {
@@ -45,10 +51,28 @@ window.wholeHint = function (q, short) {
       c.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
       const wide = (s) => Math.ceil(c.measureText(s).width + parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight) + parseFloat(cs.borderLeftWidth) * 2) + 2;
       const w = wide(long);
-      q.style.setProperty("--hint-w", w + "px");
-      q.style.setProperty("--hint-s", wide(short) + "px");
+      size(seen[long] = { "--hint-w": w + "px", "--hint-s": wide(short) + "px" });
       pick(w);
     });
   });
   fit.observe(q);
+};
+
+// signInSeen: a sign-in started in the Providers add sheet is drawn under
+// the last tile of its section, where a press of one seemed to do nothing:
+// the press takes the reader there when it is cut off, with room around it
+// for what the sign-in asks next. go: scrollOnPurpose of that press, e
+window.signInSeen = async function (e, go, id, o) {
+  const was = signing, p = startSignIn(id, false, undefined, o), v = $("#view-providers");
+  if (!go) return;
+  const box = () => $("#addSheet .signing"), cut = () => box() && cutOff(box(), v);
+  const take = () => { if (cut()) box().scrollIntoView({ block: "center" }); arrived(v); };
+  // one that asks something first is drawn once its script is in
+  if (signing === was) await p;
+  take();
+  // a plugin's field comes after its first line: again when that cut it off
+  // and the reader hasn't moved since
+  const at = v.scrollTop;
+  await p;
+  if (v.scrollTop === at && cut() && scrollOnPurpose(e)) take();
 };

@@ -51,10 +51,12 @@ type QuotaAlert struct {
 
 // alertMark is what was said of one window or balance: when, and for a
 // window the reset it was said before, which is how a new run of the window
-// is told from the same one read again.
+// is told from the same one read again. For an account told of as signed
+// out, Usable is since when it has read usable again (signInSettles).
 type alertMark struct {
-	At    time.Time  `json:"at"`
-	Until *time.Time `json:"until,omitempty"`
+	At     time.Time  `json:"at"`
+	Until  *time.Time `json:"until,omitempty"`
+	Usable *time.Time `json:"usable,omitempty"`
 }
 
 // alertSameRun is how far apart two readings of a window's reset may be and
@@ -296,6 +298,11 @@ func checkAlerts(path string, qs []SubscriptionQuota, pct int, bal float64, lead
 // windows move slowly.
 const quotaAlertEvery = 5 * time.Minute
 
+// quotaAlertsOn is whether s has an alert set that goes by the allowances.
+func quotaAlertsOn(s settings.Settings) bool {
+	return s.UsageAlert > 0 || s.BalanceAlert > 0 || s.ResetReminder > 0 || QuotaGroupAlerts()
+}
+
 // WatchQuotas reads every allowance and balance while an alert is set, and
 // hands send each one due, until ctx ends. wake, when it gets a value,
 // has it look at once (an alert just turned on).
@@ -309,9 +316,11 @@ func WatchQuotas(ctx context.Context, wake <-chan struct{}, send func(QuotaAlert
 		case <-t.C:
 		case <-wake:
 		}
-		if s := settings.Load(); s.UsageAlert > 0 || s.BalanceAlert > 0 || s.ResetReminder > 0 || QuotaGroupAlerts() {
+		if s := settings.Load(); quotaAlertsOn(s) {
 			cx, cancel := context.WithTimeout(ctx, time.Minute)
-			qs := Quotas(cx)
+			// what the menu bar or the background refresh read in this
+			// while stands (quota_clock.go)
+			qs := Quotas(ReadEvery(cx, quotaAlertEvery))
 			cancel()
 			lead := time.Duration(s.ResetReminder) * time.Hour
 			for _, a := range checkAlerts(quotaAlertPath(), qs, s.UsageAlert, s.BalanceAlert, lead, time.Now()) {

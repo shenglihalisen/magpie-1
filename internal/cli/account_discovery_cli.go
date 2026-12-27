@@ -1,15 +1,14 @@
 package cli
 
 import (
-	"fmt"
-
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 // accountsDiscoveryCmd is `magpie accounts discovery [on|off]` (#1535):
 // whether magpie reads the agents' own sign-ins (their credential files,
-// the Keychain) and serves them as subscriptions; Settings → Privacy's
+// the Keychain) and serves them as subscriptions; Settings → Privacy & Security's
 // Subscription accounts. With no argument it says which is in effect.
 func accountsDiscoveryCmd(args []string) error {
 	if len(args) > 1 || len(args) == 1 && args[0] != "on" && args[0] != "off" {

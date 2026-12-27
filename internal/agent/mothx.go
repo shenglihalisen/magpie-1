@@ -76,7 +76,7 @@ func mothxIn(at place) *Agent {
 	}
 	// the file as it was before magpie's first write, put back byte for
 	// byte by Disconnect where it leaves it saying the same
-	before := beforeMagpie{at.key("mothx.before.absent"), []string{path}}
+	before := beforeMagpie{at, at.key("mothx.before.absent"), []string{path}}
 	return atomic(&Agent{
 		ID: "mothx", Name: "MothX", Icon: "mothx", Bin: "mothx", Dir: dir, Path: path, Spelled: prefixed,
 		// the command and the package were vibecoding before (its npm
@@ -184,7 +184,7 @@ func mothxDir(at place) string {
 func mothxBlockKept(path string, value func() any) func() any {
 	return theirsKept(path, "providers."+magpieID, func() any {
 		v := protocolKept(path, "providers."+magpieID, "api", mothxServed, value)()
-		if _, set := edit.GetJSON(path, "providers."+magpieID+".thinkingFormat"); set {
+		if edit.HasJSON(path, "providers."+magpieID+".thinkingFormat") {
 			if m, ok := v.(map[string]any); ok {
 				delete(m, "thinkingFormat")
 			}

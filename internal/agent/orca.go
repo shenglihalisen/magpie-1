@@ -3,13 +3,16 @@ package agent
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 
+	"github.com/yetone/magpie/internal/agentplug"
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // Orca (orca.dev, github.com/stablyai/orca, read at v1.4.290) is a
@@ -210,10 +213,11 @@ func orca(home, cfg string) *Agent {
 	a = &Agent{
 		ID: "orca", Name: "Orca", Icon: "orca", UA: []string{"orca_desktop"},
 		Dir: dir, Runs: installed, OffTakes: offTakes,
-		// its data folder or its app; never `orca` on PATH or ~/.orca
-		// alone, which GNOME's screen reader of that name has
+		// its app, or its data folder where an uninstall cannot be told
+		// from it; on Windows its executable is what says it is installed
+		// (#9712), never the data folder an uninstall leaves behind
 		detect: func() bool {
-			return isDir(dir) && !macAppRemoved("orca") || a.HasApp()
+			return a.HasApp() || isDir(dir) && orcaOS != "windows" && !macAppRemoved("orca")
 		},
 		Notice: func() string {
 			if !on() {
@@ -288,7 +292,47 @@ func orca(home, cfg string) *Agent {
 			Options: func(map[string]string) []Option {
 				return []Option{{Value: magpieID, Label: "magpie", Icon: "magpie", Note: orcaNote}}
 			},
-		}},
+		}, orcaCodexAsTUIField},
 	}
 	return a
+}
+
+// orcaCodexAsTUIField is the switch, under Advanced in Orca's Settings,
+// that has the gateway send the Codex Orca runs upstream under the Codex
+// TUI's name (settings.OrcaCodexAsTUI, gateway orcaAsTUI): Orca's Codex
+// names itself orca_desktop in its originator and User-Agent (ALL on
+// Discord). It is magpie's own setting, read on each request, so Live,
+// and the user's (Own): Disconnect leaves it and a profile doesn't carry
+// it. Off by default; `magpie orca codex_as_tui true` sets it too.
+var orcaCodexAsTUIField = Field{
+	Key: "codex_as_tui", Label: "send Codex requests as Codex TUI", Quiet: true, Live: true, Own: true,
+	Setting: &agentplug.Setting{
+		Key: "codex_as_tui", Type: "toggle", Default: false, Advanced: true,
+		Label: "Send Codex requests as Codex TUI",
+		Labels: map[string]string{
+			"zh":    "以 Codex TUI 身份发送 Codex 请求",
+			"zh-TW": "以 Codex TUI 身分傳送 Codex 請求",
+			"ja":    "Codex のリクエストを Codex TUI として送信",
+			"de":    "Codex-Anfragen als Codex TUI senden",
+			"ko":    "Codex request를 Codex TUI로 보내기",
+		},
+	},
+	Get: func() string {
+		if provider.OrcaCodexAsTUI() {
+			return "true"
+		}
+		return ""
+	},
+	Set: func(v string) error {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true", "on":
+			return provider.SetOrcaCodexAsTUI(true)
+		case "false", "off", "":
+			return provider.SetOrcaCodexAsTUI(false)
+		}
+		return fmt.Errorf("send Codex requests as Codex TUI: true or false, not %q", v)
+	},
+	Options: func(map[string]string) []Option {
+		return []Option{{Value: "true", Label: "on"}, {Value: "false", Label: "off"}}
+	},
 }

@@ -48,6 +48,9 @@ type Plan struct {
 	Memory *MemoryPlan `json:"memory,omitempty"`
 	// SignIns is how many sign-ins change here, when they sync.
 	SignIns int `json:"signIns,omitempty"`
+	// SignInsStay are the subscriptions whose sign-ins stay on another
+	// computer and aren't signed in here.
+	SignInsStay []string `json:"signInsStay,omitempty"`
 	// PluginsGone are the plugins removed here because another computer
 	// removed them.
 	PluginsGone []string `json:"pluginsGone,omitempty"`
@@ -117,6 +120,9 @@ func PreviewWith(ctx context.Context, c Config) (Plan, error) {
 	if c.Azure() {
 		c.Password = azureToken(c.Password)
 	}
+	if c, err = c.fromGoogleSignIn(false); err != nil {
+		return p, err
+	}
 	err = locked(func() error {
 		if old, ok := Load(); ok {
 			if c.Password == "" && c.URL == old.URL && c.User == old.User && c.Endpoint == old.Endpoint {
@@ -157,7 +163,7 @@ func preview(ctx context.Context, c Config, st state) (Plan, error) {
 }
 
 // previewed fills pv from what syncOnce decided.
-func previewed(pv *Plan, c Config, local, remote, merged backup.Bundle, bringIn, here, there, goneThere []string, prevSignIns map[string]string) error {
+func previewed(pv *Plan, c Config, local, remote, merged backup.Bundle, bringIn, here, there, goneThere []string, prevSignIns map[string]string, keptSignIns []string) error {
 	// the provider settings kept here are neither brought nor taken up
 	kept := withLib(withSettings(nil, c.ProviderSettingsHere), c.libOff())
 	local, remote, merged = withoutOwn(local, kept), withoutOwn(remote, kept), withoutOwn(merged, kept)
@@ -194,9 +200,15 @@ func previewed(pv *Plan, c Config, local, remote, merged backup.Bundle, bringIn,
 		}
 	}
 	if c.SignIns {
-		theirs, _ := remote.SignIns.Except(c.SignInsExcept) // the server's left out here: not put in
+		out, err := c.signInsOut()
+		if err != nil {
+			return err
+		}
+		theirs, _ := remote.SignIns.Except(out) // the server's left out here: not put in
+		theirs = theirs.LetGo(letGo(keptSignIns, local.SignIns))
 		_, plan, _ := provider.MergeSignIns(local.SignIns, theirs, prevSignIns)
 		pv.SignIns = plan.Count()
+		pv.SignInsStay = slices.Clone(plan.Stay)
 	}
 	return nil
 }
@@ -244,7 +256,7 @@ func itemsOf(b backup.Bundle, p string) map[string]item {
 	switch p {
 	case "providers":
 		flatten(out, "provider", syncedProviders(b.Providers))
-		flatten(out, "group", b.Groups)
+		flatten(out, "group", syncedGroups(b.Groups))
 		if b.Searches != nil {
 			flatten(out, "search", *b.Searches)
 		}
@@ -256,6 +268,10 @@ func itemsOf(b backup.Bundle, p string) map[string]item {
 		}
 		if len(b.Order) > 0 || len(b.GroupOrder) > 0 {
 			flatten(out, "order", map[string]any{"providers": b.Order, "groups": b.GroupOrder})
+		}
+		if b.AutoGroups != nil && !b.AutoGroups.Zero() { // one item, named as the groups are, not by its fields
+			j, _ := json.Marshal(*b.AutoGroups)
+			out["autoGroups\x00"] = item{Kind: "autoGroups", Name: "auto/*", Raw: string(j)}
 		}
 	case "settings":
 		var s settings.Settings
@@ -346,7 +362,7 @@ func itemsOf(b backup.Bundle, p string) map[string]item {
 }
 
 // agentNames are the agents whose own settings go, as their makers name them.
-var agentNames = map[string]string{"claude": "Claude Code", "codex": "Codex", "pi": "Pi"}
+var agentNames = map[string]string{"claude": "Claude Code", "codex": "Codex", "pi": "Pi", "omp": "omp"}
 
 // filesDigest is a digest of a plugin's carried files, "" for none: a
 // change to one of them is a change to the plugin.
@@ -473,7 +489,7 @@ func UndoSync(force bool) ([]string, error) {
 				if _, err := bringAgents(kept.Agents, ownNow); err != nil {
 					return fmt.Errorf("bringing back the %s: %w", p, err)
 				}
-			} else if err := bring(kept, p, ownNow); err != nil {
+			} else if err := bringBack(kept, p, ownNow); err != nil {
 				return fmt.Errorf("bringing back the %s: %w", p, err)
 			}
 			back = append(back, p)

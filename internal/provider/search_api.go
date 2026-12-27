@@ -3,8 +3,8 @@ package provider
 // Search APIs answer a model's web search when no provider can (#419):
 // Tavily, Brave Search, Exa, Firecrawl, You.com, DeepSeek, Ollama,
 // Volcengine's Doubao Search, Tencent Cloud's Yuanbao Search, TinyFish,
-// Jina, a SearXNG of the user's. They are kept in providers.json beside
-// the providers, their keys with theirs.
+// Jina, Context.dev, Keenable, a SearXNG of the user's. They are kept in
+// providers.json beside the providers, their keys with theirs.
 
 import (
 	"crypto/sha256"
@@ -34,6 +34,12 @@ type SearchAPI struct {
 	// asks the first until it is refused, then the next (SlouchyQuill on
 	// Discord). Either way a key refused lately is asked last.
 	Pick string `json:"pick,omitempty"`
+	// Depth is Tavily's search depth mode (#10799): "" is basic (the
+	// default), SearchDepthAuto sends auto_parameters: true without
+	// search_depth so Tavily picks depth, topic and time range per query,
+	// and advanced/fast/ultra-fast send that search_depth. Empty for
+	// other vendors.
+	Depth string `json:"depth,omitempty"`
 	// URL is where it is: a SearXNG's own, or another address for one of
 	// the others (a Firecrawl run by the user); empty is the vendor's.
 	URL string `json:"url,omitempty"`
@@ -53,6 +59,15 @@ type SearchAPI struct {
 const (
 	SearchPickTurns = ""      // in turn, each search the next key
 	SearchPickOrder = "order" // the first until it is refused
+)
+
+// How Tavily searches (SearchAPI.Depth, #10799).
+const (
+	SearchDepthBasic     = ""           // search_depth: "basic" (default)
+	SearchDepthAuto      = "auto"       // auto_parameters: true, no search_depth
+	SearchDepthAdvanced  = "advanced"   // search_depth: "advanced"
+	SearchDepthFast      = "fast"       // search_depth: "fast"
+	SearchDepthUltraFast = "ultra-fast" // search_depth: "ultra-fast"
 )
 
 // SearchVendor is a search API magpie can ask.
@@ -116,6 +131,17 @@ var SearchVendors = []SearchVendor{
 	{ID: "tinyfish", Name: "TinyFish", Base: "https://api.search.tinyfish.ai", KeysURL: "https://agent.tinyfish.ai/api-keys", Paths: []string{"/"}},
 	// Jina Reader's s.jina.ai search (s.jinaai.cn in China, jina-ai/reader#1237)
 	{ID: "jina", Name: "Jina", Base: "https://s.jina.ai", KeysURL: "https://jina.ai/api-dashboard/key-manager", Paths: []string{"/"}},
+	// Context.dev's Web Search (docs.context.dev/api-reference/web-scraping/
+	// search, #9260): POST /v1/web/search, a key from its dashboard as
+	// Bearer (1,000 free credits a month, a credit for each 10 results),
+	// or none: a search with no key is rate limited and never billed
+	// (docs.context.dev/keyless)
+	{ID: "contextdev", Name: "Context.dev", Base: "https://api.context.dev", KeysURL: "https://www.context.dev/dashboard/api-keys", KeyOptional: true, Paths: []string{"/v1/web/search"}},
+	// Keenable's Search API (docs.keenable.ai/api-reference/search, xMopf7RF
+	// on X): POST /v1/search with a key from its console in X-API-Key (a
+	// free key has 100,000 requests a month), or none: /v1/search/public,
+	// limited by address and never billed
+	{ID: "keenable", Name: "Keenable", Base: "https://api.keenable.ai", KeysURL: "https://app.keenable.ai/console/api-keys", KeyOptional: true, Paths: []string{"/v1/search", "/v1/search/public"}},
 	{ID: "searxng", Name: "SearXNG", KeyOptional: true, Paths: []string{"/search"}},
 }
 
@@ -262,12 +288,39 @@ func MaskSearchKey(k string) string {
 	return Mask(k)
 }
 
-// Name is the vendor's name.
+// Name is the vendor's name. A plugin's API that no plugin on gives now
+// (switched off, removed or withdrawn, as the Antigravity plugin's) is
+// named for its plugin, its id's part before the colon: the whole id
+// ("antigravity:antigravity") said the one name twice (Guanran928 on X).
 func (a SearchAPI) Name() string {
 	if v, ok := SearchVendorOf(a.Vendor); ok {
 		return v.Name
 	}
+	if short, _, ok := strings.Cut(a.Vendor, ":"); ok && short != "" {
+		return short
+	}
 	return a.Vendor
+}
+
+// SearchPluginGone says a plugin's search API (an id "short:id") has no
+// plugin that is on to give it: its plugin is switched off, removed or
+// withdrawn, so nothing asks it. A plugins list that can't be read says
+// not gone: unknown, never gone.
+func SearchPluginGone(id string) bool {
+	short, _, ok := strings.Cut(id, ":")
+	if !ok {
+		return false
+	}
+	l, err := plugin.LoadNow()
+	if err != nil {
+		return false
+	}
+	for _, e := range l.Plugins {
+		if !e.Off && plugin.SearchShort(e.Spec) == short {
+			return false
+		}
+	}
+	return true
 }
 
 // Base is the address it is asked at, without a slash at its end, nor
@@ -303,6 +356,10 @@ func (a SearchAPI) Ready() bool {
 	return known && (a.Base() != "" || (v.Plugin != "" && !v.NeedURL)) && (a.Key != "" || v.KeyOptional || v.Auth != "")
 }
 
+// Problem says what keeps a saved search API from being asked (no key, no
+// address), or nil.
+func (a SearchAPI) Problem() error { return a.check() }
+
 // check says what is wrong with a search API the user gives.
 func (a SearchAPI) check() error {
 	v, ok := SearchVendorOf(a.Vendor)
@@ -327,6 +384,16 @@ func (a SearchAPI) check() error {
 	if a.Pick != SearchPickTurns && a.Pick != SearchPickOrder {
 		return fmt.Errorf("%s: pick %q is not turns or order", a.Name(), a.Pick)
 	}
+	if a.Depth != SearchDepthBasic {
+		if a.Vendor != "tavily" {
+			return fmt.Errorf("%s does not take a search depth", a.Name())
+		}
+		switch a.Depth {
+		case SearchDepthAuto, SearchDepthAdvanced, SearchDepthFast, SearchDepthUltraFast:
+		default:
+			return fmt.Errorf("%s: depth %q is not basic, auto, advanced, fast or ultra-fast", a.Name(), a.Depth)
+		}
+	}
 	if a.Vendor == "searxng" && a.URL == "" {
 		return fmt.Errorf("SearXNG needs its address, as url=https://…")
 	}
@@ -342,7 +409,7 @@ func (a SearchAPI) check() error {
 // SearchAPIs are the search APIs that can be asked, in the order they are
 // tried: ready, and not switched off.
 func SearchAPIs() []SearchAPI {
-	return slices.DeleteFunc(slices.Clone(load().Searches), func(a SearchAPI) bool { return !a.Ready() || a.Off })
+	return slices.DeleteFunc(slices.Clone(storedFile().Searches), func(a SearchAPI) bool { return !a.Ready() || a.Off })
 }
 
 // SearchAPIsSet counts the search APIs that can be asked; a
@@ -365,13 +432,15 @@ func SearchAPIsSet() (int, error) {
 func StoredSearchAPIs() []SearchAPI { return load().Searches }
 
 // SetSearchAPI adds a search API, last, or changes the one of its vendor
-// where it is; a change with no key keeps the key it has, and one with no
-// Pick the pick it has ("turns" puts the default back). One switched off
-// stays off, and one marked mix stays mixed.
+// where it is; a change with no key keeps the key it has, one with no
+// Pick the pick it has ("turns" puts the default back), and one with no
+// Depth the depth it has ("basic" puts Tavily's default back). One
+// switched off stays off, and one marked mix stays mixed.
 func SetSearchAPI(a SearchAPI) error {
 	a.Vendor = strings.ToLower(strings.TrimSpace(a.Vendor))
 	a.Key, a.URL = strings.Join(a.Keys(), ","), strings.TrimSpace(a.URL)
 	pick := strings.ToLower(strings.TrimSpace(a.Pick))
+	depth := strings.ToLower(strings.TrimSpace(a.Depth))
 	f, err := read()
 	if err != nil {
 		return err
@@ -392,6 +461,14 @@ func SetSearchAPI(a SearchAPI) error {
 		a.Pick = f.Searches[i].Pick
 	default:
 		a.Pick = pick
+	}
+	switch {
+	case depth == "basic" && a.Vendor == "tavily":
+		a.Depth = SearchDepthBasic
+	case depth == "" && i >= 0:
+		a.Depth = f.Searches[i].Depth
+	default:
+		a.Depth = depth
 	}
 	if err := a.check(); err != nil {
 		return err
@@ -658,7 +735,7 @@ func ArrangeSearchKeys(vendor string, refs []string) error {
 
 // SearchKeyOf is the vendor's key that ref names, on or off.
 func SearchKeyOf(vendor, ref string) (string, error) {
-	for _, a := range load().Searches {
+	for _, a := range storedFile().Searches {
 		if a.Vendor != vendor {
 			continue
 		}

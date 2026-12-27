@@ -47,7 +47,7 @@ func TestWarmClaudeAsksClaudeCodeOnce(t *testing.T) {
 	got := string(b)
 	for _, want := range []string{"[-p]", "[--model][haiku]", "[--tools][]", "[--setting-sources][]", "[--no-session-persistence]",
 		`[--settings][{"disableDeepLinkRegistration":"disable",`,
-		"dir:/saved/account\n", "base:\n", "stdin:hi", "magpie-claude-"} {
+		"dir:/saved/account\n", "base:\n", "stdin:hi", bridgeTempPrefix} {
 		if !strings.Contains(got, want) {
 			t.Errorf("run lacks %q:\n%s", want, got)
 		}
@@ -221,6 +221,51 @@ func TestClaudeUsageSendsItsRequest(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(log); !strings.Contains(string(b), "traffic:1\n") {
 		t.Errorf("/usage run dropped the user's CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:\n%s", b)
+	}
+}
+
+// A /usage read of the account Claude Code is signed in to runs with an
+// empty config directory of its own and the sign-in read from the default
+// place: Claude Code's -p /usage otherwise reads every session transcript
+// of the last seven days under the config directory's projects/ (30s of
+// CPU on a test Mac) for a section magpie never reads. A directory the
+// user set, and a saved account's, are kept.
+func TestClaudeUsageReadsNoTranscripts(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "log")
+	script := "#!/bin/sh\n" +
+		"{ echo \"dir:$CLAUDE_CONFIG_DIR\"; echo \"store:${CLAUDE_SECURESTORAGE_CONFIG_DIR+set}:$CLAUDE_SECURESTORAGE_CONFIG_DIR\"; " +
+		"[ -n \"$CLAUDE_CONFIG_DIR\" ] && echo \"entries:$(ls -A \"$CLAUDE_CONFIG_DIR\" | wc -l | tr -d ' ')\"; } > " + log + "\n" +
+		"echo '{\"type\":\"result\",\"is_error\":false,\"result\":\"Current session: 13% used\"}'\n"
+	fakeWarmClaude(t, "", 0)
+	testenv.Program(t, filepath.Join(dir, "claude"), script)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	read := func(configDir string) string {
+		t.Helper()
+		if got, err := claudeUsage(context.Background(), configDir); err != nil || got != "Current session: 13% used" {
+			t.Fatalf("usage %q %v", got, err)
+		}
+		b, _ := os.ReadFile(log)
+		return string(b)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "")
+	os.Unsetenv("CLAUDE_CONFIG_DIR")
+	os.Unsetenv("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+	got := read("")
+	cfg, _, _ := strings.Cut(strings.TrimPrefix(got, "dir:"), "\n")
+	if !strings.HasPrefix(got, "dir:/") || !strings.Contains(got, "store:set:\n") || !strings.Contains(got, "entries:0\n") {
+		t.Fatalf("/usage read the user's own config directory:\n%s", got)
+	}
+	if _, err := os.Stat(cfg); !os.IsNotExist(err) {
+		t.Errorf("the read's config directory %s outlived it: %v", cfg, err)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", "/the/users/own")
+	if got := read(""); !strings.Contains(got, "dir:/the/users/own\n") || !strings.Contains(got, "store::\n") {
+		t.Errorf("a directory the user set was not kept:\n%s", got)
+	}
+	if got := read("/saved/account"); !strings.Contains(got, "dir:/saved/account\n") || !strings.Contains(got, "store::\n") {
+		t.Errorf("a saved account's directory was not kept:\n%s", got)
 	}
 }
 

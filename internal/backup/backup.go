@@ -32,12 +32,15 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/labels"
 	"github.com/yetone/magpie/internal/library"
 	"github.com/yetone/magpie/internal/memory"
 	"github.com/yetone/magpie/internal/plugin"
@@ -96,11 +99,21 @@ type Bundle struct {
 	// GroupOrder is the order the user put the routing groups in (#779),
 	// by id; none from a magpie before it, or when never arranged.
 	GroupOrder []string `json:"groupOrder,omitempty"`
+	// AutoGroups are the user's choices about the groups magpie finds
+	// (provider.AutoGroupChoices): off, of one provider too, the
+	// providers kept out. Nil from a magpie before them, which leaves the
+	// choices where it is put back as they are.
+	AutoGroups *provider.AutoGroupChoices `json:"autoGroups,omitempty"`
 	// Plugins are the OpenCode plugins and middlewares added from npm or
 	// git (provider.Carried), installed where the backup is put back:
 	// the providers they serve come with them. Their sign-ins don't, as a
 	// subscription's don't. Nil from a magpie before them.
 	Plugins *[]plugin.Entry `json:"plugins,omitempty"`
+	// PluginsLeft names the plugins added from a folder or a file on the
+	// computer an exported file was made on, which aren't in it
+	// (WithPluginsLeft). None in a sync's or an automatic backup's, and
+	// from a magpie before it, which says nothing of them.
+	PluginsLeft []string `json:"pluginsLeft,omitempty"`
 	// Proxies are the proxies kept by name, which providers, accounts and
 	// Settings name as "@id". They travel with the providers, passwords
 	// only when the providers' keys do; nil from a magpie before them.
@@ -123,7 +136,8 @@ type Bundle struct {
 	// what is there. Nil when left out, and from a magpie before it.
 	Usage *Usage `json:"usage,omitempty"`
 	// AgentFiles are the agents' own settings (Claude Code's
-	// settings.json, Codex's config.toml, Pi's settings.json), key by key,
+	// settings.json, Codex's config.toml, Pi's settings.json, omp's
+	// config.yml), key by key,
 	// with magpie's own keys, the Library's and every secret left out
 	// (library.CollectAgentFiles): only when the user asked for them
 	// (WithAgentFiles). Nil otherwise, and from a magpie before them.
@@ -133,11 +147,86 @@ type Bundle struct {
 // Usage is the usage history a backup carries, so a restore on a new
 // computer has it (JasonLeeForOnly on Discord): usage.jsonl's lines,
 // gzipped (usage.LogBackup), and the quota cards' history as
-// provider.QuotaHistoryData keeps it, gzipped too.
+// provider.QuotaHistoryData keeps it, gzipped too, with the labels put on
+// sessions.
 type Usage struct {
 	Calls  int    `json:"calls"`            // how many lines Log has
 	Log    []byte `json:"log,omitempty"`    // gzipped usage.jsonl
 	Quotas []byte `json:"quotas,omitempty"` // gzipped quota-history.json
+	Labels []byte `json:"labels,omitempty"` // gzipped session-labels.json
+}
+
+// WithPluginsLeft names in b the plugins a file leaves out: those added
+// from a folder or a file on this computer.
+func WithPluginsLeft(b *Bundle) { b.PluginsLeft = provider.LocalPluginNames() }
+
+// NewPlugins is the plugins a restore of b would install here, by spec:
+// a package's name, a git repository's address. An import and magpie
+// restore show them before anything is put in.
+func (b Bundle) NewPlugins() []string {
+	if b.Plugins == nil {
+		return nil
+	}
+	var out []string
+	for _, e := range provider.PluginsNotHere(*b.Plugins) {
+		out = append(out, shownSpec(e.Spec))
+	}
+	return out
+}
+
+// shownSpec is a plugin's spec as a list shows it, on one line and
+// reading as what is installed: one with anything but plain letters,
+// digits and marks (a space, a quote, a letter of another script) is
+// quoted, with what isn't plain written out. No two specs are shown alike.
+func shownSpec(spec string) string {
+	if strings.ContainsFunc(spec, func(r rune) bool { return r <= ' ' || r > '~' || r == '"' || r == '\\' }) {
+		return strconv.QuoteToASCII(spec)
+	}
+	return spec
+}
+
+// ShownNames is names (a plugin's folder's or file's) as a list shows
+// them: one with a character that has no look of its own is quoted, with
+// that character written out.
+func ShownNames(names []string) []string {
+	var out []string
+	for _, n := range names {
+		if strings.ContainsFunc(n, func(r rune) bool { return !unicode.IsPrint(r) }) {
+			n = strconv.Quote(n)
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+// oneLine is s on one line, without the characters that have no look of
+// their own.
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(strings.Map(func(r rune) rune {
+		switch {
+		case unicode.IsSpace(r):
+			return ' '
+		case !unicode.IsPrint(r):
+			return -1
+		}
+		return r
+	}, s)), " ")
+}
+
+// pluginsNotInFile is PluginsLeft without those added here from a folder
+// or a file too, as on the computer the file was made on.
+func (b Bundle) pluginsNotInFile() []string {
+	if len(b.PluginsLeft) == 0 {
+		return nil
+	}
+	here := provider.LocalPluginNames()
+	var out []string
+	for _, n := range b.PluginsLeft {
+		if !slices.Contains(here, n) {
+			out = append(out, n)
+		}
+	}
+	return ShownNames(out)
 }
 
 // WithUsage puts this computer's usage history in b. A log that can't be
@@ -148,17 +237,45 @@ func WithUsage(b *Bundle) error {
 		return err
 	}
 	u := &Usage{Calls: n, Log: lines}
-	if q := provider.QuotaHistoryData(); len(q) > 0 {
-		var z bytes.Buffer
-		w, _ := gzip.NewWriterLevel(&z, gzip.BestCompression)
-		w.Write(q)
-		if err := w.Close(); err != nil {
-			return err
-		}
-		u.Quotas = z.Bytes()
+	if u.Quotas, err = zipped(provider.QuotaHistoryData()); err != nil {
+		return err
+	}
+	// labels that can't be read are said, never left out as none
+	ls, err := labels.Data()
+	if err != nil {
+		return err
+	}
+	if u.Labels, err = zipped(ls); err != nil {
+		return err
 	}
 	b.Usage = u
 	return nil
+}
+
+// zipped is b gzipped, nil for none.
+func zipped(b []byte) ([]byte, error) {
+	if len(b) == 0 {
+		return nil, nil
+	}
+	var z bytes.Buffer
+	w, _ := gzip.NewWriterLevel(&z, gzip.BestCompression)
+	w.Write(b)
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	return z.Bytes(), nil
+}
+
+// unzipped is what zipped was given.
+func unzipped(b []byte) ([]byte, error) {
+	if len(b) == 0 {
+		return nil, nil
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	return io.ReadAll(zr)
 }
 
 // restoreUsage merges u into this computer's usage history, and says how
@@ -168,16 +285,21 @@ func restoreUsage(u *Usage) (int, error) {
 	if err != nil {
 		return n, err
 	}
-	if len(u.Quotas) > 0 {
-		zr, err := gzip.NewReader(bytes.NewReader(u.Quotas))
-		if err != nil {
-			return n, err
-		}
-		q, err := io.ReadAll(zr)
-		if err != nil {
-			return n, err
-		}
+	q, err := unzipped(u.Quotas)
+	if err != nil {
+		return n, err
+	}
+	if len(q) > 0 {
 		if err := provider.MergeQuotaHistory(q, time.Now()); err != nil {
+			return n, err
+		}
+	}
+	ls, err := unzipped(u.Labels)
+	if err != nil {
+		return n, err
+	}
+	if len(ls) > 0 {
+		if err := labels.Merge(ls); err != nil {
 			return n, err
 		}
 	}
@@ -280,6 +402,11 @@ func Collect(keys bool, app string) (Bundle, error) {
 	if b.GroupOrder, err = provider.StoredGroupOrder(); err != nil {
 		return b, err
 	}
+	auto, err := provider.StoredAutoGroupChoices()
+	if err != nil {
+		return b, err
+	}
+	b.AutoGroups = &auto
 	if keys {
 		access.MigrateLegacyLANKeyBestEffort()
 		if _, err := os.Stat(access.Path()); err == nil {
@@ -364,6 +491,7 @@ func Collect(keys bool, app string) (Bundle, error) {
 			s.TelegramToken, s.TelegramChat, s.DiscordWebhook = "", "", ""
 			s.PushoverToken, s.PushoverUser = "", ""
 			s.DingTalkWebhook, s.DingTalkSecret, s.ServerChanKey = "", "", ""
+			s.NtfyServer, s.NtfyTopic, s.NtfyToken = "", "", ""
 		}
 		b.Settings = &s
 	}
@@ -374,7 +502,13 @@ func Collect(keys bool, app string) (Bundle, error) {
 	if len(ps) > 0 {
 		b.Profiles = ps
 	}
-	if snap := profile.Fields(); len(snap) > 0 {
+	// an agent whose look hasn't answered stops it too: unknown, not
+	// missing from the backup's agents
+	snap, err := profile.FieldsKnown()
+	if err != nil {
+		return b, fmt.Errorf("agents: %w", err)
+	}
+	if len(snap) > 0 {
 		b.Agents = snap
 	}
 	if b.Library, err = library.Collect(); err != nil {
@@ -395,7 +529,7 @@ func Collect(keys bool, app string) (Bundle, error) {
 func Secret(name string) bool { return provider.SecretHeader(name) }
 
 func withoutKeys(p provider.Provider) provider.Provider {
-	p.Key, p.KeyName, p.Keys, p.KeyProtocol, p.KeyWeight, p.KeyPlan = "", "", nil, "", 0, ""
+	p.Key, p.KeyName, p.Keys, p.KeyProtocol, p.KeyWeight, p.KeyWeightTenths, p.KeyPlan = "", "", nil, "", 0, 0, ""
 	p.BalanceToken, p.KeyBalanceAuth, p.KeyAccessKeys = "", nil, nil
 	p.AccessKeyID, p.SecretAccessKey, p.SessionToken = "", "", ""
 	if len(p.Headers) > 0 {
@@ -410,11 +544,16 @@ func withoutKeys(p provider.Provider) provider.Provider {
 	return p
 }
 
-// sealVersion is the envelope's version for b: 2 for a Library that
-// leaves its skills or servers out (library.Bundle.Without), which a
-// magpie before it would read as every one of them removed, so it is
-// told to update instead; 1, as before, for every other.
+// sealVersion is the envelope's version for b: 3 for sign-ins moved into
+// it (provider.SignIns.Moved), which a magpie before it would leave out
+// unread while the computer that made the file has let them go; 2 for a
+// Library that leaves its skills or servers out (library.Bundle.Without),
+// which a magpie before it would read as every one of them removed. Each
+// is told to update instead. 1, as before, for every other.
 func sealVersion(b Bundle) int {
+	if b.SignIns != nil && len(b.SignIns.Moved) > 0 {
+		return maxSealVersion
+	}
 	if b.Library != nil && len(b.Library.Without) > 0 {
 		return 2
 	}
@@ -433,6 +572,9 @@ func LibraryOff(skills, mcp *bool) []string {
 	}
 	return off
 }
+
+// maxSealVersion is the newest envelope this magpie writes and reads.
+const maxSealVersion = 3
 
 // Seal encrypts the bundle under the passphrase.
 func Seal(b Bundle, pass string) ([]byte, error) {
@@ -476,7 +618,7 @@ func Open(data []byte, pass string) (Bundle, error) {
 	if e.Format != format {
 		return Bundle{}, ErrNotBackup
 	}
-	if e.Version < 1 || e.Version > 2 || e.KDF != "pbkdf2-sha256" {
+	if e.Version < 1 || e.Version > maxSealVersion || e.KDF != "pbkdf2-sha256" {
 		return Bundle{}, errors.New("this backup was made by a newer magpie; update magpie to open it")
 	}
 	if e.Iterations < 100_000 || e.Iterations > 10_000_000 || len(e.Nonce) != 12 || len(e.Salt) < 16 {
@@ -532,6 +674,11 @@ func gcmOf(key []byte) (cipher.AEAD, error) {
 // Parts picks what a restore puts back.
 type Parts struct {
 	Providers, Settings, Profiles, Agents, Library bool
+	// Plugins are the plugins to install with the providers, each as
+	// NewPlugins names it: the list the user was shown. One that isn't in
+	// the backup, or is here by now, isn't installed; one in the backup and
+	// not here that this leaves out, Result names.
+	Plugins []string
 	// SignIns puts the backup's sign-ins in, when it has them
 	// (provider.RestoreSignIns: nothing renewed later here is written over).
 	SignIns bool
@@ -545,9 +692,18 @@ type Parts struct {
 	// them (library.PutAgentFiles: a key here is never taken out, and each
 	// file is copied aside before it is written).
 	AgentFiles bool
+	// KeepKeysHere: the gateway keys and account groups this computer
+	// holds that the backup doesn't are kept beside the backup's, never
+	// replaced by them (keysHere). A file import sets it: a key made here
+	// may be the one another computer's remote-magpie provider sends, and
+	// a file from another computer has never seen it (EKvan on Discord:
+	// a backup imported on the computer sharing magpie, and every model
+	// through it answered 401 for the key ending in 521d). Undo and sync
+	// leave it off: there, a key the store lacks was taken away.
+	KeepKeysHere bool
 }
 
-// All is every part.
+// All is every part; a backup's plugins are asked for by name (Plugins).
 var All = Parts{Providers: true, Settings: true, Profiles: true, Agents: true, Library: true, SignIns: true, Memory: true, Usage: true, AgentFiles: true}
 
 // Result says what a restore did.
@@ -558,15 +714,22 @@ type Result struct {
 	// here: a backup carries no sign-in, so they are listed once one is
 	SignIn []string `json:",omitempty"`
 	// Plugins are the plugins installed for it, PluginErrors why the others
-	// couldn't be, by spec
+	// couldn't be, by spec as NewPlugins names it
 	Plugins      []string          `json:",omitempty"`
 	PluginErrors map[string]string `json:",omitempty"`
-	Settings     bool
-	Profiles     int
-	Agents       int      // agent fields changed
-	Skipped      []string // agent fields left alone: the agent is not on this machine, or the value failed
-	Library      bool     // the library was put in
-	Memory       bool     `json:",omitempty"` // memory changed: the backup's merged in
+	// PluginsSkipped are the backup's plugins that aren't here and weren't
+	// asked for (Parts.Plugins), as NewPlugins names them
+	PluginsSkipped []string `json:",omitempty"`
+	// PluginsLeft names the plugins the file says it leaves out, added
+	// from a folder or a file on the computer it was made on, that aren't
+	// here either
+	PluginsLeft []string `json:",omitempty"`
+	Settings    bool
+	Profiles    int
+	Agents      int      // agent fields changed
+	Skipped     []string // agent fields left alone: the agent is not on this machine, or the value failed
+	Library     bool     // the library was put in
+	Memory      bool     `json:",omitempty"` // memory changed: the backup's merged in
 	// Usage is how many of the backup's calls were added to the usage
 	// history here; nil when it had none, or they weren't asked for.
 	Usage           *int              `json:",omitempty"`
@@ -580,6 +743,42 @@ type Result struct {
 	// AgentFiles is what putting the agents' own settings in did; nil
 	// when the backup had none, or they weren't asked for.
 	AgentFiles *library.AgentFilesResult `json:",omitempty"`
+}
+
+// keysHere is the backup's gateway keys with every key here it has never
+// seen, by id or by value, after them: the backup's copy of a key it holds
+// wins. This computer's default key stays its default when the backup
+// brings none (keepDefault: the settings keep this computer's link to it),
+// and is kept as an ordinary key when the backup brings its own, so a
+// client sending it is still let in (demoted is its id).
+func keysHere(file, here []access.Key, fileSettings *settings.Settings, cur settings.Settings) (merged []access.Key, keepDefault bool, demoted string) {
+	merged = slices.Clone(file)
+	seen := map[string]bool{}
+	fileDefault := false
+	for _, k := range file {
+		seen[k.ID] = true
+		if k.Secret != "" {
+			seen[k.Secret] = true
+		}
+		if k.LAN || (fileSettings != nil && fileSettings.LANKeyID != "" && k.ID == fileSettings.LANKeyID) {
+			fileDefault = true
+		}
+	}
+	for _, k := range here {
+		if k.Secret == "" || seen[k.ID] || seen[k.Secret] {
+			continue
+		}
+		if k.LAN || (cur.LANKeyID != "" && k.ID == cur.LANKeyID) {
+			if fileDefault {
+				k.LAN, demoted = false, k.ID
+			} else {
+				keepDefault = true
+			}
+		}
+		merged = append(merged, k)
+		seen[k.ID], seen[k.Secret] = true, true
+	}
+	return merged, keepDefault, demoted
 }
 
 // Restore puts the chosen parts of the bundle in. Providers come first, so
@@ -624,6 +823,11 @@ func Restore(b Bundle, parts Parts) (Result, error) {
 		if err := provider.MirrorGroupOrder(b.GroupOrder); err != nil {
 			return r, err
 		}
+		if b.AutoGroups != nil {
+			if err := provider.MirrorAutoGroupChoices(*b.AutoGroups); err != nil {
+				return r, err
+			}
+		}
 		if b.Searches != nil {
 			if err := provider.RestoreSearchAPIs(*b.Searches); err != nil {
 				return r, err
@@ -635,8 +839,17 @@ func Restore(b Bundle, parts Parts) (Result, error) {
 			}
 		}
 		if b.Plugins != nil {
-			r.Plugins, r.PluginErrors = AddPlugins(*b.Plugins)
+			var es []plugin.Entry
+			for _, e := range provider.PluginsNotHere(*b.Plugins) {
+				if s := shownSpec(e.Spec); slices.Contains(parts.Plugins, s) {
+					es = append(es, e)
+				} else {
+					r.PluginsSkipped = append(r.PluginsSkipped, s)
+				}
+			}
+			r.addPlugins(es)
 		}
+		r.PluginsLeft = b.pluginsNotInFile()
 		r.SignIn = provider.NotSignedIn(b.Providers)
 		stored, err := provider.Stored()
 		if err != nil {
@@ -669,6 +882,7 @@ func Restore(b Bundle, parts Parts) (Result, error) {
 			s.TelegramToken, s.TelegramChat, s.TelegramAPI, s.DiscordWebhook = cur.TelegramToken, cur.TelegramChat, cur.TelegramAPI, cur.DiscordWebhook
 			s.PushoverToken, s.PushoverUser = cur.PushoverToken, cur.PushoverUser
 			s.DingTalkWebhook, s.DingTalkSecret, s.ServerChanKey = cur.DingTalkWebhook, cur.DingTalkSecret, cur.ServerChanKey
+			s.NtfyServer, s.NtfyTopic, s.NtfyToken = cur.NtfyServer, cur.NtfyTopic, cur.NtfyToken
 			s.OTel.Headers = nil
 			if strings.TrimRight(strings.TrimSpace(s.OTel.Endpoint), "/") == cur.OTel.Endpoint {
 				s.OTel.Headers = cur.OTel.Headers
@@ -683,6 +897,45 @@ func Restore(b Bundle, parts Parts) (Result, error) {
 			if slices.ContainsFunc(keys, func(k access.Key) bool { return k.LAN }) {
 				// Its missing store must not detach this machine's default key.
 				s.LANKey, s.LANKeyID = cur.LANKey, cur.LANKeyID
+			}
+		}
+		if keys && parts.KeepKeysHere && b.GatewayKeys != nil {
+			// read before anything is written: a store that can't be read
+			// is not an empty one, and the import stops here
+			here, err := access.Export()
+			if err != nil {
+				return r, fmt.Errorf("reading this computer's gateway keys: %w", err)
+			}
+			groups, err := access.ExportGroups()
+			if err != nil {
+				return r, fmt.Errorf("reading this computer's account groups: %w", err)
+			}
+			merged, keepDefault, demoted := keysHere(*b.GatewayKeys, here, b.Settings, cur)
+			b.GatewayKeys = &merged
+			if keepDefault {
+				s.LANKey, s.LANKeyID = cur.LANKey, cur.LANKeyID
+			}
+			if demoted != "" && s.LANKeyID == demoted {
+				// a backup with keys and no settings file: the settings
+				// here still name the key that is no longer the default
+				for _, k := range merged {
+					if k.LAN {
+						s.LANKeyID = k.ID
+						if !k.Off {
+							s.LANKey = k.Secret
+						}
+						break
+					}
+				}
+			}
+			if b.AccountGroups != nil {
+				all := slices.Clone(*b.AccountGroups)
+				for _, g := range groups {
+					if !slices.ContainsFunc(all, func(o access.AccountGroup) bool { return o.ID == g.ID }) {
+						all = append(all, g)
+					}
+				}
+				b.AccountGroups = &all
 			}
 		}
 		if err := settings.Save(s); err != nil {
@@ -807,7 +1060,29 @@ var addPlugins = provider.AddPlugins
 // here (provider.AddPlugins), giving each its time: a first one downloads
 // Bun. It says why each it couldn't add wasn't, by spec.
 func AddPlugins(es []plugin.Entry) ([]string, map[string]string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	return addPluginsIn(context.Background(), es)
+}
+
+// addPlugins is AddPlugins for a restore, which never puts one in the place
+// of one here (plugin.KeepHere): r says what came of it.
+func (r *Result) addPlugins(es []plugin.Entry) {
+	if len(es) == 0 {
+		return
+	}
+	added, errs := addPluginsIn(plugin.KeepHere(context.Background()), es)
+	for _, s := range added {
+		r.Plugins = append(r.Plugins, shownSpec(s))
+	}
+	for s, why := range errs {
+		if r.PluginErrors == nil {
+			r.PluginErrors = map[string]string{}
+		}
+		r.PluginErrors[shownSpec(s)] = oneLine(why)
+	}
+}
+
+func addPluginsIn(ctx context.Context, es []plugin.Entry) ([]string, map[string]string) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	added, failed := addPlugins(ctx, es)
 	var errs map[string]string

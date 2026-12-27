@@ -18,6 +18,7 @@ import (
 
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/netguard"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/wslrun"
 )
@@ -43,7 +44,7 @@ var reachProbe = realReachProbe
 func realReachProbe(base string) bool {
 	// a certificate magpie made itself isn't one this computer trusts, and
 	// whether something answers is all that is asked here
-	c := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	c := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, DialContext: netguard.Dial(nil)}}
 	res, err := c.Get(strings.TrimSuffix(base, "/") + "/v1/models")
 	if err != nil {
 		return false
@@ -125,13 +126,15 @@ func proxyBase(v, want string) (string, bool) {
 
 // loopbackWithPath says base is an http(s) address on this machine's
 // loopback with a path: a local proxy's route, never the gateway's own
-// address, which has none.
+// address, which has none but the local key magpie puts first in it for
+// an agent that can't send the key (keyPathAt).
 func loopbackWithPath(base string) bool {
 	u, err := url.Parse(base)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || onAnotherMachine(base) {
 		return false
 	}
-	return strings.Trim(u.Path, "/") != ""
+	p := strings.Trim(u.Path, "/")
+	return p != "" && !gateway.LocalKeySegment(p)
 }
 
 // reachesMagpie says v reaches magpie another way (proxyBase) whose root
@@ -346,6 +349,19 @@ func (a *Agent) pointedAt() string {
 	return ""
 }
 
+// what unreachable says, each sentence a notice, joined by spaces
+var (
+	noticeWSLShut      = newNotice("{agent} is pointed at magpie at {addr}, where magpie listens for WSL, but nothing answers there from WSL {distro}: Windows' firewall keeps WSL out.")
+	noticeWSLAllow     = newNotice("Allow magpie in when Windows asks, or, in PowerShell as administrator: {command}.")
+	noticeWSLMirrored  = newNotice("On Windows 11, networkingMode=mirrored under [wsl2] in %UserProfile%\\.wslconfig lets WSL reach magpie at 127.0.0.1 instead.")
+	noticeWSLElsewhere = newNotice("{agent} is pointed at magpie at {addr}, where nothing answers from WSL {distro}, but magpie answers it at {to}: Use {host} points {agent} there.")
+	noticeWSLMoved     = newNotice("WSL {distro} reaches Windows at {to} now, not {addr} as before: Use {host} points {agent} there.")
+	noticeWSLNat       = newNotice("Under WSL's NAT networking, Windows as WSL sees it reaches magpie only while something listens on {host}: magpie itself with Settings › Network and sharing › Share on local network on (it then listens on every address, and asks other computers for a gateway key), or a forward of your own (netsh interface portproxy, which may need setting up again after Windows restarts).")
+	noticeWSLPort      = newNotice("Once it answers here and WSL still can't connect, Windows' firewall may be keeping WSL out: allow the port {port} for the WSL network.")
+	noticeNoAnswer     = newNotice("{agent} is pointed at magpie at {addr}, where nothing answers from this computer, though magpie answers at {url}.")
+	noticeForwardGone  = newNotice("Whatever forwarded {host} to magpie isn't listening now; start it again, or point {agent} at {url}.")
+)
+
 // unreachable is the drift of an agent pointed at an address off loopback
 // that doesn't answer from here while the gateway answers on loopback; nil
 // when it answers, isn't asked yet, or the gateway itself is down (then
@@ -372,29 +388,29 @@ func (a *Agent) unreachable(on Field, now string) *Drift {
 	if inside {
 		// magpie listens there itself (gateway/wsl.go): what keeps WSL out
 		// is Windows' firewall
-		d.Detail = a.Name + " is pointed at magpie at " + addr + ", where magpie listens for WSL, but nothing answers there from WSL " + a.WSL + ": Windows' firewall keeps WSL out. " +
-			"Allow magpie in when Windows asks, or, in PowerShell as administrator: " + wslFirewallCommand() + ". " +
-			"On Windows 11, networkingMode=mirrored under [wsl2] in %UserProfile%\\.wslconfig lets WSL reach magpie at 127.0.0.1 instead."
+		d.Detail = strings.Join([]string{
+			noticeWSLShut.say("agent", a.Name, "addr", addr, "distro", a.WSL),
+			noticeWSLAllow.say("command", wslFirewallCommand()),
+			noticeWSLMirrored.String(),
+		}, " ")
 		if to, distro := wslMovedFrom(addr); to != "" {
 			// another of Windows' addresses answers from WSL (wslFindVia)
 			d.Move = to
-			d.Detail = a.Name + " is pointed at magpie at " + addr + ", where nothing answers from WSL " + distro + ", but magpie answers it at " + to + ": Use " + to + " points " + a.Name + " there."
+			d.Detail = noticeWSLElsewhere.say("agent", a.Name, "addr", addr, "distro", distro, "to", to, "host", hostOf(to))
 		}
 		return d
 	}
-	d.Detail = a.Name + " is pointed at magpie at " + addr + ", where nothing answers from this computer, though magpie answers at " + gateway.URL() + ". "
+	said := []string{noticeNoAnswer.say("agent", a.Name, "addr", addr, "url", gateway.URL())}
 	if a.WSL != "" || runtime.GOOS == "windows" {
-		d.Detail += "Under WSL's NAT networking, Windows as WSL sees it reaches magpie only while something listens on " + host +
-			": magpie itself with Settings › Network and sharing › Share on local network on (it then listens on every address, and asks other computers for a gateway key), or a forward of your own (netsh interface portproxy, which may need setting up again after Windows restarts). " +
-			"Once it answers here and WSL still can't connect, Windows' firewall may be keeping WSL out: allow the port " + gateway.Port() + " for the WSL network. " +
-			"On Windows 11, networkingMode=mirrored under [wsl2] in %UserProfile%\\.wslconfig lets WSL reach magpie at 127.0.0.1 instead."
+		said = append(said, noticeWSLNat.say("host", host), noticeWSLPort.say("port", gateway.Port()), noticeWSLMirrored.String())
 	} else {
-		d.Detail += "Whatever forwarded " + host + " to magpie isn't listening now; start it again, or point " + a.Name + " at " + gateway.URL() + "."
+		said = append(said, noticeForwardGone.say("host", host, "agent", a.Name, "url", gateway.URL()))
 	}
 	if to, distro := wslMovedFrom(addr); to != "" {
 		d.Move = to
-		d.Detail += " WSL " + distro + " reaches Windows at " + to + " now, not " + addr + " as before: Use " + to + " points " + a.Name + " there."
+		said = append(said, noticeWSLMoved.say("distro", distro, "to", to, "addr", addr, "host", hostOf(to), "agent", a.Name))
 	}
+	d.Detail = strings.Join(said, " ")
 	return d
 }
 
@@ -468,3 +484,34 @@ func (a *Agent) proxied(on Field, now string) *Drift {
 	base := cmp.Or(a.pointedAt(), gateway.URL())
 	return &Drift{Kind: "proxied", Field: on.Key, Now: now, Want: now, Addr: netproxy.Redact(proxy), Detail: codexProxiedDetail(base, proxy, from)}
 }
+
+// answeredElsewhere is the drift of an agent whose newest model request
+// was answered at the gateway's address, since magpie set it and while
+// this gateway was up, but never reached the gateway: something between
+// them answered it, most likely a proxy magpie can't see (one set in the
+// terminal the agent runs in), so it is "proxied", told how to fix it,
+// rather than "bypassed", which says a restart helps when it doesn't
+// (linrongbin16 on Discord). A request the gateway saw is answered within
+// answeredWithin, so one seen in that stretch before the answer may have
+// been it.
+func (a *Agent) answeredElsewhere(on Field, now string, applied time.Time) *Drift {
+	at, to, status := a.Answered(applied)
+	if at.IsZero() || !at.After(started) || !at.After(applied) {
+		return nil
+	}
+	if !sameHost(to, gateway.URL()) && !sameHost(to, a.pointedAt()) {
+		return nil
+	}
+	if !lastSeen(a.ID).Before(at.Add(-answeredWithin)) {
+		return nil
+	}
+	if up, known := reachable(gateway.URL()); !up || !known {
+		return nil
+	}
+	return &Drift{Kind: "proxied", Field: on.Key, Now: now, Want: now, Detail: unseenProxyDetail(a.Name, to, status, at, codexProxyOS == "windows" && a.WSL == "")}
+}
+
+// answeredWithin is the longest a request that reached the gateway waits
+// for its answer's status, past which one with nothing seen before it
+// wasn't the gateway's.
+const answeredWithin = 10 * time.Minute

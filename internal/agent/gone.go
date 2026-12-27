@@ -5,11 +5,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	syncatomic "sync/atomic"
 
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/claudecode"
 	"github.com/yetone/magpie/internal/desktopdir"
-	"github.com/yetone/magpie/internal/proc"
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // An agent uninstalled outside magpie leaves its folder behind (~/.dsh,
@@ -24,8 +25,14 @@ import (
 // cliOnly are the agents with no install command magpie offers whose
 // folder only their CLI keeps, and whose installer puts it where
 // cliHeld looks: Hermes' install.sh clones itself into <home>/hermes-agent
-// and links ~/.local/bin/hermes to it.
-var cliOnly = map[string]bool{"hermes": true}
+// and links ~/.local/bin/hermes to it. Antigravity CLI keeps
+// ~/.gemini/antigravity-cli, which the Antigravity app doesn't read (it
+// keeps ~/.gemini/antigravity, and agy reads its config.json, not the
+// other way round), and its installer puts agy in ~/.local/bin, or
+// %LOCALAPPDATA%\agy\bin on Windows; the agy-cli plugin's copy is
+// where the agy-tui plugin looks for it too. With agy uninstalled its
+// folder kept it listed as detected (King_ FuFu on Discord, Windows).
+var cliOnly = map[string]bool{"hermes": true, "agy": true}
 
 // goneOS is the system cliHeld judges for; a var so a test on a Mac can
 // judge for Windows.
@@ -35,15 +42,14 @@ var goneOS = runtime.GOOS
 // folder as the agent does, so the folder is no leftover; known is false
 // when magpie can't tell, which never counts as gone.
 func (a *Agent) cliHeld() (held, known bool) {
-	if a.Bin != "" && (a.binsOwn(binAt(a.Bin)) || a.binsOwn(proc.FindTool(a.Bin))) {
+	if a.ownBin() != "" {
 		if a.ID != "goose" {
 			return true, true
 		}
-		// pressly's goose, a Go program, is not Block's (see goose's detect)
-		for _, bin := range []string{binAt(a.Bin), proc.FindTool(a.Bin)} {
-			if bin != "" && !goProgram(bin) {
-				return true, true
-			}
+		// pressly's goose, a Go program, is not Block's (see goose's
+		// detect); Block's may be further down PATH
+		if binPast(binAt(a.Bin), a.Bin, goProgram) != "" {
+			return true, true
 		}
 	}
 	if a.HasApp() {
@@ -71,8 +77,26 @@ func (a *Agent) cliHeld() (held, known bool) {
 		}
 	case "opencode":
 		at = []string{filepath.Join(home, ".opencode", "bin", exe("opencode"))}
+	case "penguin":
+		// its install.sh and install.ps1: <PENGUIN_INSTALL_DIR, else
+		// ~/.penguin>/bin, put on PATH by a link in ~/.local/bin or the
+		// user's Path in the registry, neither with --no-modify-path
+		root := appdir.Getenv("PENGUIN_INSTALL_DIR")
+		if !filepath.IsAbs(root) {
+			root = filepath.Join(home, ".penguin")
+		}
+		at = []string{filepath.Join(root, "bin", "penguin"), filepath.Join(root, "bin", "penguin.cmd")}
 	case "codex":
 		at = []string{filepath.Join(home, ".codex", "packages", "standalone")}
+	case "agy":
+		local, data := appdir.Getenv("LOCALAPPDATA"), appdir.Getenv("XDG_DATA_HOME")
+		if !filepath.IsAbs(data) {
+			data = filepath.Join(home, ".local", "share")
+		}
+		at = []string{filepath.Join(home, ".gemini", "bin", exe("agy")), filepath.Join(data, "magpie-agy-cli", "agy")}
+		if local != "" {
+			at = append(at, filepath.Join(local, "agy", "bin", "agy.exe"), filepath.Join(local, "magpie-agy-cli", "agy.exe"))
+		}
 	case "hermes":
 		at = []string{filepath.Join(a.Dir, "hermes-agent")}
 		// a profile magpie connects (hermesActive): the checkout is in
@@ -93,6 +117,10 @@ func (a *Agent) cliHeld() (held, known bool) {
 	if agentHostSDK(home, a.ID) {
 		return true, true
 	}
+	// run by npx alone
+	if _, ok := a.npxCopy(); ok {
+		return true, true
+	}
 	// On Windows the programs that read a shared folder can't all be
 	// told: a Store app, an editor run portable or with its extensions
 	// moved off ~\.vscode, a CLI on a PATH only a shell profile sets (fnm).
@@ -103,9 +131,16 @@ func (a *Agent) cliHeld() (held, known bool) {
 	// reads is one too: DeepSeek Harness Desktop installs to any folder
 	// and puts its dsh.cmd in one the user picks, and taking ~\.dsh for a
 	// leftover hid dsh's settings from v0.1.1239 (#2300, yangkai2; #2304,
-	// wlj521: 未找到 CLI, no model to pick).
-	_, hasApp := desktopApps[a.ID]
-	if goneOS == "windows" && (cliShared[a.ID] || hasApp) {
+	// wlj521: 未找到 CLI, no model to pick). An app whose every build
+	// registers itself, wherever it was installed (electron-builder's
+	// installer under its guid, a Store package), is told there all the
+	// same: none registered and none in %LOCALAPPDATA%\Programs is an app
+	// uninstalled, and a ~\.dsh left by DeepSeek Harness, with its dsh
+	// gone too, kept it listed as detected (King_ FuFu on Discord). A
+	// dsh.cmd on the registry's PATH, or in fnm's Node since 5b4da5bee,
+	// magpie finds (proc.FindTool).
+	app, hasApp := desktopApps[a.ID]
+	if goneOS == "windows" && (cliShared[a.ID] || hasApp && !app.toldOnWindows()) {
 		return false, false
 	}
 	if !cliShared[a.ID] {
@@ -170,7 +205,7 @@ func claudeOnlyCindys(a *Agent, home string) bool {
 	if filepath.Clean(a.Dir) != filepath.Join(home, ".claude") || !cindyClaudeHere() {
 		return false
 	}
-	if a.binsOwn(binAt(a.Bin)) || a.binsOwn(proc.FindTool(a.Bin)) {
+	if a.BinPath() != "" {
 		return false
 	}
 	if isFile(filepath.Join(home, ".claude", "local", exe("claude"))) {
@@ -204,7 +239,7 @@ func codexOnlyCindys(a *Agent, home string) bool {
 	if a.WSL != "" || filepath.Clean(a.Dir) != filepath.Join(home, ".codex") || !cindyCodexHere() {
 		return false
 	}
-	if a.binsOwn(binAt(a.Bin)) || a.binsOwn(proc.FindTool(a.Bin)) {
+	if a.BinPath() != "" {
 		return false
 	}
 	if _, err := os.Stat(filepath.Join(home, ".codex", "packages", "standalone")); err == nil {
@@ -306,19 +341,8 @@ func agentHostSdkDirs(home, id string) []string {
 // in each fork's (~/.cursor, ~/.windsurf, ~/.vscode-oss, ~/.trae, …) and
 // in VS Code Server's.
 func extensionHere(home, id string) bool {
-	es, err := os.ReadDir(home)
-	if err != nil {
-		return false
-	}
-	for _, e := range es {
-		if !strings.HasPrefix(e.Name(), ".") {
-			continue
-		}
-		xs, err := os.ReadDir(filepath.Join(home, e.Name(), "extensions"))
-		if err != nil {
-			continue
-		}
-		for _, x := range xs {
+	for _, f := range extensionFolders(home) {
+		for _, x := range f.entries {
 			if n := strings.ToLower(x.Name()); x.IsDir() && strings.HasPrefix(n, id+"-") {
 				return true
 			}
@@ -326,6 +350,43 @@ func extensionHere(home, id string) bool {
 	}
 	return false
 }
+
+// extensionFolder is an editor's extensions folder in home
+// (~/.vscode/extensions, ~/.cursor/extensions, …) and what is in it.
+type extensionFolder struct {
+	root    string
+	entries []os.DirEntry
+}
+
+// extensionFolders are the extensions folders of home's dot-folders, read
+// once a poll: detection asks for Claude Code's, Codex's and Cline's
+// extensions, and the Codexes the extensions carry, and each ask listed
+// home and looked in every dot-folder of it again.
+func extensionFolders(home string) []extensionFolder {
+	return provider.Held("agent extensions\x00"+home, func() []extensionFolder {
+		extensionListings.Add(1)
+		es, err := os.ReadDir(home)
+		if err != nil {
+			return nil
+		}
+		var out []extensionFolder
+		for _, e := range es {
+			if !strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			root := filepath.Join(home, e.Name(), "extensions")
+			xs, err := os.ReadDir(root)
+			if err != nil {
+				continue
+			}
+			out = append(out, extensionFolder{root: root, entries: xs})
+		}
+		return out
+	})
+}
+
+// extensionListings counts extensionFolders' listings of home, for a test.
+var extensionListings syncatomic.Int64
 
 // appHere reports whether one of the bundles names is in a Mac's app
 // folders, or a folder of theirs one level down (inAppFolders).

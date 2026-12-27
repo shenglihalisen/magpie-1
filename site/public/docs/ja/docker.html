@@ -202,12 +202,13 @@ docker logs magpie</pre>
       <pre id="ex-signin">docker exec -it magpie magpie accounts add codex</pre>
     </div>
     <p>表示されたリンクを開いてサインインし、ブラウザが最後に表示したアドレスを貼り付けます。ブラウザ UI からはファイルからサインインを取り込むこともできます。</p>
-    <p>Claude サブスクリプションのサインインとリクエストは Claude Code を通りますが、イメージには入っていません。先に magpie に Anthropic 公式のビルドをダウンロードさせます。バージョン、ダウンロード元、保存先を示して確認してからダウンロードし、Anthropic のマニフェストにある SHA-256 で検証します。ボリューム上の <code>/config/cache</code> に保存されるので新しいイメージでも残り、magpie が Claude Code の最新リリースに自動で保ちます。起動の 1 分後と、その後 6 時間ごとに確認し、新しいバージョンがあれば同じように検証してダウンロードします。更新のたびに入れ直す必要はありません。バージョンを固定するには <code>-e DISABLE_AUTOUPDATER=1</code> を設定します。Claude Code がないときは <code>magpie accounts add claude</code> もダウンロードを提案します。</p>
+    <p>Claude サブスクリプションのサインインとリクエストは Claude Code を通りますが、イメージには入っていません。コマンドを打つ必要はありません：<span class="ui">プロバイダ</span>で Claude にサインインすると、magpie が先にダウンロードしてからサインインします。コールバックのアドレスは上と同じように貼り付けます。setup-token やインポートで追加した Claude アカウントでもダウンロードされ、まだないときは Claude アカウントへの最初のリクエストでもダウンロードが始まります。そのリクエストには magpie がダウンロード中だと返り、1〜2 分後にはアカウントが応答します。magpie は Anthropic 公式のビルドをダウンロードし、Anthropic のマニフェストにある SHA-256 で検証します。ボリューム上の <code>/config/cache</code> に保存されるので新しいイメージでも残り、magpie が Claude Code の最新リリースに自動で保ちます。起動の 1 分後と、その後 6 時間ごとに確認し、新しいバージョンがあれば同じように検証してダウンロードします。更新のたびに入れ直す必要はありません。バージョンを固定するには <code>-e DISABLE_AUTOUPDATER=1</code> を設定します。ターミナルからは次のコマンドですぐにダウンロードでき、バージョン、ダウンロード元、保存先を示します。Claude Code がないときは <code>magpie accounts add claude</code> もダウンロードを提案します：</p>
     <div class="code">
       <span class="lang">Shell</span>
       <button class="copy" data-copy="ex-claude-code">コピー</button>
       <pre id="ex-claude-code">docker exec -it magpie magpie claude-code install</pre>
     </div>
+    <p>magpie に Claude Code をダウンロードさせたくないときは、Claude サブスクリプションの<span class="ui">詳細設定</span>で<span class="ui">Claude Code を自動でダウンロード</span>をオフにするか、<code>magpie claude-code auto off</code> を実行します。オフにしない限りオンのままです。オフのとき、magpie はあなたがインストールした Claude Code だけを使い、ない場合はサインインやリクエストがインストールするよう伝えます。magpie が以前ダウンロードしたものは使われなくなり、スイッチの横のボタンか <code>magpie claude-code remove</code> で削除できます。</p>
     <p>Grok（SuperGrok）サブスクリプションは xAI の Grok Build CLI でサインインしますが、これもイメージにはありません。ブラウザ UI や <code>magpie plugin login grok</code> でサインインすると、magpie が xAI のインストーラーと同じ方法で先にインストールします。<code>x.ai/cli</code> の stable 版を <code>/config/home/.grok</code> に置きます。自分でボリュームに置いた Grok Build を使うときは、<code>GROK_BIN_DIR</code> にそのフォルダを指定します。</p>
 
     <h2 id="mcp"><a class="anchor" href="#mcp">MCP サーバー</a></h2>
@@ -216,7 +217,7 @@ docker logs magpie</pre>
     <p>ホストやほかのマシンのアプリは、コンテナの外から <a href="/docs/ja/mcp-router">MCP ルーター</a> に接続します。モデル、アカウント、利用額の制限があるゲートウェイのキーでは、ライブラリの URL のサーバーだけが渡され、コンテナがプログラムとして動かすサーバー（<code>npx</code>、<code>uvx</code> など）は渡されません。magpie 自身の画像、画像認識、Web 検索のサーバーは、magpie がキーの制限の中で提供するので、どのキーにも渡されます。それ以外も使うには制限のないキーを渡してください。どのサーバーをなぜ渡さなかったかは、ルーターがアプリに伝えます（<a href="/docs/ja/mcp-router#away">別のコンピュータから</a>）。</p>
 
     <h2 id="skills"><a class="anchor" href="#skills">他のコンピュータのスキル</a></h2>
-    <p>magpie のないコンピュータのエージェントは、コンテナからライブラリのスキルを 2 つの方法で受け取れます。どちらも、モデル、アカウント、利用額、MCP サーバーの制限がないゲートウェイキーが必要です（MCP サーバー専用のキーでもかまいません）。制限のあるキーには、スキルは渡されないと伝えられます（下の取り込みは <code>curl: (22) … 403</code> で止まります。<code>401</code> で止まるときは、その magpie のキーではありません）。</p>
+    <p>magpie のないコンピュータのエージェントは、コンテナからライブラリのスキルを 2 つの方法で受け取れます。どちらも、MCP サーバーの制限がなく、さらにモデル、アカウント、利用額の制限がない（MCP サーバー専用のキーでもかまいません）か、どのコンピュータからでも <a href="/docs/ja/remote#memory">Magpie Memory</a> を使えるようにした（あなた自身のキーである印になります）ゲートウェイキーが必要です。それ以外のキーには、スキルは渡されないことと、受け取る方法が伝えられます（下の取り込みは <code>curl: (22) … 403</code> で止まります。<code>401</code> で止まるときは、その magpie のキーではありません）。</p>
     <p><b>MCP ルーター経由。</b><a href="/docs/ja/mcp-router">MCP ルーター</a>に接続したエージェントには、指示の中でスキルが伝えられ、<code>get_skill</code> ツールが渡されます。これでスキルの <code>SKILL.md</code> と各ファイルを読めます。そのコンピュータには何もインストールしません。<code>/mcp/magpie/hub/claude</code> では、Claude Code にチェックしたスキルと、どのエージェントにもチェックしていないスキルが渡されます。コンテナではすべてのスキルです。</p>
     <p><b>そのコンピュータのフォルダとして。</b>自分のフォルダからしかスキルを読まないエージェントや、スクリプトをそのコンピュータで動かすスキルには、そのコンピュータでスキルを取り込みます：</p>
     <div class="code">
@@ -237,10 +238,11 @@ curl -fsSL -H "Authorization: Bearer $MAGPIE_KEY" http://192.168.1.20:3425/v1/ma
       <tr><th>パス</th><th>中身</th></tr>
       <tr><td><code>/config/magpie</code></td><td>magpie 自身のファイル：<code>settings.json</code>、プロバイダ、ゲートウェイキー、ルーティンググループ、そしてプラグインが動く Bun（<code>runtimes/bun</code>、初めてプラグインを使うときにダウンロード）</td></tr>
       <tr><td><code>/config/home</code></td><td>コンテナの <code>HOME</code>：サインインは各エージェントが保存する場所（<code>~/.codex</code>、<code>~/.claude</code>…）に保存されます</td></tr>
-      <tr><td><code>/config/cache</code></td><td>モデルカタログと、<code>magpie claude-code install</code> がダウンロードした Claude Code</td></tr>
+      <tr><td><code>/config/cache</code></td><td>モデルカタログと、magpie がダウンロードした Claude Code</td></tr>
       <tr><td><code>/config/data</code>、<code>/config/state</code></td><td>magpie が保存するその他のもの</td></tr>
     </table></div>
     <p>古いイメージで作ったボリュームもそのまま使えます。magpie は起動時に足りないフォルダを作ります。古いイメージで行ったサインイン（ボリュームの外に保存されていたもの）だけはやり直しが必要です。</p>
+    <p id="block-storage"><b>NFS ではなくブロックストレージに。</b><code>/config</code> はローカルディスクかブロックストレージ（クラウドディスク、Kubernetes なら ReadWriteOnce ボリューム）に置き、NFS や SMB などのネットワークファイルシステムには置かないでください。magpie はそこに SQLite データベース（<code>/config/magpie/artifacts</code> 以下の Artifacts の <code>data.db</code>、セッション検索のインデックス <code>/config/cache/magpie/said-v3.db</code>）を保存しますが、ネットワークファイルシステムのロックではそれを守れず、破損することがあります。そうしたファイルシステム上にあると、magpie は起動時にログとページでそう伝えます。</p>
 
     <h2 id="env"><a class="anchor" href="#env">環境変数</a></h2>
     <div class="table-wrap"><table>
@@ -364,7 +366,7 @@ spec:
     </div>
     <p><b>レディネス。</b>上のように <code>exec</code> で <code>magpie healthcheck</code> を実行します。コンテナ内から問い合わせるのでキーは不要です。<code>httpGet</code> プローブはコンテナの外から来るため、ゲートウェイキーが必要になります。</p>
     <p><b>長いターン。</b>エージェントのターンは数分間ストリームすることがあります。<code>MAGPIE_DRAIN</code> と <code>terminationGracePeriodSeconds</code> を一緒に上げ、後者を前者より 10 秒長くします：<code>MAGPIE_DRAIN: "300"</code> と <code>terminationGracePeriodSeconds: 310</code>。</p>
-    <p><b>ローリングアップデート。</b>新しい Pod は古い Pod と同じ <code>/config</code> で並んで動き、準備ができると Service がリクエストを送り始めます。その後古い Pod は上のとおりドレインするので、リクエストは落ちません。サインインの更新と保存されるファイルは、Pod 間でロックされます。1 つの magpie だけが行う処理（保存済みサインインのバックグラウンド更新、チェックイン、プラグインの更新）は古い Pod が終了するまで続け、新しい Pod が 1 秒以内に引き継ぎます。ReadWriteOnce ボリュームは 1 つのノードにしかマウントできないため、上の <code>podAffinity</code> で新しい Pod を古い Pod のノードで起動します。ReadWriteMany ボリュームなら不要です。</p>
+    <p><b>ローリングアップデート。</b>新しい Pod は古い Pod と同じ <code>/config</code> で並んで動き、準備ができると Service がリクエストを送り始めます。その後古い Pod は上のとおりドレインするので、リクエストは落ちません。サインインの更新と保存されるファイルは、Pod 間でロックされます。1 つの magpie だけが行う処理（保存済みサインインのバックグラウンド更新、チェックイン、プラグインの更新）は古い Pod が終了するまで続け、新しい Pod が 1 秒以内に引き継ぎます。ReadWriteOnce ボリュームは 1 つのノードにしかマウントできないため、上の <code>podAffinity</code> で新しい Pod を古い Pod のノードで起動します。ボリュームは ReadWriteOnce のままにしてください。ReadWriteMany ボリュームはほとんどのクラスターで中身が NFS か SMB（EFS、Filestore、Azure Files、NFS プロビジョナー）で、そこでは magpie のデータベースが破損することがあります（<a href="#block-storage">NFS ではなくブロックストレージに</a>を参照）。</p>
     <p><b>v0.1.4526 より前のバージョンからの更新。</b>古い Pod はこの引き継ぎに加わらないため、更新の間は両方がサインインを更新します。この 1 回だけは <code>strategy: Recreate</code> で更新し、その後で上のローリングアップデートに切り替えてください。</p>
 
     <p style="margin-top:48px">質問や共有したいセットアップがあれば <a href="https://discord.gg/vGSnD3ZKQF">Discord</a> へどうぞ。詳細は<a href="https://github.com/yetone/magpie/blob/main/docs/reference.md#docker">リファレンス</a>（英語）にあります。</p>

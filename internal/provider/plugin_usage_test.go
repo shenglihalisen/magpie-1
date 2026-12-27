@@ -69,6 +69,11 @@ func TestPluginUsage(t *testing.T) {
 		if week.ResetsAt == nil || time.Until(*week.ResetsAt) < 23*time.Hour || time.Until(*week.ResetsAt) > 25*time.Hour {
 			t.Fatalf("%s: week = %+v", agent, week)
 		}
+		// when it began, through the host (plugins#2849); one it can't read,
+		// or none told, is not known here
+		if week.StartsAt == nil || time.Since(*week.StartsAt) < 71*time.Hour || time.Since(*week.StartsAt) > 73*time.Hour || w.StartsAt != nil || extra.StartsAt != nil {
+			t.Fatalf("%s: starts: week %v, five hours %v, extra %v", agent, week.StartsAt, w.StartsAt, extra.StartsAt)
+		}
 		// its count, through the host (#659)
 		if week.Amount != 120 || week.Limit != 1200 || week.Unit != "credits" || w.Limit != 0 {
 			t.Fatalf("%s: week = %+v", agent, week)
@@ -88,6 +93,11 @@ func TestPluginUsage(t *testing.T) {
 		// (plugins#1731); none told is none
 		if extra.Outlasts != 7 || week.Outlasts != 0 {
 			t.Fatalf("%s: outlasts %v, %v", agent, extra.Outlasts, week.Outlasts)
+		}
+		// given for nothing, through the host (Jiabubu on Discord); none
+		// told is paid
+		if !extra.Free || week.Free || w.Free {
+			t.Fatalf("%s: free %v, %v, %v", agent, extra.Free, week.Free, w.Free)
 		}
 		if e := u["API key"].Error; e != "an API key has no plan" {
 			t.Fatalf("%s: the key's usage error = %q (%v)", agent, e, u)
@@ -169,10 +179,12 @@ func TestPluginUsage(t *testing.T) {
 		t.Fatalf("full@fake = %+v, resets %+v", q, q.Resets)
 	}
 	// a team plan's resets, and each one's end, soonest first, as the
-	// built-in ZCode's are shown (zcode_team.go)
+	// built-in ZCode's are shown (zcode_team.go); each card's id comes
+	// through trimmed, while an overlong (>200) id is dropped (#10151)
 	if r := LoginUsage(ctx, agent)["full@fake"].Resets; !r.Team || len(r.Each) != 3 ||
-		r.Each[0].Until == nil || r.Each[0].Until.Day() != 1 || r.Each[1].Until.Day() != 2 ||
-		r.Each[2].Until != nil || r.Each[2].Window != "weekly" {
+		r.Each[0].Until == nil || r.Each[0].Until.Day() != 1 || r.Each[0].ID != "card-soon" ||
+		r.Each[1].Until.Day() != 2 || r.Each[1].ID != "card-later" ||
+		r.Each[2].Until != nil || r.Each[2].Window != "weekly" || r.Each[2].ID != "" {
 		t.Fatalf("full@fake's resets %+v, each %+v", r, r.Each)
 	}
 	full := allowanceOf(LoginUsage(ctx, agent)["full@fake"].Windows, time.Now())
@@ -242,6 +254,49 @@ func TestPluginUsageLapse(t *testing.T) {
 	}
 	if !passing.MatchString(pluginLoginQuota(ctx, Login{Agent: "plugin:fakeco", User: "off@fake"}).Error) {
 		t.Fatal("a failed fetch isn't taken for the network")
+	}
+}
+
+// An account marked as needing a sign-in is still asked for its usage, so
+// one whose sign-in works, or is renewed in the read, comes back without
+// the user doing anything, a mark an older magpie or plugin saved included
+// (plugins#2156). One the plugin says is over keeps its mark.
+func TestPluginUsageAsksAMarkedAccount(t *testing.T) {
+	bun := testenv.Bun(t)
+	claudeHome(t)
+	t.Setenv("MAGPIE_BUN", bun)
+	t.Cleanup(plugin.Settle)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	abs, _ := filepath.Abs("../plugin/testdata/fake/index.js")
+	if _, err := plugin.Add(ctx, abs); err != nil {
+		t.Fatal(err)
+	}
+	var rows []savedLogin
+	for user, refresh := range map[string]string{"gone@fake": "r-gone", "ok@fake": "r-ok", "renewed@fake": "r-renewed"} {
+		k, err := plugin.Import(ctx, "fakeco", map[string]any{"type": "oauth", "refresh": refresh, "access": "a", "expires": 9e15, "accountId": user})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows = append(rows, savedLogin{Agent: "plugin:fakeco", User: user, Home: k, On: true, Lapsed: "sign in again"})
+	}
+	saveLogins(t, rows...)
+	if _, err := plugin.Providers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lapsed := func() map[string]bool {
+		out := map[string]bool{}
+		for _, l := range pluginLogins(mustPlugin(t)) {
+			out[l.User] = l.Lapsed != ""
+		}
+		return out
+	}
+	if l := lapsed(); !l["gone@fake"] || !l["ok@fake"] || !l["renewed@fake"] {
+		t.Fatalf("before: %v", l)
+	}
+	LoginUsage(ctx, "plugin:fakeco")
+	if l := lapsed(); !l["gone@fake"] || l["ok@fake"] || l["renewed@fake"] {
+		t.Fatalf("after the usage read: %v", l)
 	}
 }
 

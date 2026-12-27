@@ -35,19 +35,30 @@ import (
 // began, to the second. A transcript an older agy wrote has the same lines
 // without the token fields; they are left out, not counted as zero.
 //
-// The step names no model, nor the account. The model is in the
-// conversation's database, conversations/<conversation id>.db beside
-// brain/, the layout the Antigravity app keeps (antigravity_app.go: agy's
-// language server is the app's): a step's metadata field 20.3 is its
-// generator's gen_metadata idx, and the generator's field 1.19 the served
-// model's id ("gemini-4-argon"; agy 1.5.6's real rows on #3147 and #4805).
-// A generator also names the step it answered in its field 1.20, a list of
-// {1 key, 2 value}: "last_step_index" n is step n+1, which stands when the
-// step's own row can't be read. A call whose model can't be read keeps
-// none (DvnT662 on X: Usage → Requests showed agy's own calls with no
-// model). The provider stays unknown. A step agy sent through magpie is
-// the gateway's to count: usage's matcher pairs it with the gateway's
-// record by its tokens and time (agy sends no session header).
+// A newer agy's step names the model the user picked, level and all, after
+// created_at: "model":"gemini-4-neon-high" (all 162 model steps with tokens
+// in this Mac's transcripts of 11-12 to 12-18, agy up to 1.6.1). That is
+// the call's Requested, as Claude Code's identity note is (huipeng on
+// Discord: Usage → Requests showed agy's own calls with an empty Requested
+// and only Served, across 322 conversations whose every step named its
+// model). A step that names none, as agy 1.2.16's above, leaves Requested
+// empty. The step names no account.
+//
+// The model that served the step is in the conversation's database,
+// conversations/<conversation id>.db beside brain/, the layout the
+// Antigravity app keeps (antigravity_app.go: agy's language server is the
+// app's): a step's metadata field 20.3 is its generator's gen_metadata idx,
+// and the generator's field 1.19 the served model's id ("gemini-4-argon";
+// agy 1.5.6's real rows on #3147 and #4805; this Mac's gemini-4-neon for a
+// step that asked for gemini-4-neon-high). That is the call's Model, which
+// the ledger reads as served. A generator also names the step it answered
+// in its field 1.20, a list of {1 key, 2 value}: "last_step_index" n is
+// step n+1, which stands when the step's own row can't be read. A call
+// whose served model can't be read keeps none there (DvnT662 on X: Usage →
+// Requests showed agy's own calls with no model), and is named by its
+// Requested alone. The provider stays unknown. A step agy sent through
+// magpie is the gateway's to count: usage's matcher pairs it with the
+// gateway's record by its tokens and time (agy sends no session header).
 //
 // How long a step's call took, and how long to its first token, are its
 // steps row's too (stepTimesOf; guyng35955 on X: Usage → Requests had no
@@ -72,7 +83,9 @@ func AgyDir() string {
 // conversations/<id>.db under antigravity-acp), and its requests go to
 // Google, not through magpie, so they are counted from those files
 // (zzzkl on X: agy's calls in T3 Code weren't on Usage → Requests, a
-// plain agy's were).
+// plain agy's were), and listed on Sessions, read only, so Memory reads
+// what was said in them too (SSNQT on X: T3 Code's Antigravity chats
+// never reached Memory).
 func t3AgyDirs() []string {
 	home, _ := os.UserHomeDir()
 	return t3AgyDirsIn(appdir.T3Code(home))
@@ -93,22 +106,65 @@ func t3AgyDirsIn(base string) []string {
 	return out
 }
 
-// agySessionDirs are the folders whose conversations the Sessions page
-// lists: agy's own (AgyDir) and each isolated account Cindy gives agy
-// (cindyAgyDirs). The latter are read only, as their account state belongs
-// to Cindy, and only while Cindy's sessions are read too: what is in them
-// is Cindy's (cindyRan).
-func agySessionDirs() []string {
-	if !Reads("cindy") {
-		return []string{AgyDir()}
-	}
-	return append([]string{AgyDir()}, cindyAgyDirs()...)
+// agySource is an agy data folder the Sessions page lists: whether its
+// conversations are read only, the prefix their ids take, and the folder
+// the page names for it when not dir itself (one of Orca's chats' slots
+// goes by the folder of them all, and one of T3 Code's profiles by the
+// folder of its instances').
+type agySource struct {
+	dir, prefix, shown string
+	readOnly           bool
 }
 
-// agyDataDirs are the folders agy keeps conversations in on this computer:
-// those the Sessions page lists (agySessionDirs) and each T3 Code profile's
-// (t3AgyDirs), which is a call source alone.
-func agyDataDirs() []string { return append(agySessionDirs(), t3AgyDirs()...) }
+// agySources are the folders whose conversations the Sessions page
+// lists, and Memory reads: agy's own (AgyDir), the folder its ACP server
+// keeps them in for an editor that asks for antigravity-acp (Android
+// Studio's, #8355), each isolated account Cindy gives agy
+// (cindyAgyDirs), each folder Orca runs agy in for its chats
+// (orcaAgyDirs) and each profile T3 Code runs agy on (t3AgyDirs). All
+// but agy's own are read only: their account state belongs to the app,
+// and agy's usual --conversation would open its own folder. Cindy's are
+// read only while Cindy's sessions are read too, as what is in them is
+// Cindy's (cindyRan), and their ids take a prefix of the account's, as
+// Cindy copies one conversation into several accounts. The others keep
+// agy's own ids: Orca moves a conversation into the folder of the chat
+// that resumes it, and finds it again by that id.
+func agySources() []agySource {
+	out := []agySource{{dir: AgyDir()}, {dir: agyAcpDir(), readOnly: true}}
+	if Reads("cindy") {
+		for _, d := range cindyAgyDirs() {
+			out = append(out, agySource{dir: d, prefix: cindyAgyPrefix(d), readOnly: true})
+		}
+	}
+	for _, d := range orcaAgyDirs() {
+		out = append(out, agySource{dir: d, shown: orcaAgyShown(d), readOnly: true})
+	}
+	for _, d := range t3AgyDirs() {
+		out = append(out, agySource{dir: d, shown: t3AgyShown(d), readOnly: true})
+	}
+	return out
+}
+
+// agyAcpDir is the folder agy's ACP server keeps conversations in for
+// an editor that runs it with --app-data-dir antigravity-acp beside
+// agy's own (Android Studio's Google Antigravity, #8355); `agy acp`'s
+// own default is agy's folder.
+func agyAcpDir() string { return filepath.Join(filepath.Dir(AgyDir()), "antigravity-acp") }
+
+// t3AgyShown is the folder of T3 Code's Antigravity instances that the
+// profile dir (<instance>/antigravity-acp) is in.
+func t3AgyShown(dir string) string { return filepath.Dir(filepath.Dir(dir)) }
+
+// agyDataDirs are the folders agy keeps conversations in on this
+// computer, those of agySources.
+func agyDataDirs() []string {
+	src := agySources()
+	out := make([]string, len(src))
+	for i, s := range src {
+		out[i] = s.dir
+	}
+	return out
+}
 
 // agyCallFiles are each conversation's transcript_full.jsonl, in every
 // folder agy keeps them in (agyDataDirs). A file's size and time take in
@@ -119,18 +175,14 @@ func agyCallFiles() []file {
 		return nil
 	}
 	var out []file
-	for i, d := range agySessionDirs() {
-		fs := agyTranscripts(d)
-		if i > 0 {
-			prefix := cindyAgyPrefix(d)
+	for _, src := range agySources() {
+		fs := agyTranscripts(src.dir)
+		if src.prefix != "" {
 			for j := range fs {
-				fs[j].key = "agy:" + prefix + strings.TrimPrefix(fs[j].key, "agy:")
+				fs[j].key = "agy:" + src.prefix + strings.TrimPrefix(fs[j].key, "agy:")
 			}
 		}
 		out = append(out, fs...)
-	}
-	for _, d := range t3AgyDirs() {
-		out = append(out, agyTranscripts(d)...)
 	}
 	for i := range out {
 		agyCallStat(&out[i])
@@ -284,6 +336,7 @@ type agyStep struct {
 	Step      *int   `json:"step_index"`
 	Source    string `json:"source"`
 	CreatedAt string `json:"created_at"`
+	Model     string `json:"model"` // the model asked for; a newer agy's only
 	Input     *int   `json:"input_tokens"`
 	CacheRead *int   `json:"cache_read_tokens"`
 	Output    *int   `json:"output_tokens"`
@@ -339,6 +392,27 @@ func readAgyCalls(f file) (*callFile, bool) {
 }
 
 // agyCall is a model's step as a call.
+// agyLevels are the thinking levels agy writes after the id of the model
+// a step asked for: gemini-4-neon-xhigh, gemini-4-hydrogen-low,
+// claude-opus-5-5-high (this Mac's transcripts, agy up to 1.6.1, and
+// huipeng's on Discord). agy's transcript has no effort field of its own.
+var agyLevels = []string{"minimal", "low", "medium", "high", "xhigh", "max"}
+
+// agyModelEffort splits the model a step asked for into the model and the
+// level it was asked at, so Usage counts gemini-4-neon once whatever its
+// level (huipeng on Discord: Usage → Overview → Models had a row for each
+// of gemini-4-neon-xhigh, -high and -low), as it does Codex's and Claude
+// Code's calls, whose effort is a field of its own. An id that ends in no
+// level is itself with none.
+func agyModelEffort(id string) (model, effort string) {
+	for _, l := range agyLevels {
+		if m, ok := strings.CutSuffix(id, "-"+l); ok && m != "" {
+			return m, l
+		}
+	}
+	return id, ""
+}
+
 func agyCall(st *callFile, s agyStep) (Call, bool) {
 	if s.Source != "MODEL" || s.Step == nil || s.Input == nil || s.Output == nil {
 		return Call{}, false
@@ -347,7 +421,8 @@ func agyCall(st *callFile, s agyStep) (Call, bool) {
 	if err != nil {
 		return Call{}, false
 	}
-	c := Call{Agent: "agy", Time: t, Session: st.Session, File: st.Path, Tokens: Tokens{Input: *s.Input, Output: *s.Output}}
+	model, effort := agyModelEffort(strings.TrimSpace(s.Model))
+	c := Call{Agent: "agy", Time: t, Session: st.Session, File: st.Path, Requested: st.str(model), Effort: st.str(effort), Tokens: Tokens{Input: *s.Input, Output: *s.Output}}
 	if s.CacheRead != nil {
 		c.CacheRead = *s.CacheRead
 	}

@@ -30,6 +30,7 @@ type libRow struct {
 	on    []string // the agents that get it (or have it, when found)
 	own   bool     // a server the agent's app puts in itself: nothing to bring in
 	bad   int      // agents it couldn't be given to
+	path  string   // a same-skill's folder, which its check goes by
 	// kept: a skill whose own folder removing it moves to the backups (D
 	// deletes it instead); not one linked from a folder of the user's,
 	// nor one going back to the agents it was brought in from
@@ -83,6 +84,14 @@ func (m *model) reloadLibrary() {
 		if s.OffHere {
 			// ticked agents are other computers' too; none gets it here
 			r.about = trf("off on this computer · magpie library skill on-here %s", s.Name)
+		} else if s.Gone == "" && !s.Missing {
+			// the skills of its repository it calls (seeridia on X)
+			missing, ungiven, agents := library.CallsApart(s.Calls)
+			if len(missing) > 0 {
+				r.about = trf("calls %s, not in the library yet · magpie library skill add-calls %s", strings.Join(missing, ", "), s.Name)
+			} else if len(ungiven) > 0 {
+				r.about = trf("calls %s, not given to %s", strings.Join(ungiven, ", "), strings.Join(agents, ", "))
+			}
 		}
 		m.lib = append(m.lib, r)
 	}
@@ -95,7 +104,7 @@ func (m *model) reloadLibrary() {
 	// an agent's own by a library skill's name, which isn't one to bring
 	// in, still the agent's (629911dw on X)
 	for _, f := range v.SameNameSkills {
-		m.lib = append(m.lib, libRow{kind: "same-skill", name: f.Name, about: f.Description, on: f.Agents})
+		m.lib = append(m.lib, libRow{kind: "same-skill", name: f.Name, about: f.Description, on: f.Agents, path: f.Path})
 	}
 	if rv := library.ReadRTK(); rv.Path != "" || len(rv.Agents) > 0 {
 		r := libRow{kind: "rtk", name: "RTK"}
@@ -190,6 +199,8 @@ func (m model) updateLibrary(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.flash += "; " + tr("d takes it out of every agent that has it")
 			}
 		}
+	case "c":
+		return m, reportCmd(r)
 	case "e":
 		switch r.kind {
 		case "instructions":
@@ -215,9 +226,13 @@ func (m model) updateLibrary(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, libCmd(func() (*library.Result, error) {
 			res, err := library.UpdateSkill(r.name, false)
 			var gone *library.GoneError
+			var warned *library.WarnedError
 			if errors.As(err, &gone) {
 				// removed from its source: kept till the user takes it out
 				err = fmt.Errorf("%w · %s", err, tr("d takes it out"))
+			} else if errors.As(err, &warned) {
+				// the line has no room for them: where they are read
+				err = fmt.Errorf("%w · magpie library skill update %s", err, r.name)
 			}
 			return res, err
 		}, trf("updated %s", r.name))
@@ -308,7 +323,9 @@ func libSaid(res *library.Result, done string) (string, bool) {
 	for _, p := range res.Problems {
 		done += " · " + p.Agent + ": " + p.Error
 	}
-	return done, len(res.Problems) == 0 && len(res.Skipped) == 0
+	// an agent that can't take it by what it is (Problem.Unfit) is said,
+	// not counted as a failure
+	return done, len(library.Failed(res.Problems)) == 0 && len(res.Skipped) == 0
 }
 
 // libOptions are the agents that can get a row's kind, those that get it
@@ -509,8 +526,20 @@ func probeCmd(source string) tea.Cmd {
 // library.
 func (m *model) openProbe(p *library.Probe) {
 	var items []agent.Option
+	names := map[string]string{}
+	for _, c := range p.Candidates {
+		names[c.Path] = c.Name
+	}
 	for _, c := range p.Candidates {
 		note := c.Description
+		// the skills of this source it calls (seeridia on X), to add too
+		if len(c.Calls) > 0 {
+			var calls []string
+			for _, k := range c.Calls {
+				calls = append(calls, names[k])
+			}
+			note = trf("calls %s", strings.Join(calls, ", ")) + " · " + note
+		}
 		switch {
 		case c.Have && c.As != "":
 			note = trf("in the library as %s", c.As) + " · " + note
@@ -523,6 +552,10 @@ func (m *model) openProbe(p *library.Probe) {
 		case c.As != "":
 			// another skill from elsewhere has its name
 			note = trf("adds as %s", c.As) + " · " + note
+		}
+		if n := c.Scan.Warns(); n > 0 {
+			// this list is what its install goes by (library.UnseenError)
+			note = trf("the check warns of %d in its files", n) + " · " + note
 		}
 		v := c.Path
 		if v == "" {
@@ -690,6 +723,9 @@ func (m model) viewLibrary() string {
 		line := pad + marker + name + "  " + on
 		if r.bad > 0 {
 			line += "  " + sBad.Render(fmt.Sprintf("! %d", r.bad))
+		}
+		if w := m.warning(r); w != "" {
+			line += "  " + sWarn.Render(w)
 		}
 		if r.about != "" {
 			if room := m.w - lipgloss.Width(line) - 4; room > 8 {

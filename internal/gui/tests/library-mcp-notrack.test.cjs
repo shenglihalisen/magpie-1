@@ -14,6 +14,12 @@
 // page alone (mcpView), and the page takes the switch's state from it: it
 // kept its own, so the switch never moved though the setting was saved.
 // A failed save says why, the switch left as it was.
+// Yi_timeL on X: the fold sat below the project servers, as if theirs,
+// with no gap under it, and folded it opened again on the next redraw.
+// The MCP tab is in parts now (the owner, 12-20): the fold is the MCP
+// router part's, right under the router's card and as wide, a gap above
+// and below; the library's list, the agents' own and Discover each have
+// none. It stays as the user left it, over a redraw and a part away.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -29,7 +35,10 @@ const fixture = (st) => ({
   mcpNoTrack: st.noTrack,
   agents: [{ id: "claude", name: "Claude Code", icon: "claudecode-color", skills: `${HOME}/.claude/skills`, mcp: `${HOME}/.claude.json` }],
   instructions: { agents: [], sets: [] }, foundServers: [], projects: [], foundSkills: [], skills: [], problems: [],
-  servers: st.none ? [] : [{ name: "chrome-devtools", transport: "stdio", command: "npx", args: ["-y", "chrome-devtools-mcp@latest"], agents: ["claude"] }],
+  servers: st.none ? [] : [
+    { name: "chrome-devtools", transport: "stdio", command: "npx", args: ["-y", "chrome-devtools-mcp@latest"], agents: ["claude"] },
+    ...st.more ? [{ name: "context7", transport: "http", url: "https://mcp.context7.com/mcp", agents: ["claude"] }] : [],
+  ],
 });
 
 let I18N;
@@ -95,6 +104,40 @@ const sideways = (page) => page.evaluate(() => {
   return over;
 });
 
+// where the fold is: in the router's part, right after the router's card
+// (and its asides), with nothing of the library's list, the agents' own or
+// Discover on the part, as wide as the card, its row not under anything
+// drawn after it, and a gap above and below
+const placed = (page) => page.evaluate(() => {
+  const bad = [];
+  const fold = document.querySelector("#view-library .lib-notrack")?.closest("details");
+  if (!fold) return ["no fold"];
+  const on = document.querySelector("#view-library .lib-mcpparts .opt.on")?.dataset.seg;
+  if (on !== "router") bad.push("on the part " + on);
+  let after = fold.previousElementSibling;
+  while (after?.classList.contains("lib-hub-why")) after = after.previousElementSibling;
+  if (!after?.classList.contains("lib-hublist")) bad.push("after " + (after?.className || "nothing"));
+  after = fold.previousElementSibling;
+  const body = fold.parentElement;
+  for (const x of [".after-list", ".lib-serverhead", "section.mk", ".lib-nativebox", ".lib-foundhead"]) if (body.querySelector(x)) bad.push(x + " on the router's part");
+  const list = body.querySelector(":scope > .list.lib-hublist");
+  const f = fold.getBoundingClientRect(), l = list.getBoundingClientRect(), a = after.getBoundingClientRect();
+  if (Math.abs(f.left - l.left) > 1 || Math.abs(f.right - l.right) > 1) bad.push(`fold ${Math.round(f.left)}–${Math.round(f.right)}, router ${Math.round(l.left)}–${Math.round(l.right)}`);
+  if (f.top < a.bottom + 4) bad.push("no gap over the fold " + Math.round(f.top - a.bottom));
+  const next = fold.nextElementSibling;
+  const n = next?.getBoundingClientRect();
+  if (n && n.height && n.top < f.bottom + 4) bad.push("no gap under the fold " + Math.round(n.top - f.bottom));
+  if (fold.open) {
+    for (const r of fold.querySelectorAll(".lib-notrack, .lib-notrack .lib-switch")) {
+      const b = r.getBoundingClientRect();
+      if (b.bottom > f.bottom + 0.5) bad.push(r.className + " spills out of the fold");
+      const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+      if (!r.contains(hit) && !hit?.contains(r)) bad.push(r.className + " under " + (hit?.className || hit?.tagName));
+    }
+  }
+  return bad;
+});
+
 // how the fold is drawn beside the page's other Advanced folds and cards
 const drawn = (page) => page.evaluate(() => {
   const fold = document.querySelector("#view-library details.lib-mcpmore");
@@ -153,14 +196,29 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const fold = page.locator("#view-library details.lib-mcpmore");
         await fold.waitFor({ state: "attached" });
         assert.equal(await fold.evaluate((d) => d.open), false, "folded at first");
+        assert.deepEqual(await placed(page), [], "where the fold is, folded");
         await fold.locator("summary").click();
         const row = page.locator("#view-library .lib-mcpmore .lib-notrack");
         await row.waitFor();
-        await page.locator('#view-library .mk[data-market="mcp"] .mk-grid > *').first().waitFor();
+        // the other parts have no fold: the list, the agents' own (Claude
+        // Code's plugin servers), Discover; back on the router it is as left
+        const seg = (k) => page.locator(`#view-library .lib-mcpparts .opt[data-seg="${k}"]`).click();
+        await seg("servers");
+        await page.locator("#view-library .after-list").waitFor();
+        assert.equal(await page.locator("#view-library .lib-mcpmore").count(), 0, "a fold in the library's part");
+        await seg("found");
         await page.locator("#view-library .lib-nativebox").waitFor();
+        assert.equal(await page.locator("#view-library .lib-mcpmore").count(), 0, "a fold in the agents' part");
+        await seg("discover");
+        await page.locator('#view-library .mk[data-market="mcp"] .mk-grid > *').first().waitFor();
+        assert.equal(await page.locator("#view-library .lib-mcpmore").count(), 0, "a fold in Discover");
+        await seg("router");
+        await row.waitFor();
+        assert.equal(await fold.evaluate((d) => d.open), true, "the fold closed a part away");
         await shot(page, `${engine}-${lang}-${width}-fold`);
         await page.mouse.move(1, 1); // the summary just clicked, not hovered
         assert.deepEqual(await drawn(page), { left: 0, width: 0, holds: true, same: [], hit: "switch" }, "drawn as another Advanced fold");
+        assert.deepEqual(await placed(page), [], "where the fold is, open");
         assert.equal((await row.locator(".name").textContent()).trim(), w("Turn off server telemetry"));
         assert.equal(await row.locator(".sub").count(), 0, "a line under the name");
         const sw = () => page.locator("#view-library .lib-notrack .lib-switch");
@@ -179,6 +237,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.deepEqual(st.sent, [{ on: false }, { on: true }]);
         await page.waitForFunction(() => document.querySelector("#view-library .lib-notrack .lib-switch")?.getAttribute("aria-checked") === "true");
         assert.deepEqual(await sideways(page), [], "sideways scroll, after");
+        assert.deepEqual(await placed(page), [], "where the fold is, after");
         await ctx.close();
 
         // off: the fold is open, for the switch to be seen
@@ -189,6 +248,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await off.evaluate((d) => d.open), true, "off, the fold is shut");
         assert.equal(await page.locator("#view-library .lib-notrack .lib-switch").getAttribute("aria-checked"), "false");
         assert.deepEqual(await sideways(page), [], "sideways scroll, off");
+        assert.deepEqual(await placed(page), [], "where the fold is, off");
         await shot(page, `${engine}-${lang}-${width}-off`);
         // a save that fails says why, and the switch stays as it was
         st.fail = true;
@@ -196,6 +256,17 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.waitForFunction(() => document.querySelector("#status")?.classList.contains("err") && /permission denied/.test(document.querySelector("#status").textContent));
         assert.equal(await page.locator("#view-library .lib-notrack .lib-switch").getAttribute("aria-checked"), "false");
         st.fail = false;
+        // folded by the user, it stays folded when the page is drawn again:
+        // a server added elsewhere, read on the window's focus
+        await off.locator("summary").click();
+        await page.waitForFunction(() => document.querySelector("#view-library details.lib-mcpmore")?.open === false);
+        st.more = true;
+        await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+        // the router's part has no row of the list: the library's count on
+        // its segment says the page was drawn again
+        await page.locator('#view-library .lib-mcpparts .opt[data-seg="servers"]', { hasText: "2" }).waitFor();
+        await page.locator("#view-library details.lib-mcpmore").waitFor({ state: "attached" });
+        assert.equal(await page.locator("#view-library details.lib-mcpmore").evaluate((d) => d.open), false, "folded by the user, it opened again");
         assert.deepEqual(errors, []);
         await ctx.close();
       });

@@ -2,7 +2,6 @@ package cli
 
 import (
 	"cmp"
-	"fmt"
 	"maps"
 	"slices"
 	"strconv"
@@ -12,6 +11,7 @@ import (
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 // A model's name and reasoning levels, from the terminal: magpie model.
@@ -39,6 +39,9 @@ const modelUsage = `usage:
                                                  what the model costs from any provider you have not priced it
                                                  for, kept as '*/<model>': for usage whose provider is gone, or
                                                  a model models.dev doesn't price, e.g. gemini-3-pro-preview
+  magpie model price <model> like                the models a maker prices, the one it most likely is first
+  magpie model price <model> like <model>        count it at that model's price, for one a relay renamed
+                                                 (gemini-4-neon-cc-format like gemini-4-neon); --reset undoes it
   magpie model prices                            the models you priced
   magpie model context <provider/model>          how long a request it takes, and what you said it takes
   magpie model context <provider/model> <n>      say how long, as 200000 or 1m; '<provider>/*' is every model
@@ -108,10 +111,11 @@ const modelUsage = `usage:
                                                  "openai/sol", a name you gave as you wrote it; first, the
                                                  provider before the name, "OpenAI · Sol", so a picker sorting
                                                  by name keeps each provider's together
-  magpie model compact [on|off|<size>]           whether Codex, Claude Code and Grok Build compact a long
+  magpie model compact [on|off|window|<size>]    whether Codex, Claude Code and Grok Build compact a long
                                                  conversation at 272K: on, as by default, for a model of a
                                                  longer window (in Claude Code, a Claude model runs to its
-                                                 own); off, at the model's whole window, 1M for a [1m] one; a
+                                                 own); off, at the model's whole window, 1M for a [1m] one;
+                                                 window, at the window each model's list gives by default; a
                                                  size such as 500k compacts there instead. The app's Long
                                                  conversations, in Codex's, Claude Code's and Grok Build's
                                                  settings on the Agents page,
@@ -135,9 +139,12 @@ const modelUsage = `usage:
                                                  same window): <model> is provider/model, group/<id>,
                                                  provider/*, a bare model id or * (which only shortens);
                                                  off takes them away. No pairs shows them
-  magpie model compact <agent> [every|off|<size>] codex, claude or grok's own Long conversations: every
-                                                 follows the one above; off runs to the whole window; a
-                                                 size compacts there
+  magpie model compact <agent> [every|off|window|<size>]
+                                                 codex, claude or grok's own Long conversations: every
+                                                 follows the one above; off runs to the whole window;
+                                                 window to each model's default one; a size compacts there
+  magpie model compact codex take-out            takes out of Codex's config.toml the compact limit or
+                                                 window it reads before Long conversations
 
   Each is looked for in this order: this model, then <provider id>/*, then the provider's own
   list, then models.dev. --reset removes only the first, and says so when a <provider id>/* value
@@ -339,7 +346,7 @@ func modelEfforts(args []string) error {
 			return nil
 		}
 		if len(all) == 0 {
-			fmt.Println(muted.Render(id+" has no reasoning levels known"), faint.Render("· give it some of "+strings.Join(provider.Levels, ", ")))
+			fmt.Println(muted.Render(id+" has no reasoning levels known"), faint.Render("· give it some of "+strings.Join(p.HandLevels(model), ", ")))
 			return nil
 		}
 		if given {
@@ -483,11 +490,12 @@ func modelPrice(args []string) error {
 			fmt.Println(faint.Render("  · a price you gave is not usable and is ignored"))
 		default:
 			from := "what its provider lists, else its maker's on models.dev"
-			_, listed := p.ListPrice(model)
-			_, made := provider.MakerPrice(model)
 			st := settings.Load()
-			if _, same := provider.SamePriceIn(st, p.ID, model); same && !listed && !made {
-				from = "the maker's price of " + st.ModelSameAs[p.ID+"/"+model] + " on models.dev, which you said it is the same as"
+			_, listed, _ := p.Pricer().Prices(st, model)
+			_, made := provider.MakerPrice(model)
+			_, said := provider.SaidBeforeDated(st, p.ID, model)
+			if _, same := provider.SamePriceIn(st, p.ID, model); same && !listed && (!made || said) {
+				from = "the maker's price of " + provider.SameAsIn(st, p.ID, model) + " on models.dev, which you said it is the same as"
 			} else if p.RemotePriced(model) {
 				from = "what the other magpie counts it at"
 			} else if c := p.EndpointCatalog(); c != "" {
@@ -611,6 +619,10 @@ func anyModelPrice(ref string, rest []string) error {
 	if key == settings.AnyProvider || key == settings.AnyProvider+"*" {
 		return fmt.Errorf("name one model, such as %s", typedRef("*/claude-opus-4.6"))
 	}
+	model := strings.TrimPrefix(key, settings.AnyProvider)
+	if len(rest) > 0 && rest[0] == "like" {
+		return priceLike(model, rest[1:])
+	}
 	if len(rest) == 0 {
 		if pr, ok := statedPrice(settings.Load().ModelPrices, key); ok {
 			catalog.OneHourFor(strings.TrimPrefix(key, settings.AnyProvider), &pr)
@@ -621,7 +633,18 @@ func anyModelPrice(ref string, rest []string) error {
 			fmt.Println(faint.Render("  · what you said this model costs from any provider · --reset takes that away"))
 			return nil
 		}
+		if like := provider.PriceLikeIn(settings.Load(), model); like != "" {
+			pr, _ := provider.MakerPrice(like)
+			fmt.Println(bold.Render(perMillion(pr)), muted.Render("· "+key))
+			fmt.Println(faint.Render("  · the price of " + like + ", which you said it is counted at · --reset takes that away"))
+			return nil
+		}
 		fmt.Println(muted.Render(key), faint.Render("· no price of yours · magpie model price "+typedRef(key)+" <in>,<out>,<cache read>,<cache write>"))
+		if m, ok := provider.LikelyPricedLike(model); ok {
+			if _, made := provider.MakerPrice(model); !made {
+				fmt.Println(faint.Render("  · magpie model price " + typedRef(model) + " like " + m.ID + " counts it at " + m.ID + "'s price, " + perMillion(*m.Price)))
+			}
+		}
 		return nil
 	}
 	pr, err := parsePrice(rest)
@@ -633,6 +656,36 @@ func anyModelPrice(ref string, rest []string) error {
 	}
 	fmt.Println(green.Render("✓"), key, muted.Render("costs"), bold.Render(perMillion(pr)),
 		faint.Render("from any provider you have not priced it for"))
+	return nil
+}
+
+// priceLike lists the models a maker prices, the one model most likely is
+// first, or counts model at the price of the one named (provider.SetPriceLike,
+// the Set price sheet's "Use the price of …"): a relay's renaming of a known
+// model (Kelen_Yc on X) that no list prices.
+func priceLike(model string, rest []string) error {
+	if len(rest) > 1 {
+		return fmt.Errorf("name one model to count %s at the price of, such as %s", model, typedRef("gemini-4-neon"))
+	}
+	if len(rest) == 1 {
+		like := strings.TrimPrefix(strings.TrimSpace(rest[0]), "magpie/")
+		if err := provider.SetPriceLike(model, like); err != nil {
+			return err
+		}
+		pr, _ := provider.MakerPrice(like)
+		fmt.Println(green.Render("✓"), model, muted.Render("is counted at the price of"), bold.Render(like), muted.Render("· "+perMillion(pr)))
+		return nil
+	}
+	known := provider.PricedModels()
+	if len(known) == 0 {
+		return fmt.Errorf("models.dev's list could not be read")
+	}
+	if m, ok := provider.LikelyPricedLike(model); ok {
+		fmt.Println(bold.Render(m.ID), muted.Render("· "+perMillion(*m.Price)+" · most likely"))
+	}
+	for _, m := range known {
+		fmt.Println(m.ID, faint.Render("· "+perMillion(*m.Price)))
+	}
 	return nil
 }
 
@@ -661,6 +714,14 @@ func resetModelPrice(ref string) error {
 	s := settings.Load()
 	wid, _, _ := strings.Cut(key, "/")
 	if strings.HasPrefix(key, settings.AnyProvider) {
+		// a link to another model's price goes with it, as the Set price
+		// sheet's Restore default takes both
+		if m := strings.TrimPrefix(key, settings.AnyProvider); provider.PriceLikeIn(s, m) != "" {
+			if err := provider.SetPriceLike(m, ""); err != nil {
+				return err
+			}
+			dropped = true
+		}
 		if !dropped {
 			return fmt.Errorf("%s has no price of yours to reset — magpie model prices lists the ones you set", key)
 		}
@@ -853,18 +914,22 @@ func agentSuffix(a *agent.Agent, args []string) error {
 // modelCompact says whether long conversations are compacted at the
 // working window (settings.WorkingWindow) or the size the user gave, or
 // sets it: off is the app's Full window, every model run to its whole
-// window; a size is compacting there (#876).
+// window; window is its Default window, each model's listed one
+// (settings.DefaultWindow); a size is compacting there (#876).
 func modelCompact(args []string) error {
 	if len(args) > 0 && slices.Contains(settings.CompactAgents, args[0]) {
 		return agentCompact(args[0], args[1:])
 	}
 	if len(args) == 0 {
-		if s := settings.Load(); s.FullContext {
+		if s := settings.Load(); s.FullContext && s.DefaultWindow {
+			fmt.Println("window", muted.Render("· Codex, Claude Code and Grok Build are told each model's default window · magpie model compact on|off"))
+		} else if s.FullContext {
 			fmt.Println("off", muted.Render("· Codex, Claude Code and Grok Build run a conversation to the model's whole window · magpie model compact on"))
 		} else {
 			fmt.Println("on", muted.Render(fmt.Sprintf("· Codex, Claude Code and Grok Build compact at %dK on a longer window; in Claude Code a Claude model runs to its own · magpie model compact off", s.Compact()/1000)))
 		}
 		ownCompacts()
+		codexHeldEvery()
 		return nil
 	}
 	var full bool
@@ -872,16 +937,25 @@ func modelCompact(args []string) error {
 	case "on", "yes", "true":
 	case "off", "no", "false", "full":
 		full = true
+	case "window", "default-window":
+		if err := provider.SetDefaultWindow(); err != nil {
+			return err
+		}
+		fmt.Println(green.Render("✓"), "Codex, Claude Code and Grok Build are told each model's default window")
+		ownCompacts()
+		codexHeldEvery()
+		return nil
 	default:
 		n, err := provider.ParseTokens(args[0])
 		if err != nil || n <= 0 {
-			return fmt.Errorf("magpie model compact on|off|<size such as 500k>, not %q", args[0])
+			return fmt.Errorf("magpie model compact on|off|window|<size such as 500k>, not %q", args[0])
 		}
 		if err := provider.SetCompactAt(n); err != nil {
 			return err
 		}
 		fmt.Println(green.Render("✓"), fmt.Sprintf("Codex, Claude Code and Grok Build compact at %dK on a longer window", settings.Load().Compact()/1000))
 		ownCompacts()
+		codexHeldEvery()
 		return nil
 	}
 	if err := provider.SetFullContext(full); err != nil {
@@ -893,6 +967,7 @@ func modelCompact(args []string) error {
 		fmt.Println(green.Render("✓"), fmt.Sprintf("Codex, Claude Code and Grok Build compact at %dK again", settings.Load().Compact()/1000))
 	}
 	ownCompacts()
+	codexHeldEvery()
 	return nil
 }
 
@@ -907,6 +982,44 @@ func ownCompacts() {
 			fmt.Println(" ", agent, "has its own:", compactWords(s.ForAgent(agent)), muted.Render("· magpie model compact "+agent+" every follows this one"))
 		}
 	}
+}
+
+// codexHeld says, under Codex's Long conversations, each key Codex's
+// config.toml has that Codex reads before it (agent.CodexCompactHeld),
+// with the file, as the app's row does: while one is there a size set here
+// doesn't reach Codex. gujunxiang (#9079) set 400K with
+// model_auto_compact_token_limit = 900000 at config.toml's top, and Codex
+// went on to 692K with no word from magpie. The value is the user's, so it
+// goes only on their say (codexTakeOut).
+func codexHeld() {
+	hs := agent.CodexCompactHeld("")
+	if len(hs) == 0 {
+		return
+	}
+	fmt.Println(" ", "Codex's config.toml sets", agent.CodexCompactKeysText(hs)+", read before Long conversations",
+		muted.Render("· "+hs[0].Path+" · magpie model compact codex take-out"))
+}
+
+// codexHeldEvery is codexHeld under every agent's Long conversations,
+// while Codex follows it.
+func codexHeldEvery() {
+	if _, own := settings.Load().AgentCompacts["codex"]; !own {
+		codexHeld()
+	}
+}
+
+// codexTakeOut takes those keys out on the user's say, as the app's Take
+// it out does (agent.DropCodexCompactHolds).
+func codexTakeOut() error {
+	if len(agent.CodexCompactHeld("")) == 0 {
+		fmt.Println("Codex's config.toml sets nothing read before Long conversations")
+		return nil
+	}
+	if err := agent.DropCodexCompactHolds(""); err != nil {
+		return err
+	}
+	fmt.Println(green.Render("✓"), "codex:", compactWords(settings.Load().ForAgent("codex")), muted.Render("· Codex's config.toml sets none of it now"))
+	return nil
 }
 
 // modelContextCap says or sets the longest context window any model is told
@@ -966,22 +1079,34 @@ func agentCompact(agent string, args []string) error {
 			fmt.Println("every", muted.Render(fmt.Sprintf("· %s, as every agent's is magpie's default · magpie model compact %s <size>|off", grokOwnWords, agent)))
 		case !has:
 			fmt.Println("every", muted.Render(fmt.Sprintf("· %s follows every agent's (%s) · magpie model compact %s <size>|off", agent, compactWords(a), agent)))
+		case own.Full && own.Default:
+			fmt.Println("window", muted.Render(fmt.Sprintf("· %s is told each model's default window · magpie model compact %s every", agent, agent)))
 		case own.Full:
 			fmt.Println("off", muted.Render(fmt.Sprintf("· %s runs a conversation to the model's whole window · magpie model compact %s every", agent, agent)))
 		default:
 			fmt.Println(fmt.Sprintf("%dK", a.Compact()/1000), muted.Render(fmt.Sprintf("· %s's own · magpie model compact %s every", agent, agent)))
 		}
+		if agent == "codex" {
+			codexHeld()
+		}
 		return nil
 	}
 	var c *settings.AgentCompact
 	switch strings.ToLower(args[0]) {
+	case "take-out":
+		if agent != "codex" {
+			return fmt.Errorf("magpie model compact take-out is Codex's: its config.toml's own compact limit")
+		}
+		return codexTakeOut()
 	case "every", "all", "default":
 	case "off", "no", "false", "full":
 		c = &settings.AgentCompact{Full: true}
+	case "window", "default-window":
+		c = &settings.AgentCompact{Full: true, Default: true}
 	default:
 		n, err := provider.ParseTokens(args[0])
 		if err != nil || n <= 0 {
-			return fmt.Errorf("magpie model compact %s every|off|<size such as 500k>, not %q", agent, args[0])
+			return fmt.Errorf("magpie model compact %s every|off|window|<size such as 500k>, not %q", agent, args[0])
 		}
 		c = &settings.AgentCompact{At: n}
 	}
@@ -993,6 +1118,9 @@ func agentCompact(agent string, args []string) error {
 		words = grokOwnWords
 	}
 	fmt.Println(green.Render("✓"), agent+":", words)
+	if agent == "codex" {
+		codexHeld()
+	}
 	return nil
 }
 
@@ -1009,6 +1137,9 @@ func modelCompactPct(args []string) error {
 			fmt.Println(fmt.Sprintf("%d%%", p), muted.Render(fmt.Sprintf("· %s compacts at %d%% of its window · magpie model compact-pct %s default", agent, p, agent)))
 		} else {
 			fmt.Println("default", muted.Render(fmt.Sprintf("· %s compacts where it does itself · magpie model compact-pct %s <percent>", agent, agent)))
+		}
+		if agent == "codex" {
+			codexHeld()
 		}
 		return nil
 	}
@@ -1029,6 +1160,9 @@ func modelCompactPct(args []string) error {
 		fmt.Println(green.Render("✓"), agent+": compacts where it does itself")
 	} else {
 		fmt.Println(green.Render("✓"), fmt.Sprintf("%s: compacts at %d%% of its window", agent, p))
+	}
+	if agent == "codex" {
+		codexHeld()
 	}
 	return nil
 }
@@ -1085,6 +1219,9 @@ func modelAgentWindow(args []string) error {
 }
 
 func compactWords(s settings.Settings) string {
+	if s.FullContext && s.DefaultWindow {
+		return "each model's default window"
+	}
 	if s.FullContext {
 		return "the model's whole window"
 	}

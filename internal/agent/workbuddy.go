@@ -34,6 +34,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -43,6 +44,7 @@ import (
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -135,10 +137,18 @@ type workbuddyDoc struct {
 }
 
 func workbuddyRead(path string) (workbuddyDoc, error) {
-	var d workbuddyDoc
 	b, err := edit.Read(path)
-	if err != nil || len(bytes.TrimSpace(b)) == 0 {
-		return d, err
+	if err != nil {
+		return workbuddyDoc{}, err
+	}
+	return workbuddyParse(b)
+}
+
+// workbuddyParse is models.json's bytes, b, as workbuddyRead reads them.
+func workbuddyParse(b []byte) (workbuddyDoc, error) {
+	var d workbuddyDoc
+	if len(bytes.TrimSpace(b)) == 0 {
+		return d, nil
 	}
 	if bytes.TrimSpace(b)[0] == '[' {
 		return d, json.Unmarshal(b, &d.models)
@@ -208,9 +218,17 @@ func workbuddyPart(path string) string {
 }
 
 // workbuddyWired reports whether models.json has magpie's models.
+//
+// It is asked on each window poll, for WorkBuddy's row and CodeBuddy
+// Code's: the answer is kept while models.json stays the same, which
+// WorkBuddy's 180 KB list was parsed whole again for (34 MB of a live
+// magpie's allocations in 35 minutes).
 func workbuddyWired(path string) bool {
-	d, _ := workbuddyRead(path)
-	return slices.ContainsFunc(d.models, func(raw json.RawMessage) bool { _, ok := workbuddyMine(raw); return ok })
+	on, _ := filememo.Read("workbuddy wired", path, func(b []byte) (bool, error) {
+		d, _ := workbuddyParse(edit.TrimBOM(b))
+		return slices.ContainsFunc(d.models, func(raw json.RawMessage) bool { _, ok := workbuddyMine(raw); return ok }), nil
+	})
+	return on
 }
 
 // workbuddyWrite puts magpie's models into models.json (on) or takes them
@@ -258,10 +276,11 @@ func buddyWriteAt(path, agent string, on bool, where place) error {
 	// the model each entry is, by the id it has now: magpie's catalog id,
 	// or the name it was given as its id (buddyIDs) under this Provider in
 	// model names or another, so what was set on it in WorkBuddy stays
-	// when the setting changes
+	// when the setting changes, or the name of its provider in it
 	modelOf := func(id string) string { return id }
+	isID := map[string]bool{}
 	if len(models) > 0 {
-		isID, byName := map[string]bool{}, map[string]string{}
+		byName := map[string]string{}
 		named := func(name, id string) {
 			if name == "" {
 				return
@@ -276,17 +295,25 @@ func buddyWriteAt(path, agent string, on bool, where place) error {
 			named(e.Label(), e.ID)
 			named(e.PlainName(), e.ID)
 		}
+		// as they were before a subscription was given a name of its own
+		for i, l := range provider.VendorLabels(agent, shown, nil) {
+			named(l, shown[i].ID)
+		}
 		for _, m := range models {
 			isID[m.ID] = true
 			named(m.Name, m.ID)
 		}
 		modelOf = func(id string) string {
-			if c := byName[id]; c != "" && !isID[id] {
+			if isID[id] {
+				return id
+			}
+			if c := cmp.Or(byName[id], provider.NameGiven(agent, id)); isID[c] {
 				return c
 			}
 			return id
 		}
 	}
+	given := map[string]string{} // the names it has for ids, and gets
 	var kept []json.RawMessage
 	var ours []string
 	off := map[string]bool{}
@@ -311,6 +338,9 @@ func buddyWriteAt(path, agent string, on bool, where place) error {
 			}
 			ours = append(ours, e.ID)
 			m := modelOf(e.ID)
+			if m != e.ID {
+				given[e.ID] = m
+			}
 			haveOut[m] = e.MaxOutputTokens
 			if e.Disabled != nil && *e.Disabled {
 				off[m] = true
@@ -369,6 +399,16 @@ func buddyWriteAt(path, agent string, on bool, where place) error {
 			}
 			add = append(add, b)
 			ids = append(ids, idOf(m))
+			if id := idOf(m); id != m.ID {
+				given[id] = m.ID
+			}
+		}
+		if namesForIDs(agent) && !away && remote == "" {
+			// what WorkBuddy is asked with is worth more than what it was:
+			// a record that can't be kept doesn't hold the models back
+			if err := provider.NoteNamesGiven(agent, given); err != nil {
+				log.Printf("%s: the names its models have as ids aren't kept: %v", agent, err)
+			}
 		}
 	}
 	if at < 0 {
@@ -405,6 +445,10 @@ func buddyWriteAt(path, agent string, on bool, where place) error {
 	return edit.WriteAtomic(path, append(b, '\n'))
 }
 
+// namesForIDs is whether agent is one that may be given its models' names
+// as their ids (buddyIDs).
+func namesForIDs(agent string) bool { return agent == "workbuddy" || agent == "workbuddy-ai" }
+
 // buddyIDs is the id each of models is written under in the agent's
 // models.json. WorkBuddy's picker shows a model it was given as
 // "name:id" whenever the two differ (its renderer's getModelDisplayName,
@@ -419,7 +463,7 @@ func buddyWriteAt(path, agent string, on bool, where place) error {
 // picker shows the name alone.
 func buddyIDs(agent string, models []catalog.Model, away bool) func(catalog.Model) string {
 	catalogID := func(m catalog.Model) string { return m.ID }
-	if agent != "workbuddy" && agent != "workbuddy-ai" || away {
+	if !namesForIDs(agent) || away {
 		return catalogID
 	}
 	if mode := provider.SuffixModeFor(agent); mode != provider.SuffixOff && mode != provider.SuffixOwn && mode != provider.SuffixID {

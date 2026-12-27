@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -24,6 +23,7 @@ import (
 
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/filememo"
+	"github.com/yetone/magpie/internal/lastgood"
 	"github.com/yetone/magpie/internal/lazyre"
 )
 
@@ -44,6 +44,11 @@ type Model struct {
 	// a model listed by another id (provider's localIDs) borrows them for
 	// that id again.
 	EffortsBorrowed bool `json:"-"`
+	// LlamaCpp is /models' owned_by hint, used only during fetch. Keep
+	// the template switches confirmed by /props, not the template itself.
+	LlamaCpp       bool `json:"-"`
+	TemplateEffort bool `json:",omitempty"` // chat_template_kwargs.reasoning_effort
+	TemplateOff    bool `json:",omitempty"` // the template calls none "off"
 	// APIs, when the vendor says, are the APIs the model is served on
 	// ("chat", "responses", "anthropic"); empty is not known.
 	APIs []string `json:",omitempty"`
@@ -52,6 +57,14 @@ type Model struct {
 	// key or ChatGPT sign-in is best asked on there, or a routing group
 	// whose members are; "" when it didn't say.
 	Prefers string `json:",omitempty"`
+	// Interactions, on a model of a Copilot account's list, is set when
+	// the list names it on Google's Interactions API ("/interactions" in
+	// its supported_endpoints), where the gateway asks an Interactions
+	// request for it as it came (gateway's copilotIxServes). In magpie's
+	// own models for an agent it is that, for a model alone
+	// (provider.Provider.ServesInteractions): what Pi is given
+	// google-interactions for (wv4kvKSQAWfm4Nq on X).
+	Interactions bool `json:",omitempty"`
 	// Endpoints, in magpie's own models for an agent, are the gateway
 	// paths a request for it is relayed on as it is
 	// (provider.NativeEndpoints, /v1/models' native_endpoints); a group's
@@ -66,6 +79,12 @@ type Model struct {
 	// from the user's provider limits: a model's own provider limit, or the
 	// least known limit among a group's current members. 0 is not known.
 	ImageCountBudget int `json:"-"`
+	// Members, on a routing group, are the models it hands turns to, as the
+	// ids they are served under here ("provider/model", a group in it
+	// followed down to its models): codexcat resolves a group's Codex
+	// instructions by them (#10198). Empty for any other model, and for a
+	// group of another magpie's list, whose members aren't known here.
+	Members []string `json:"-"`
 	// InputModalities and OutputModalities are what the model takes and
 	// gives (text, image, audio, video, pdf) as its source listed them;
 	// nil is not said. Images (and the user's override of it) still
@@ -84,6 +103,10 @@ type Model struct {
 	// model or its provider (provider.Entry.OutputSet): an agent that trims
 	// a vendor's figure for its own reasons hands this one on as it is.
 	OutputSet bool `json:"-"`
+	// LevelsNamed is set on a routing group whose Efforts are levels the
+	// user named on it (provider.Entry.LevelsNamed): Codex is offered no
+	// Persistent beside them, nor Ultra without max (codexcat.Levels).
+	LevelsNamed bool `json:"-"`
 	// Compact is where the user has Codex compact a conversation on this
 	// model (#876), its own or its provider's (settings.ModelCompacts), or
 	// Context itself when that is a window the user typed (#1809,
@@ -102,6 +125,15 @@ type Model struct {
 	// UpstreamProviders) say it after the model (lcc580 on X). ByGroup
 	// for one of its routing groups (RoutingGroup).
 	By string `json:",omitempty"`
+	// Shown is Name as a list shows it, when that differs: with the name
+	// the user gave the subscription serving it in place of its vendor's
+	// (provider.Provider.Shown), told by another magpie of its own
+	// (magpie_label_shown), or in a list magpie hands Codex. ByShown is By
+	// so (magpie_by_shown). For lists alone: Codex writes a description,
+	// and magpie the models it adds to spawn_agent, into the prompt, and
+	// those say Name.
+	Shown   string `json:",omitempty"`
+	ByShown string `json:",omitempty"`
 	// Local, on a model of another magpie's list, is the logo of the
 	// server on a computer of that magpie's user that runs it there, as
 	// its list said (magpie_local): Ollama's, LM Studio's. "" for a
@@ -146,6 +178,12 @@ type Model struct {
 	// (#1234); in a provider plugin's, the tiers it says its vendor serves
 	// the model at (#2514).
 	Tiers []string `json:",omitempty"`
+	// Cyber, in one ChatGPT account's own model list, are the Cyber access
+	// programs its list offers the account on the model, of those Codex
+	// knows: "standard", "daybreak_blue", "daybreak_red" (OpenAI's
+	// Daybreak; codex-rs ModelAccessPrograms.cyber). A request asks one by
+	// access_programs (provider.CodexDaybreak).
+	Cyber []string `json:",omitempty"`
 	// OwnTier is set on a model of a provider the user added by its
 	// address, which the gateway sends the tier Codex asks for as it is
 	// (gateway Request.Tier): Codex offers it the tiers of its own entry
@@ -161,6 +199,9 @@ type Model struct {
 	// is asked of, which OpenCode is offered as fast variants (#2379).
 	// Not kept with a list: it is the provider's, worked out each time.
 	CodexFast bool `json:"-"`
+	// AgentsV1 is a plugin's explicit choice for Codex, ahead of the
+	// version inferred from the model's family or reasoning levels.
+	AgentsV1 bool `json:",omitempty"`
 	// AgentsV2 is set on a model Codex is told multi-agent V2 for, so its
 	// Ultra hands work to Codex's agents: one offering Ultra that no
 	// ChatGPT account answers for (provider.Entry's).
@@ -184,6 +225,9 @@ type Model struct {
 	// their groups of one kind (provider.KindGroup), never offered to
 	// agents as a model to talk to (#5339, XYenon on Discord).
 	Serves string `json:",omitempty"`
+	// Ends is the last day (2006-01-02) its vendor's list gives the model
+	// (OpenAI's shutdown_date): the day it stops being served.
+	Ends string `json:",omitempty"`
 	// Decides marks a decision model another magpie explicitly lists,
 	// including models whose ids don't name Jev.
 	Decides bool `json:",omitempty"`
@@ -201,6 +245,10 @@ type Model struct {
 	// Tag is a plugin's own few words on the model (plugin.Model's Tag),
 	// shown beside it as written; "" is none.
 	Tag string `json:",omitempty"`
+	// Note, on a routing group of magpie's Codex catalog, is the user's
+	// own word on it (provider.Entry.Note): its entry's description, in
+	// place of its name (codexcat's madeEntry). Never stored.
+	Note string `json:"-"`
 	// Reasoning is set on a model that thinks, whether or not it takes
 	// levels: mimo-v2.6-flash thinks with a switch alone (#402).
 	Reasoning bool `json:",omitempty"`
@@ -221,6 +269,12 @@ type Model struct {
 	// groups" and "" for a routing group; both empty in every other list.
 	Heading    string `json:"-"`
 	HeadingKey string `json:"-"`
+	// APIsSet is the API the user set the model to be asked on (its
+	// provider's ModelAPI), and for a routing group the ones set on the
+	// members it names, as "provider/model=api" joined by ","; "" where none
+	// is set. dsh keeps a model on the route it was first written to until
+	// this changes (agent's dshStays).
+	APIsSet string `json:"-"`
 	// DynamicTools is set on a model its vendor's list says loads tools
 	// mid-conversation: Kimi Code's supports_dynamic_tools
 	// (tools.dynamic_load). Kimi Code is told dynamically_loaded_tools.
@@ -406,7 +460,7 @@ func (p *Price) UnmarshalJSON(b []byte) error {
 // unset, its writes all at the 5-minute price: only Anthropic has a 1-hour
 // one (PAMI on Discord: gpt-6-astra was shown a $20 one that isn't).
 func OneHourFor(id string, p *Price) {
-	if p == nil || p.CacheWrite <= 0 || p.CacheWrite1h > 0 || !strings.Contains(strings.ToLower(id), "claude") {
+	if p == nil || p.CacheWrite <= 0 || p.CacheWrite1h > 0 || !isClaude(id) {
 		return
 	}
 	p.CacheWrite1h = 2 * p.Input
@@ -416,6 +470,8 @@ func OneHourFor(id string, p *Price) {
 		}
 	}
 }
+
+func isClaude(id string) bool { return strings.Contains(strings.ToLower(id), "claude") }
 
 // Times is the price at r times each of its parts.
 func (p Price) Times(r float64) Price {
@@ -479,8 +535,8 @@ type mdProvider struct {
 	Env  []string `json:"env"`
 	// API is the base URL models.dev says the provider serves its models
 	// at (AMD's https://developer.amd.com.cn/radeon/api/v1)
-	API    string             `json:"api"`
-	Models map[string]mdModel `json:"models"`
+	API    string    `json:"api"`
+	Models *modelSet `json:"models"`
 }
 
 type mdModel struct {
@@ -493,33 +549,17 @@ type mdModel struct {
 	Status string `json:"status"`
 	// Family is the line models.dev puts the model in (gpt-sol, mimo):
 	// the levels a new one it lists without any most likely takes
-	Family      string `json:"family"`
-	Temperature *bool  `json:"temperature"` // false: rejects temperature/top_p
-	Thinks      bool   `json:"reasoning"`
-	Reasoning   []struct {
-		Type   string   `json:"type"`
-		Values []string `json:"values"`
-	} `json:"reasoning_options"`
-	Modalities struct {
-		Input  []string `json:"input"`
-		Output []string `json:"output"`
-	} `json:"modalities"`
-	Cost *Price `json:"cost"`
+	Family      string        `json:"family"`
+	Temperature *bool         `json:"temperature"` // false: rejects temperature/top_p
+	Thinks      bool          `json:"reasoning"`
+	Reasoning   []mdReasoning `json:"reasoning_options"`
+	Modalities  mdModalities  `json:"modalities"`
+	Cost        *Price        `json:"cost"`
 	// Experimental's modes are the other ways the vendor serves the model
 	// and what each costs: OpenAI's "fast" is service_tier "priority",
 	// its "ultrafast" and "flex" those tiers, Anthropic's "fast" speed
 	// "fast" (TierPrice)
-	Experimental struct {
-		Modes map[string]struct {
-			Cost     *Price `json:"cost"`
-			Provider struct {
-				Body struct {
-					ServiceTier string `json:"service_tier"`
-					Speed       string `json:"speed"`
-				} `json:"body"`
-			} `json:"provider"`
-		} `json:"modes"`
-	} `json:"experimental"`
+	Experimental mdExperimental `json:"experimental"`
 	// Canonical is the model models.dev says this entry is, as
 	// "maker/model": DeepSeek lists V4.1 Flash as deepseek-flash, its
 	// canonical deepseek/deepseek-v4.1-flash, the id everyone else serves
@@ -527,14 +567,38 @@ type mdModel struct {
 	Canonical string `json:"canonical_model_id"`
 	// Provider, on a model its vendor serves another way than the rest,
 	// names the SDK that talks to it ("@ai-sdk/openai": the Responses API)
-	Provider *struct {
-		NPM string `json:"npm"`
-	} `json:"provider"`
-	Limit struct {
+	Provider *mdSDK `json:"provider"`
+	Limit    struct {
 		Context int `json:"context"`
 		Input   int `json:"input"`
 		Output  int `json:"output"`
 	} `json:"limit"`
+}
+
+type mdReasoning struct {
+	Type   string   `json:"type"`
+	Values []string `json:"values"`
+}
+
+type mdModalities struct {
+	Input  []string `json:"input"`
+	Output []string `json:"output"`
+}
+
+type mdExperimental struct {
+	Modes map[string]struct {
+		Cost     *Price `json:"cost"`
+		Provider struct {
+			Body struct {
+				ServiceTier string `json:"service_tier"`
+				Speed       string `json:"speed"`
+			} `json:"body"`
+		} `json:"provider"`
+	} `json:"modes"`
+}
+
+type mdSDK struct {
+	NPM string `json:"npm"`
 }
 
 // reasoningOffProviders are models.dev providers whose APIs have verified
@@ -543,6 +607,16 @@ var reasoningOffProviders = map[string]struct{}{
 	"deepseek":              {},
 	"kimi-code-plan-cn":     {},
 	"kimi-code-plan-global": {},
+}
+
+// reasoningOffFamilies are models.dev families a provider serves with the
+// off effort although models.dev lists no toggle for them. OpenCode Go's
+// deepseek-v4.1-flash is listed with low/high/max only, yet a request with
+// reasoning_effort "none" finished with 0 reasoning tokens in OpenCode Go's
+// own request log (iwinux on Discord, 12-22); flash-fast is the same model
+// (one canonical id) with the toggle listed.
+var reasoningOffFamilies = map[string]map[string]bool{
+	"opencode-go": {"deepseek-flash": true, "deepseek-flash-fast": true},
 }
 
 // efforts are the reasoning levels models.dev says the model takes. A
@@ -559,7 +633,8 @@ func (m mdModel) efforts(providerID string) []string {
 			out = r.Values
 		}
 	}
-	if _, ok := reasoningOffProviders[providerID]; ok && toggle && len(out) > 0 && !slices.Contains(out, "none") {
+	_, verified := reasoningOffProviders[providerID]
+	if (verified && toggle || reasoningOffFamilies[providerID][m.Family]) && len(out) > 0 && !slices.Contains(out, "none") {
 		return append([]string{"none"}, out...)
 	}
 	return out
@@ -580,9 +655,12 @@ func (p mdProvider) levels(m mdModel, providerID string) []string {
 	// asked (~6 GB in 48 minutes of a user's magpie, #1956)
 	var kinID, kinDate string
 	var kin []string
-	for id := range p.Models {
-		x := p.Models[id]
-		if x.Family != m.Family || !x.Thinks || x.ID == m.ID {
+	for i := range p.Models.len() {
+		if p.Models.familyAt(i) != m.Family {
+			continue
+		}
+		x := p.Models.at(i)
+		if !x.Thinks || x.ID == m.ID {
 			continue
 		}
 		if m.ReleaseDate != "" && x.ReleaseDate > m.ReleaseDate {
@@ -636,57 +714,30 @@ func Window(n int) int {
 
 var modelsDevURL = "https://models.dev/api.json" // a var for tests
 
-var (
-	// loadMu guards loading and Reset: a background Sync (fresh.go) resets
-	// while a call is pricing its model
-	loadMu sync.Mutex
-	loaded bool
-	// built are Provider's lists of this load, by provider: dsh's wiring
-	// asks for them every 30 seconds, and each built every model again.
-	// gen counts Resets, so a list built from an older load isn't kept.
-	built map[string][]Model
-	gen   int
-	mdev  map[string]mdProvider
-	// images are the models, by bare id, most of the providers serving
-	// them say take images (a few mislabel a text model)
-	images map[string]bool
-	// inputs are what the models take, by bare id, as most of the
-	// providers serving them list it: Gemini's audio, video and pdf beside
-	// text and images
-	inputs map[string][]string
-	// windows are the models' context windows, by bare id, as most of the
-	// providers serving them give it
-	windows map[string]int
-	// outputs are the most tokens their replies may hold, likewise
-	outputs map[string]int
+// loadedCatalog is one load of the catalog: what its files say, what is
+// counted of them (count) and what is indexed of those. readCatalog
+// builds it whole before anything can reach it and its tables are never
+// written after, so reading them takes no lock. An answer is made from one
+// of them from start to end: whoever asks load passes what it gave on, so
+// no answer is part one catalog's and part another's, or finds a table not
+// there yet. The indexes are each made when first asked for, under a lock
+// of their own. Letting go of the pointer (Reset, dropIdleLoad) lets go of
+// all of it.
+type loadedCatalog struct {
+	mdev map[string]mdProvider
+	// at is where in facts is what is known of a model, by bare id: one a
+	// provider or a lab lists, or an entry names (modelFacts)
+	at    map[string]int32
+	facts []modelFacts
+	// t are what the models and the facts have in common
+	t *tables
 	// wholes are the context windows, prompt and reply together, that
 	// models.dev gives beside an input limit below them, by bare id and
 	// that input limit: gpt-6.2-sol's 1050000 beside its 922000 (WholeOf)
 	wholes map[string]map[int]int
-	// efforts are the models' reasoning levels, by bare id, as most of the
-	// providers that give any for them give them
-	efforts map[string][]string
-	// thinks are the models, by bare id, most of the providers serving
-	// them say reason, levels or not
-	thinks map[string]bool
-	// names are the models' names, by bare id, as most of the providers
-	// serving them give it
-	names map[string]string
-	// dates are the models' release dates (YYYY-MM-DD), by bare id, as
-	// most of the providers serving them give it (ReleasedOf)
-	dates map[string]string
-	// listed are the bare ids of every model models.dev lists, whatever it
-	// says of them: an id listed is never taken for another (renamed)
-	listed map[string]bool
 	// labs are the models models.dev lists under their lab alone
 	// (models.json), by bare id: none of its providers lists them
 	labs map[string]mdModel
-	// canonical are the bare ids of every model models.dev says an entry is
-	// (canonical_model_id, #1520): DeepSeek's deepseek-flash is
-	// deepseek/deepseek-v4.1-flash, the id WorkBuddy and the relays serve it
-	// under, which no catalog lists by it. One is a model as a listed one
-	// is, so it is never taken for another either (renamed)
-	canonical map[string]bool
 	// normal is the spelling, of the bare ids models.dev knows (listed,
 	// canonical or a lab's), that a model's SameModel name is looked up
 	// by when no spelling matches as given: kimi-k3.1-pro for Volcengine
@@ -694,6 +745,34 @@ var (
 	// spellings, the one the most entries give (kimi-k3.1-pro over
 	// Venice's kimi-k3-1-pro); a tie goes to the first in order.
 	normal map[string]string
+	// media are the prices of the models that make or hear media (media.go)
+	media mediaIndex
+
+	priceIndexes      priceIndexes
+	makerOwners       makerOwners
+	pricedMemo        pricedMemo
+	kept              keptIndex
+	levelIndexes      levelIndexes
+	endpoints         endpoints
+	made              madeMemo
+	releases          releases
+	unprefixedIndexes unprefixedIndexes
+}
+
+var (
+	// loadedSnap is the catalog in memory, nil for none: read lock-free, so
+	// hot readers do not stampede on loadMu (#10997).
+	loadedSnap atomic.Pointer[loadedCatalog]
+	// loadMu is held while a catalog is read or let go of: a background
+	// Sync (fresh.go) resets while a call is pricing its model.
+	loadMu sync.Mutex
+	// built are Provider's lists of this load, by provider: dsh's wiring
+	// asks for them every 30 seconds, and each built every model again.
+	// builtMu lets concurrent readers share hits without contending on loadMu.
+	// builtGen counts Resets: built survives dropIdleLoad.
+	builtMu  sync.RWMutex
+	built    map[string][]Model
+	builtGen int
 
 	syncCh = make(chan struct{}, 1)
 )
@@ -716,240 +795,56 @@ func Source() string {
 	return ""
 }
 
-func load() map[string]mdProvider {
-	all, _ := loadGen()
-	return all
-}
-
-// loadGen is load with the Reset count it was loaded at, read under the
-// same lock, so what is built of it is kept for that load alone.
-func loadGen() (map[string]mdProvider, int) {
+// load is the catalog in memory, read from its files when there is none.
+// Whoever asks reads all of one answer from what it gives (loadedCatalog).
+func load() *loadedCatalog {
+	if c := loadedSnap.Load(); c != nil {
+		loadUsed()
+		return c
+	}
 	loadMu.Lock()
 	defer loadMu.Unlock()
 	loadUsed()
-	if !loaded {
-		loaded = true
-		func() {
-			// magpie's own copy, OpenCode's, then the one magpie ships
-			// with (bundled.go): a file that can't be read or parsed is
-			// passed over for the next, never read as no catalog
-			for _, read := range []func() ([]byte, error){
-				func() ([]byte, error) { return os.ReadFile(CachePath()) },
-				func() ([]byte, error) { return os.ReadFile(opencodeCache()) },
-				func() ([]byte, error) { return bundledCatalog(), nil },
-			} {
-				b, err := read()
-				if err != nil || b == nil {
-					continue
-				}
-				var m map[string]mdProvider
-				if json.Unmarshal(b, &m) == nil && len(m) > 0 {
-					// and the embedding models v1 leaves out, which
-					// models.dev's v2 lists and prices (embeddings.go)
-					addEmbeddings(m, readEmbeddings())
-					shareCatalog(m)
-					mdev = m
-					votes, reasons := map[string]int{}, map[string]int{}
-					named := map[string]map[string]int{}
-					dated := map[string]map[string]int{}
-					sizes, outs := map[string]map[int]int{}, map[string]map[int]int{}
-					whole := map[string]map[int]map[int]int{}
-					levels := map[string]map[string]int{}
-					kinds := map[string]map[string]int{}
-					voted := map[string]bool{}
-					spelt := map[string]int{}
-					listed = map[string]bool{}
-					canonical = map[string]bool{}
-					// vote is what one entry says of a model, counted for
-					// the id it names it by: its window, reply limit,
-					// thinking, images, levels and name. One vote a
-					// provider for each list it gives a model: a gateway
-					// listing it under each host it routes to (llmgateway's
-					// deepinfra/…, xiaomi/…) votes its levels once, not
-					// once a host.
-					vote := func(who, own, by string, x mdModel) {
-						if routerIDs[who] {
-							return
-						}
-						spelt[who]++
-						if x.Name != "" && x.Name != own && x.Name != who {
-							if named[who] == nil {
-								named[who] = map[string]int{}
-							}
-							named[who][x.Name]++
-						}
-						if x.ReleaseDate != "" {
-							if dated[who] == nil {
-								dated[who] = map[string]int{}
-							}
-							dated[who][x.ReleaseDate]++
-						}
-						// This vote answers what the catalog lists for the
-						// model across providers. A verified provider's toggle
-						// support is applied only when that provider itself is
-						// queried; it must not leak into relays or aggregates.
-						if e := x.efforts(""); len(e) > 0 {
-							l := strings.Join(e, ",")
-							if levels[who] == nil {
-								levels[who] = map[string]int{}
-							}
-							if k := by + "\x00" + who + "\x00" + l; !voted[k] {
-								voted[k] = true
-								levels[who][l]++
-							}
-						}
-						if x.Thinks || len(x.efforts("")) > 0 {
-							reasons[who]++
-						} else {
-							reasons[who]--
-						}
-						if slices.Contains(x.Modalities.Input, "image") {
-							votes[who]++
-						} else {
-							votes[who]--
-						}
-						if x.Modalities.Input != nil {
-							l := strings.Join(kindOrder(Kinds(x.Modalities.Input)), ",")
-							if kinds[who] == nil {
-								kinds[who] = map[string]int{}
-							}
-							if k := by + "\x00" + who + "\x00in\x00" + l; !voted[k] {
-								voted[k] = true
-								kinds[who][l]++
-							}
-						}
-						if w := x.window(); w > 0 {
-							if sizes[who] == nil {
-								sizes[who] = map[int]int{}
-							}
-							sizes[who][w]++
-						}
-						if in, ctx := Window(x.Limit.Input), Window(x.Limit.Context); in > 0 && ctx > in {
-							if whole[who] == nil {
-								whole[who] = map[int]map[int]int{}
-							}
-							if whole[who][in] == nil {
-								whole[who][in] = map[int]int{}
-							}
-							whole[who][in][ctx]++
-						}
-						if o := x.Limit.Output; o > 0 {
-							if outs[who] == nil {
-								outs[who] = map[int]int{}
-							}
-							outs[who][o]++
-						}
-					}
-					for pid, p := range m {
-						for id, x := range p.Models {
-							listed[bareID(id)] = true
-							if _, _, ok := strings.Cut(x.Canonical, "/"); ok {
-								canonical[bareID(x.Canonical)] = true
-							}
-							OneHourFor(id, x.Cost)
-							vote(bareID(id), id, pid, x)
-						}
-					}
-					// and a model no catalog lists by its id, one entries
-					// only name as their canonical_model_id (#1520), takes
-					// their word for it too: its window, thinking, images
-					// and name are the model's, whoever serves it. One
-					// listed by its id keeps the answers it has, so nothing
-					// known changes.
-					for pid, p := range m {
-						for id, x := range p.Models {
-							if _, _, ok := strings.Cut(x.Canonical, "/"); !ok {
-								continue
-							}
-							if c := bareID(x.Canonical); !listed[c] {
-								vote(c, id, pid, x)
-							}
-						}
-					}
-					// and a model no provider lists at all, only its lab
-					// (models.dev's models.json): a gated one, as Claude
-					// Mythos 5.1 is since models.dev took it out of
-					// anthropic's list, that a vendor's own list or the
-					// account's still serves (iebb on Discord). Its lab
-					// file holds what is the model's on every host — name,
-					// window, reply limit, thinking, images — and no
-					// price. One a provider lists keeps its answers.
-					labs = map[string]mdModel{}
-					for id, x := range readLabs() {
-						b := bareID(id)
-						if listed[b] || canonical[b] {
-							continue
-						}
-						if x.ID == "" {
-							x.ID = id
-						}
-						if _, ok := labs[b]; !ok || id < labs[b].ID {
-							labs[b] = x
-						}
-						vote(b, b, "lab:"+id, x)
-					}
-					for b := range labs {
-						listed[b] = true
-					}
-					windows = map[string]int{}
-					for id, by := range sizes {
-						windows[id] = mostGiven(by)
-					}
-					wholes = map[string]map[int]int{}
-					for id, ins := range whole {
-						wholes[id] = map[int]int{}
-						for in, by := range ins {
-							wholes[id][in] = mostGiven(by)
-						}
-					}
-					outputs = map[string]int{}
-					for id, by := range outs {
-						outputs[id] = mostGiven(by)
-					}
-					inputs = map[string][]string{}
-					for id, by := range kinds {
-						if l := mostListed(by); l != "" {
-							inputs[id] = strings.Split(l, ",")
-						}
-					}
-					efforts = map[string][]string{}
-					for id, by := range levels {
-						efforts[id] = strings.Split(mostListed(by), ",")
-					}
-					normal = map[string]string{}
-					for id, n := range spelt {
-						k := SameModel(id)
-						if was, ok := normal[k]; !ok || n > spelt[was] || n == spelt[was] && id < was {
-							normal[k] = id
-						}
-					}
-					names = map[string]string{}
-					for id, by := range named {
-						names[id] = mostNamed(by)
-					}
-					dates = map[string]string{}
-					for id, by := range dated {
-						dates[id] = mostDated(by)
-					}
-					thinks = map[string]bool{}
-					for id, v := range reasons {
-						if v > 0 {
-							thinks[id] = true
-						}
-					}
-					images = map[string]bool{}
-					for id, v := range votes {
-						if v > 0 {
-							images[id] = true
-						}
-					}
-					labKinEfforts(m)
-					return
-				}
-			}
-		}()
+	if c := loadedSnap.Load(); c != nil {
+		return c
 	}
-	return mdev, gen
+	c := readCatalog()
+	loadedSnap.Store(c)
+	return c
+}
+
+// readCatalog reads models.dev's files and what is counted of them, with
+// nothing in it when there is no file to read.
+func readCatalog() *loadedCatalog {
+	held := newShared()
+	d := newCatalogReader(held)
+	// models.dev's v2 models (v2models.go); the media models' prices are
+	// kept apart (media.go), whichever v1 is read, or none
+	v2 := readV2(d)
+	c := &loadedCatalog{media: mediaOf(v2)}
+	// magpie's own, the copy kept of it (last_good.go), OpenCode's, then
+	// the one magpie ships with (bundled.go): a file that can't be read or
+	// parsed is passed over for the next, never read as no catalog
+	for _, read := range []func() map[string]mdProvider{
+		func() map[string]mdProvider { return providersAt(d, CachePath()) },
+		func() map[string]mdProvider { return providersAt(d, lastgood.Bak(CachePath())) },
+		func() map[string]mdProvider { return providersAt(d, opencodeCache()) },
+		func() map[string]mdProvider { return providersIn(d, bundledCatalog()) },
+	} {
+		m := read()
+		if len(m) == 0 {
+			continue
+		}
+		// and the embedding and decision models v1 leaves out, which
+		// models.dev's v2 lists and prices (v2models.go)
+		addV2(m, v2, held)
+		c.mdev = m
+		c.count(readLabs(d), held)
+		break
+	}
+	c.t = held.models.t
+	c.t.clip()
+	return c
 }
 
 // Reset forgets the loaded catalog so the next call re-reads the cache,
@@ -958,12 +853,12 @@ func loadGen() (map[string]mdProvider, int) {
 // for a moment, and would answer for the old catalog meanwhile.
 func Reset() {
 	loadMu.Lock()
-	loaded = false
+	loadedSnap.Store(nil)
+	builtMu.Lock()
 	built = nil
-	gen++
+	builtGen++
+	builtMu.Unlock()
 	resets.Add(1)
-	mdev, images, inputs, windows, outputs, efforts, thinks, names, listed, canonical, labs, normal = nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
-	wholes, dates = nil, nil
 	loadMu.Unlock()
 	if Forget != nil {
 		Forget()
@@ -1028,6 +923,7 @@ func syncLock(ctx context.Context, onlyIfMissing bool) error {
 	// bytes again are only dated now: a Claude account's list asks for a
 	// fetch every 45 minutes (Asked), and each one forgot the parsed
 	// catalog and rewrote every agent's list for nothing changed.
+	keepDropped(probe, b) // before the catalog that has them is gone
 	changed, err := keepFetched(CachePath(), b)
 	if err != nil {
 		return err
@@ -1035,9 +931,9 @@ func syncLock(ctx context.Context, onlyIfMissing bool) error {
 	// the lab catalog beside it is best effort: without it the provider
 	// catalog answers alone, and one kept before is kept
 	labsChanged, _ := syncLabs(ctx)
-	// and v2's embedding models likewise (embeddings.go)
-	embeddingsChanged, _ := syncEmbeddings(ctx)
-	if changed || labsChanged || embeddingsChanged {
+	// and v2's embedding and decision models likewise (v2models.go)
+	v2Changed, _ := syncV2(ctx)
+	if changed || labsChanged || v2Changed {
 		Reset()
 		Touched() // names, reasoning levels and context windows may be others
 	}
@@ -1045,11 +941,11 @@ func syncLock(ctx context.Context, onlyIfMissing bool) error {
 }
 
 // Stale reports whether no catalog exists or the cache is older than a day
-// (fresh.go), or magpie's has no lab catalog or v2 embedding models
-// beside it yet (labs.go, embeddings.go).
+// (fresh.go), or magpie's has no lab catalog or v2 embedding and decision
+// models beside it yet (labs.go, v2models.go).
 func Stale() bool {
 	src := Source()
-	if src == "" || labsMissing() || embeddingsMissing() {
+	if src == "" || labsMissing() || v2Missing() {
 		return true
 	}
 	st, err := os.Stat(src)
@@ -1062,14 +958,14 @@ func Stale() bool {
 // client leaves such a model out of its lists (models-dev.ts, status !==
 // "deprecated").
 func Deprecated(providerID, modelID string) bool {
-	m, ok := load()[providerID].Models[modelID]
+	m, ok := load().mdev[providerID].Models.get(modelID)
 	return ok && m.Status == "deprecated"
 }
 
 // PriceOf is the list price of a models.dev provider's model, if known.
 func PriceOf(providerID, modelID string) (Price, bool) {
-	if p, ok := load()[providerID]; ok {
-		if m, ok := p.Models[modelID]; ok && m.Cost != nil {
+	if p, ok := load().mdev[providerID]; ok {
+		if m, ok := p.Models.get(modelID); ok && m.Cost != nil {
 			return *m.Cost, true
 		}
 	}
@@ -1096,9 +992,9 @@ func TierPrice(std Price, model, tier string, at time.Time) (Price, bool) {
 	if tier == "" || tier == "default" || tier == "auto" {
 		return Price{}, false
 	}
-	all := load()
+	all := load().mdev
 	for _, maker := range []string{"openai", "anthropic"} {
-		m, ok := all[maker].Models[model]
+		m, ok := all[maker].Models.get(model)
 		if !ok || m.Cost == nil || !m.Cost.Same(std) {
 			continue
 		}
@@ -1148,6 +1044,23 @@ var tierTimes = func() map[[2]string][]tierRate {
 	return map[[2]string][]tierRate{{"gpt-6.2-astra", "ultrafast"}: ultra, {"gpt-6.2-sol", "ultrafast"}: ultra}
 }()
 
+// datedTiers are the tiers tierTimes has a rate for, as TierTimes
+// spells them.
+var datedTiers = func() map[string]bool {
+	m := map[string]bool{}
+	for k := range tierTimes {
+		m[k[1]] = true
+	}
+	return m
+}()
+
+// TierDated says whether any model's rate in tier is in tierTimes: when
+// it isn't, TierTimes is (0, -1) for every model and time, so a price
+// cache's key for the tier needs no date.
+func TierDated(tier string) bool {
+	return datedTiers[strings.ToLower(strings.TrimSpace(tier))]
+}
+
 type tierRate struct {
 	From  time.Time // zero: from the start
 	Times float64
@@ -1158,7 +1071,11 @@ type tierRate struct {
 // cache to tell calls on either side of a change apart; 0 when the tier
 // isn't priced that way. A zero at is now.
 func TierTimes(model, tier string, at time.Time) (float64, int) {
-	rates := tierTimes[[2]string{bareID(model), strings.ToLower(strings.TrimSpace(tier))}]
+	t := strings.ToLower(strings.TrimSpace(tier))
+	if !datedTiers[t] { // no model's rate in it: skip bareID's lowercasing, asked per logged call
+		return 0, -1
+	}
+	rates := tierTimes[[2]string{bareID(model), t}]
 	if at.IsZero() {
 		at = time.Now()
 	}
@@ -1169,6 +1086,23 @@ func TierTimes(model, tier string, at time.Time) (float64, int) {
 		}
 	}
 	return x, n
+}
+
+// TierEra is a time at which TierTimes gives era of model's rates in tier,
+// for a cache that kept which one a call was billed at to ask for it again;
+// false when there is no such rate.
+func TierEra(model, tier string, era int) (time.Time, bool) {
+	rates := tierTimes[[2]string{bareID(model), strings.ToLower(strings.TrimSpace(tier))}]
+	if era < 0 || era >= len(rates) {
+		return time.Time{}, false
+	}
+	if at := rates[era].From; !at.IsZero() {
+		return at, true
+	}
+	if era+1 < len(rates) {
+		return rates[era+1].From.Add(-time.Second), true
+	}
+	return time.Now(), true
 }
 
 // planTierTimes are the multiples of a model's Standard rate that a ChatGPT
@@ -1206,13 +1140,21 @@ func PlanTierTimes(model, tier string) (float64, bool) {
 // for a dash, then as the model an entry names as its canonical_model_id
 // (DeepSeek's deepseek-flash is deepseek-v4.1-flash).
 func PricedBy(providers []string, id string) (Price, bool) {
-	all, at := loadGen()
-	return pricedOnce(at, 'p', providers, id, func() (Price, bool) { return pricedBy(all, at, providers, id) })
+	// not through pricedBy: a model list asks for every row's price, and
+	// one more call copied each one again
+	c := load()
+	return c.pricedMemo.once('p', providers, id, func() (Price, bool) { return c.findPrice(providers, id) })
 }
 
-func pricedBy(all map[string]mdProvider, at int, providers []string, id string) (Price, bool) {
+// pricedBy is PricedBy in this catalog.
+func (c *loadedCatalog) pricedBy(providers []string, id string) (Price, bool) {
+	return c.pricedMemo.once('p', providers, id, func() (Price, bool) { return c.findPrice(providers, id) })
+}
+
+func (c *loadedCatalog) findPrice(providers []string, id string) (Price, bool) {
+	all := c.mdev
 	for _, pid := range providers {
-		if m, ok := all[pid].Models[id]; ok && m.Cost != nil {
+		if m, ok := all[pid].Models.get(id); ok && m.Cost != nil {
 			return *m.Cost, true
 		}
 	}
@@ -1222,8 +1164,8 @@ func pricedBy(all map[string]mdProvider, at int, providers []string, id string) 
 	}
 	for _, want := range []string{b, cutAt(b, '('), cutAt(b, ':')} {
 		for _, pid := range providers {
-			if key, ok := priceIndexOf(all, at, pid).bare[want]; ok {
-				return *all[pid].Models[key].Cost, true
+			if key, ok := c.priceIndexOf(pid).bare[want]; ok {
+				return *all[pid].Models.one(key).Cost, true
 			}
 		}
 	}
@@ -1233,8 +1175,8 @@ func pricedBy(all map[string]mdProvider, at int, providers []string, id string) 
 	// lists the id as given, at a price of its own, is still the one asked.
 	want := dashed(b)
 	for _, pid := range providers {
-		if key, ok := priceIndexOf(all, at, pid).dashed[want]; ok {
-			return *all[pid].Models[key].Cost, true
+		if key, ok := c.priceIndexOf(pid).dashed[want]; ok {
+			return *all[pid].Models.one(key).Cost, true
 		}
 	}
 	// and by what models.dev says an entry is (canonical_model_id): DeepSeek
@@ -1242,18 +1184,18 @@ func pricedBy(all map[string]mdProvider, at int, providers []string, id string) 
 	// deepseek/deepseek-v4.1-flash, the id WorkBuddy and the relays serve it
 	// under, and lists no deepseek-v4.1-flash of its own (#1520). Only where
 	// nothing above priced it, so an id a vendor lists keeps its own price.
-	if pr, ok := canonicallyPriced(all, at, providers, b); ok {
+	if pr, ok := c.canonicallyPriced(providers, b); ok {
 		return pr, true
 	}
 	// and a relay's rename of a model none of them lists as given
 	// (claude-deepseek-v4.1-flash[1M] is deepseek-v4.1-flash, #1383)
-	if r, _, ok := renamed(b); ok {
-		return PricedBy(providers, r)
+	if r, _, ok := c.renamed(b); ok {
+		return c.pricedBy(providers, r)
 	}
 	// A dotted version can be known only after the window mark comes off,
 	// too. A listed window variant still stands as its own model.
-	if r, _ := unmarked(b); r != b && !knownModel(b) {
-		return PricedBy(providers, r)
+	if r, _ := unmarked(b); r != b && !c.knownModel(b) {
+		return c.pricedBy(providers, r)
 	}
 	return Price{}, false
 }
@@ -1276,21 +1218,17 @@ type priceIndex struct {
 	canonSnap map[string]*Price
 }
 
-var priceIndexes struct {
+// priceIndexes are the priceIndex made so far, by provider.
+type priceIndexes struct {
 	sync.Mutex
-	gen int
-	by  map[string]*priceIndex
+	by map[string]*priceIndex
 }
 
-// priceIndexOf is pid's priceIndex in all, the catalog loaded at Reset
-// count at.
-func priceIndexOf(all map[string]mdProvider, at int, pid string) *priceIndex {
-	priceIndexes.Lock()
-	defer priceIndexes.Unlock()
-	if priceIndexes.by == nil || priceIndexes.gen != at {
-		priceIndexes.gen, priceIndexes.by = at, map[string]*priceIndex{}
-	}
-	if x, ok := priceIndexes.by[pid]; ok {
+// priceIndexOf is pid's priceIndex.
+func (c *loadedCatalog) priceIndexOf(pid string) *priceIndex {
+	c.priceIndexes.Lock()
+	defer c.priceIndexes.Unlock()
+	if x, ok := c.priceIndexes.by[pid]; ok {
 		return x
 	}
 	x := &priceIndex{bare: map[string]string{}, dashed: map[string]string{}, canon: map[string]*Price{}, canonDashed: map[string]*Price{}, canonSnap: map[string]*Price{}}
@@ -1308,7 +1246,7 @@ func priceIndexOf(all map[string]mdProvider, at int, pid string) *priceIndex {
 			(*by)[k] = nil
 		}
 	}
-	for key, m := range all[pid].Models {
+	for key, m := range c.mdev[pid].Models.all() {
 		if m.Cost == nil {
 			continue
 		}
@@ -1319,14 +1257,17 @@ func priceIndexOf(all map[string]mdProvider, at int, pid string) *priceIndex {
 		if !ok || !strings.EqualFold(maker, pid) || m.Cost.Same(Price{}) {
 			continue
 		}
-		c := bareID(m.Canonical)
-		agree(&x.canon, c, m.Cost)
-		agree(&x.canonDashed, dashed(c), m.Cost)
-		if sn := snapshotOf(dashed(c)); sn != dashed(c) {
+		canon := bareID(m.Canonical)
+		agree(&x.canon, canon, m.Cost)
+		agree(&x.canonDashed, dashed(canon), m.Cost)
+		if sn := snapshotOf(dashed(canon)); sn != dashed(canon) {
 			agree(&x.canonSnap, sn, m.Cost)
 		}
 	}
-	priceIndexes.by[pid] = x
+	if c.priceIndexes.by == nil {
+		c.priceIndexes.by = map[string]*priceIndex{}
+	}
+	c.priceIndexes.by[pid] = x
 	return x
 }
 
@@ -1341,7 +1282,7 @@ func priceIndexOf(all map[string]mdProvider, at int, pid string) *priceIndex {
 // its id is priced at its maker's, as it was. A vendor listing several
 // entries under one canonical at different prices names none of them:
 // which one was called isn't known.
-func canonicallyPriced(all map[string]mdProvider, at int, providers []string, b string) (Price, bool) {
+func (c *loadedCatalog) canonicallyPriced(providers []string, b string) (Price, bool) {
 	for _, by := range []func(*priceIndex) (*Price, bool){
 		func(x *priceIndex) (*Price, bool) { p, ok := x.canon[b]; return p, ok },
 		func(x *priceIndex) (*Price, bool) { p, ok := x.canonDashed[dashed(b)]; return p, ok },
@@ -1351,7 +1292,7 @@ func canonicallyPriced(all map[string]mdProvider, at int, providers []string, b 
 		func(x *priceIndex) (*Price, bool) { p, ok := x.canonSnap[dashed(b)]; return p, ok },
 	} {
 		for _, pid := range providers {
-			if p, ok := by(priceIndexOf(all, at, pid)); ok && p != nil {
+			if p, ok := by(c.priceIndexOf(pid)); ok && p != nil {
 				return *p, true
 			}
 		}
@@ -1365,16 +1306,15 @@ type madeBy struct{ makers, owners []string }
 
 // makerOwners are, by bare id and by that id with its dots as dashes, the
 // makers of the models models.dev's providers list and those of the
-// providers that are a maker's own API, for the Reset count gen: an entry
+// providers that are a maker's own API: an entry
 // whose canonical_model_id names the provider listing it, or one it is an
 // API of, as its maker (deepseek's deepseek-flash, deepseek/deepseek-v4.1-flash-1017;
 // meta's muse-spark-1.2; stepfun-ai's step-5-preview), under the entry's
 // id and its canonical's. An entry at $0 counts for neither: a maker's
 // free tier (nvidia's) is not what the model costs.
-var makerOwners struct {
-	sync.Mutex
-	gen int
-	by  map[string]*madeBy
+type makerOwners struct {
+	once sync.Once
+	by   map[string]*madeBy
 }
 
 // ownAPI is whether the models.dev provider pid is maker's own API: its
@@ -1388,10 +1328,8 @@ func ownAPI(pid, maker string) bool {
 
 // madeByOf is who the bare id b is made and listed as their own by, nil
 // when no provider lists it as its own.
-func madeByOf(all map[string]mdProvider, at int, b string) *madeBy {
-	makerOwners.Lock()
-	defer makerOwners.Unlock()
-	if makerOwners.by == nil || makerOwners.gen != at {
+func (c *loadedCatalog) madeByOf(b string) *madeBy {
+	c.makerOwners.once.Do(func() {
 		by := map[string]*madeBy{}
 		add := func(k, maker, pid string) {
 			for _, k := range []string{k, dashed(k)} {
@@ -1408,8 +1346,8 @@ func madeByOf(all map[string]mdProvider, at int, b string) *madeBy {
 				}
 			}
 		}
-		for pid, p := range all {
-			for key, m := range p.Models {
+		for pid, p := range c.mdev {
+			for key, m := range p.Models.all() {
 				maker, _, ok := strings.Cut(m.Canonical, "/")
 				if !ok || !ownAPI(pid, maker) || m.Cost == nil || m.Cost.Same(Price{}) {
 					continue
@@ -1423,12 +1361,12 @@ func madeByOf(all map[string]mdProvider, at int, b string) *madeBy {
 			slices.Sort(x.makers)
 			slices.Sort(x.owners)
 		}
-		makerOwners.gen, makerOwners.by = at, by
-	}
-	if x := makerOwners.by[b]; x != nil {
+		c.makerOwners.by = by
+	})
+	if x := c.makerOwners.by[b]; x != nil {
 		return x
 	}
-	return makerOwners.by[dashed(b)]
+	return c.makerOwners.by[dashed(b)]
 }
 
 // MakerPriced is the list price the model's own maker gives it: priced by
@@ -1440,32 +1378,66 @@ func madeByOf(all map[string]mdProvider, at int, b string) *madeBy {
 // $0.30/$1.20, DeepSeek's own price is $0.15/$0.60 (bestony on Discord: a
 // Command Code call costed at the model's official price), and Meta's
 // muse-spark-1.2 and Sakana's fugu-ultra, which no maker preset lists, are
-// priced too. False when no provider lists it as its own, or none of
-// those prices it.
+// priced too. An id its maker sold and lists no more is at what the maker
+// last charged for it (MakerLastPriced). False when no provider is known to
+// have listed it as its own, or none of those prices it.
 func MakerPriced(prefer []string, id string) (Price, bool) {
-	all, at := loadGen()
-	return pricedOnce(at, 'm', prefer, id, func() (Price, bool) { return makerPriced(all, at, prefer, id) })
+	c := load()
+	if pr, ok := c.makerPricedNow(prefer, id); ok {
+		return pr, true
+	}
+	return c.makerLastPriced(prefer, id)
 }
 
-func makerPriced(all map[string]mdProvider, at int, prefer []string, id string) (Price, bool) {
+// MakerPricedNow is MakerPriced for a model its maker lists now.
+func MakerPricedNow(prefer []string, id string) (Price, bool) {
+	return load().makerPricedNow(prefer, id)
+}
+
+func (c *loadedCatalog) makerPricedNow(prefer []string, id string) (Price, bool) {
+	return c.pricedMemo.once('m', prefer, id, func() (Price, bool) { return c.makerPriced(prefer, id, false) })
+}
+
+// MakerLastPriced is MakerPriced for one it lists no more, at what it last
+// charged for that very id (maker_kept.go). A caller that knows who serves
+// the model asks what that one lists it at first.
+func MakerLastPriced(prefer []string, id string) (Price, bool) {
+	return load().makerLastPriced(prefer, id)
+}
+
+func (c *loadedCatalog) makerLastPriced(prefer []string, id string) (Price, bool) {
+	return c.pricedMemo.once('k', prefer, id, func() (Price, bool) { return c.makerPriced(prefer, id, true) })
+}
+
+// makerPriced is MakerPricedNow, or MakerLastPriced with last.
+func (c *loadedCatalog) makerPriced(prefer []string, id string, last bool) (Price, bool) {
 	b := bareID(id)
 	if r, ok := unprofiled(b); ok {
 		b = r
 	}
-	x := madeByOf(all, at, b)
-	if x == nil {
-		return Price{}, false
-	}
-	var asked []string
-	for _, pid := range prefer {
-		if slices.ContainsFunc(x.makers, func(mk string) bool { return ownAPI(pid, mk) }) {
-			asked = append(asked, pid)
+	if x := c.madeByOf(b); x != nil && !last {
+		var asked []string
+		for _, pid := range prefer {
+			if slices.ContainsFunc(x.makers, func(mk string) bool { return ownAPI(pid, mk) }) {
+				asked = append(asked, pid)
+			}
+		}
+		for _, pid := range append(asked, x.owners...) {
+			if pr, ok := c.pricedBy([]string{pid}, id); ok {
+				return pr, true
+			}
 		}
 	}
-	for _, pid := range append(asked, x.owners...) {
-		if pr, ok := PricedBy([]string{pid}, id); ok {
-			return pr, true
-		}
+	// one its maker sold is itself, not a rename of another
+	if pr, now, ok := c.keptPriced(prefer, bareID(id)); ok {
+		return pr, now != last
+	}
+	// a relay's rename and a window mark are read as PricedBy reads them
+	if r, _, ok := c.renamed(b); ok {
+		return c.makerPriced(prefer, r, last)
+	}
+	if r, _ := unmarked(b); r != b && !c.knownModel(b) {
+		return c.makerPriced(prefer, r, last)
 	}
 	return Price{}, false
 }
@@ -1489,8 +1461,8 @@ func dashed(id string) string { return strings.ReplaceAll(id, ".", "-") }
 // Contributor, #2168), not the OpenAI-compatible one the rest of its
 // models go through.
 func APIOf(providerID, modelID string) string {
-	if p, ok := load()[providerID]; ok {
-		if m, ok := p.Models[modelID]; ok && m.Provider != nil {
+	if p, ok := load().mdev[providerID]; ok {
+		if m, ok := p.Models.get(modelID); ok && m.Provider != nil {
 			switch m.Provider.NPM {
 			case "@ai-sdk/openai":
 				return "responses"
@@ -1516,23 +1488,36 @@ func Provider(id string) []Model {
 // reads it: every provider's model list is built from it on each look at
 // the catalog, and the copies were a third of what building them took.
 func ProviderShared(id string) []Model {
-	loadMu.Lock()
+	builtMu.RLock()
 	out, ok := built[id]
-	at := gen
-	loadMu.Unlock()
+	at := builtGen
+	builtMu.RUnlock()
 	if ok {
 		return out
 	}
-	out = slices.Clip(provider(load(), id))
-	loadMu.Lock()
-	if at == gen {
+	out = slices.Clip(provider(load().mdev, id))
+	builtMu.Lock()
+	if at == builtGen {
 		if built == nil {
 			built = map[string][]Model{}
 		}
 		built[id] = out
 	}
-	loadMu.Unlock()
+	builtMu.Unlock()
 	return out
+}
+
+// ProviderPassing is ProviderShared for a caller going through every
+// provider's list once: one that nobody asked for by itself is made and
+// let go, not kept. Those of the providers the user has none of were 9 MB.
+func ProviderPassing(id string) []Model {
+	builtMu.RLock()
+	out, ok := built[id]
+	builtMu.RUnlock()
+	if ok {
+		return out
+	}
+	return provider(load().mdev, id)
 }
 
 func provider(all map[string]mdProvider, id string) []Model {
@@ -1541,7 +1526,7 @@ func provider(all map[string]mdProvider, id string) []Model {
 		return nil
 	}
 	var out []Model
-	for _, m := range p.Models {
+	for _, m := range p.Models.all() {
 		if !textModel(m) {
 			continue
 		}
@@ -1581,7 +1566,7 @@ func mistralSeesImages(m *Model) {
 // ProviderName is a models.dev provider's display name ("GitHub Copilot"
 // for "github-copilot"), or "" when the catalog doesn't know it.
 func ProviderName(id string) string {
-	return load()[id].Name
+	return load().mdev[id].Name
 }
 
 // Thinks reports whether models.dev says a model of this id reasons, as
@@ -1589,26 +1574,51 @@ func ProviderName(id string) string {
 // it levels; for a vendor it doesn't list, serving a model it knows from
 // others.
 func Thinks(id string) bool {
-	load()
-	v, _ := lookup(id, thinks)
+	c := load()
+	v, _ := lookup(c, id, c.thinks)
 	return v
 }
 
 // NameOf is the name models.dev gives a model of this id, as most of the
 // providers it lists serving it do, matched as SeesImages matches it:
 // without a vendor's prefix, in any case. "" when no provider names it
-// other than by its id.
+// other than by its id. Never a release the id doesn't say (overdated):
+// one spelling's name is read for another's.
 func NameOf(id string) string {
-	load()
+	return load().nameOf(id)
+}
+
+// nameOf is NameOf in this catalog.
+func (c *loadedCatalog) nameOf(id string) string {
+	n := c.givenName(id)
+	if cut, ok := overdated(id, n); ok {
+		return cut
+	}
+	return n
+}
+
+// givenName is the name the catalog's entries give id, whatever release
+// it says.
+func (c *loadedCatalog) givenName(id string) string {
 	b := bareID(id)
-	if n, ok := found(b, names); ok {
+	if n, ok := found(b, c.names); ok {
 		return n
 	}
-	r, w, ok := renamedBy(b, false)
+	if s, ok := c.normalFor(b); ok && !snapshotted(b) && SameModel(s) == SameModel(b) {
+		// another spelling of a model it names: Claude Code's
+		// claude-mythos-5-2 is the claude-mythos-5.2 a router lists.
+		// A snapshot's dated id (Ark's kimi-k3-1-pro-261024, or
+		// OpenAI's gpt-6.1-sol-2026-09-29, which normalFor reads
+		// without its date) is not the model's name: it keeps its id
+		if n, ok := found(s, c.names); ok {
+			return n
+		}
+	}
+	r, w, ok := c.renamedBy(b, false)
 	if !ok {
 		return ""
 	}
-	n, _ := found(r, names)
+	n, _ := found(r, c.names)
 	if n != "" && w > 0 {
 		// two of a relay's models apart by their window alone read apart:
 		// "DeepSeek V4.1 Flash [1M]", the mark as the id writes it
@@ -1623,39 +1633,94 @@ func NameOf(id string) string {
 // its providers spell it (the normal index normalFor reads). Lowercase,
 // without a vendor's prefix; "" when it knows the model by no spelling.
 func Spelling(id string) string {
-	load()
-	return normal[SameModel(id)]
+	return load().normal[SameModel(id)]
 }
 
 // Named gives a model the list names by its id alone the name models.dev
 // knows it by (NameOf), so one model reads the same under every provider:
 // a GLM Coding Plan's glm-5-turbo, which Zhipu's catalog doesn't list, is
-// GLM-5-Turbo as ZCode's is. Its id, and where requests go, stay as they
-// are. A supplemented name shared by different ids falls back to the id.
+// GLM-5-Turbo as ZCode's is; one models.dev doesn't name has the name its
+// maker's way of naming gives it (NameFor). A name the list gives that is
+// the maker's written another way (respelled) is the maker's: Codex's
+// "GPT-6.2-Sol" is GPT-6.2 Sol. Its id, and where requests go, stay as
+// they are. A supplemented name shared by different ids falls back to the
+// list's own, or the id.
 // Already named models in reserved count toward collisions but stay as given.
 func Named(ms []Model, reserved ...Model) []Model {
-	out := slices.Clone(ms)
+	return NamedOwned(slices.Clone(ms), reserved...)
+}
+
+// NamedOwned is Named for a list the caller owns, named where it lies: a
+// provider's list fresh from Decorate was copied again whole for its
+// names, 1.2 GB of what a live magpie allocated in two hours.
+func NamedOwned(ms []Model, reserved ...Model) []Model {
+	out := ms
+	if len(ms) == 0 {
+		return out
+	}
+	cat := load()
 	fallback := make([]string, len(ms))
 	for i, m := range ms {
-		if m.Name == "" || m.Name == m.ID {
-			fallback[i] = NameOf(m.ID)
+		if m.Name == "" || m.Name == m.ID || idLike(m.Name) {
+			// a name that is an id, this one's or another spelling's
+			// (Volcengine's deepseek-v4-1-flash for its
+			// deepseek-v4-1-flash-260910, a host's
+			// deepseek/deepseek-v4.1-flash), is no name: the model's
+			// own, or the list's where none is known
+			fallback[i] = cat.nameFor(m.ID)
+		} else if n := cat.nameOf(m.ID); n != "" && respelled(m.Name, n) {
+			// the maker's name, as a list writes it its own way:
+			// Codex's "GPT-6.2-Sol" is GPT-6.2 Sol, Kimi's "K3" Kimi K3
+			fallback[i] = n
+		} else if c, ok := overdated(m.ID, m.Name); ok {
+			// a name that says a release its id doesn't (OpenCode
+			// Go's "DeepSeek V4.1 Flash 1214" for deepseek-v4.1-flash,
+			// which goes stale when the alias moves on) is the
+			// model's, or the list's without that release
+			if n := cat.nameFor(m.ID); n != "" {
+				c = n
+			}
+			fallback[i] = c
 		}
 	}
-	fillNames(out, fallback, reserved...)
+	fillNames(cat, out, fallback, true, reserved...)
 	return out
 }
 
-// fillNames applies catalog names without giving different ids the same
-// name. The ids are reserved too, so falling back to one cannot collide
-// with another model's supplemented name. The caller owns ms.
-func fillNames(ms []Model, fallback []string, reserved ...Model) {
-	owners := make(map[string]string)
-	collisions := make(map[string]bool)
+// fillNames applies catalog names without giving different models the
+// same name. The ids are reserved too, so falling back to one cannot
+// collide with another model's supplemented name. Ids of one model,
+// spelt apart (sameModelKey: deepseek-v4.1-flash and
+// deepseek/deepseek-v4.1-flash, glm-5-turbo and GLM-5-Turbo), share its
+// name: they are one model. Where different models would share one, the
+// model a name is the list's own for or an id of keeps it; where none
+// is, the one it is most the name of (nameClaim: an alias over its dated
+// snapshot, the catalog's spelling over another), when one is; the
+// others keep the list's name, or their id (shangyuan0818 on Discord: a
+// relay listing both deepseek-v4.1-flash and
+// deepseek/deepseek-v4.1-flash, or claude-haiku-4-5 and its
+// claude-haiku-4-5-20251001, showed every one of them by its id). A name
+// the list itself gives different models is no more theirs than one the
+// catalog would: each falls to the maker's name, where no other model
+// has it, or its id. A name that hides a date or release of its id
+// (unhidden) gives way first. Those two only where judged: Decorate's
+// names are an Azure deployment's as the user named it, or go on to
+// NamedOwned. The caller owns ms. cat is nil where not judged: a catalog is
+// then loaded only for a name two models share, so a list with none keeps
+// no idle one awake (dropIdleLoad).
+func fillNames(cat *loadedCatalog, ms []Model, fallback []string, judged bool, reserved ...Model) {
+	// each model claims its id and its name: sized for them at once, not
+	// grown by doubling on every list
+	owners := make(map[string]string, 2*(len(ms)+len(reserved)))
+	var collisions map[string]bool
 	claim := func(name, id string) {
 		if name == "" {
 			return
 		}
-		if owner, ok := owners[name]; ok && owner != id {
+		if owner, ok := owners[name]; ok && owner != id && sameModelKey(owner) != sameModelKey(id) {
+			if collisions == nil {
+				collisions = map[string]bool{}
+			}
 			collisions[name] = true
 		}
 		owners[name] = id
@@ -1664,23 +1729,248 @@ func fillNames(ms []Model, fallback []string, reserved ...Model) {
 		claim(m.ID, m.ID)
 		claim(m.Name, m.ID)
 	}
+	// a list's own name that hides a date or release of the model's id
+	// (unhidden) gives way to the maker's name that says it, or the id;
+	// a catalog's name is that catalog's for the id, and stands
+	var hid []bool
 	for i, m := range ms {
 		claim(m.ID, m.ID)
 		name := m.Name
 		if fallback[i] != "" {
 			name = fallback[i]
 		}
+		if judged && fallback[i] == "" {
+			if n, ok := unhidden(cat, m.ID, name); ok {
+				if hid == nil {
+					hid = make([]bool, len(ms))
+				}
+				hid[i], fallback[i], name = true, n, n
+			}
+		}
 		claim(name, m.ID)
+	}
+	var keeps map[string]string
+	if collisions != nil {
+		if cat == nil {
+			cat = load()
+		}
+		keeps = keepers(cat, ms, fallback, reserved, collisions, judged)
+	}
+	if judged && collisions != nil {
+		unshared(cat, ms, fallback, owners, collisions, keeps)
 	}
 	for i, name := range fallback {
 		if name == "" {
 			continue
 		}
-		if collisions[name] {
-			name = ms[i].ID
+		if collisions[name] && keeps[name] != sameModelKey(ms[i].ID) {
+			// the list's own name, or the id for one it didn't name, or
+			// named by an id (Volcengine's deepseek-v4-1-flash for its
+			// deepseek-v4-1-flash-261017), which would read as that one,
+			// or one that hides the id's date or says one it doesn't
+			name = ms[i].Name
+			if name == "" || idLike(name) || hid != nil && hid[i] {
+				name = ms[i].ID
+			} else if _, ok := overdated(ms[i].ID, name); ok {
+				// nor one that says a release the id doesn't
+				name = ms[i].ID
+			}
 		}
 		ms[i].Name = name
 	}
+}
+
+// keepers is, for each name different models would share, the
+// sameModelKey of the model that keeps it, "" for none: the one models
+// whose own name or id it is are of (fixed), when they are one model;
+// else the one nameClaim puts first alone.
+func keepers(cat *loadedCatalog, ms []Model, fallback []string, reserved []Model, collisions map[string]bool, judged bool) map[string]string {
+	type claims struct {
+		fixed, best string
+		fixedApart  bool
+		top, at     int      // the best claim's rank, and how many models have it
+		ids         []string // the ids that fixed it
+	}
+	by := map[string]*claims{}
+	of := func(name string) *claims {
+		c := by[name]
+		if c == nil {
+			c = &claims{top: -1}
+			by[name] = c
+		}
+		return c
+	}
+	fixed := func(name, id string) {
+		if !collisions[name] {
+			return
+		}
+		c, k := of(name), sameModelKey(id)
+		if c.fixed != "" && c.fixed != k {
+			c.fixedApart = true
+		}
+		c.fixed = k
+		c.ids = append(c.ids, id)
+	}
+	for _, m := range reserved {
+		fixed(m.ID, m.ID)
+		fixed(m.Name, m.ID)
+	}
+	var cut []int
+	for i, m := range ms {
+		fixed(m.ID, m.ID)
+		if fallback[i] == "" {
+			fixed(m.Name, m.ID)
+		} else if c, ok := overdated(m.ID, m.Name); ok && judged && nameKey(c) == nameKey(fallback[i]) {
+			cut = append(cut, i)
+		}
+	}
+	// the list's own name without a release the id doesn't say is
+	// still the list's (OpenCode Go's "DeepSeek V4.1 Flash 1214" for
+	// deepseek-v4.1-flash, beside DeepSeek's unnamed deepseek-flash),
+	// where no model has it as written
+	written := map[string]bool{}
+	for name, c := range by {
+		written[name] = c.fixed != ""
+	}
+	for _, i := range cut {
+		if !written[fallback[i]] {
+			fixed(fallback[i], ms[i].ID)
+		}
+	}
+	seen := map[string]map[string]bool{}
+	for i, m := range ms {
+		name := fallback[i]
+		if !collisions[name] {
+			continue
+		}
+		k := sameModelKey(m.ID)
+		if seen[name][k] {
+			continue // one model, however many spellings
+		}
+		if seen[name] == nil {
+			seen[name] = map[string]bool{}
+		}
+		seen[name][k] = true
+		c, r := of(name), nameClaim(cat, m.ID)
+		switch {
+		case r > c.top:
+			c.best, c.top, c.at = k, r, 1
+		case r == c.top:
+			c.at++
+		}
+	}
+	out := make(map[string]string, len(by))
+	for name, c := range by {
+		switch {
+		case c.fixedApart:
+			// named alike by a list: the model it is the maker's name
+			// for, when one is (a relay's DeepSeek V4.1 Flash for both
+			// deepseek-v4.1-flash and its -fast)
+			if !judged {
+				break
+			}
+			if k := makersOwn(cat, name, c.ids); k != "" {
+				out[name] = k
+			}
+		case c.fixed != "":
+			out[name] = c.fixed
+		case c.at == 1:
+			out[name] = c.best
+		}
+	}
+	return out
+}
+
+// unshared names each model that gives way on a name its list gave
+// different models too (a relay naming deepseek-v4.1-flash and its
+// -value both DeepSeek V4.1 Flash; #1119's two rows of one name): by its
+// maker's name where that is no other model's and no other one giving
+// way would take it too, else by its id. Which takes what doesn't hang
+// on the list's order.
+func unshared(cat *loadedCatalog, ms []Model, fallback []string, owners map[string]string, collisions map[string]bool, keeps map[string]string) {
+	var lost map[int]string
+	takers := map[string]map[string]bool{}
+	for i, m := range ms {
+		if fallback[i] != "" || !collisions[m.Name] || keeps[m.Name] == sameModelKey(m.ID) {
+			continue
+		}
+		if lost == nil {
+			lost = map[int]string{}
+		}
+		n := cat.nameFor(m.ID)
+		lost[i] = n
+		if n != "" {
+			if takers[n] == nil {
+				takers[n] = map[string]bool{}
+			}
+			takers[n][sameModelKey(m.ID)] = true
+		}
+	}
+	for i, n := range lost {
+		k := sameModelKey(ms[i].ID)
+		ms[i].Name = ms[i].ID
+		if n == "" || collisions[n] || len(takers[n]) > 1 {
+			continue
+		}
+		if o, ok := owners[n]; ok && sameModelKey(o) != k {
+			continue
+		}
+		ms[i].Name = n
+	}
+}
+
+// makersOwn is the sameModelKey of the one model among ids that name is
+// the maker's name for (NameFor), "" for none or for different ones.
+func makersOwn(cat *loadedCatalog, name string, ids []string) string {
+	own := ""
+	for _, id := range ids {
+		n := cat.nameFor(id)
+		if n == "" || nameKey(n) != nameKey(name) {
+			continue
+		}
+		k := sameModelKey(id)
+		if own != "" && own != k {
+			return ""
+		}
+		own = k
+	}
+	return own
+}
+
+// sameModelKey is what ids of one model share: SameModel's key without
+// its dashes (Cerebras' qwen-3.8-27b, Alibaba's qwen3.8-27b), or a dated
+// snapshot's bare id, which is a model of its own beside the alias that
+// moves (claude-haiku-4-5-20251001 beside claude-haiku-4-5). A word more
+// is another model (deepseek-v4.1-flash-fast, #1119).
+func sameModelKey(id string) string {
+	if b := bareID(id); snapshotted(b) {
+		return b
+	}
+	return strings.ReplaceAll(SameModel(id), "-", "")
+}
+
+// nameClaim ranks how much a model's name is this id's, of ids of
+// different models given one name: an alias over a dated snapshot, the
+// spelling models.dev gives the model most over another. Snapshots alone
+// rank alike, and keep their ids.
+func nameClaim(cat *loadedCatalog, id string) int {
+	b := bareID(id)
+	switch {
+	case snapshotted(b):
+		// snapshots of one day's models are told apart by their ids
+		return 0
+	case cat.normal[SameModel(id)] == b:
+		return 2
+	}
+	return 1
+}
+
+// idLike is whether a list's name for a model is written as an id is:
+// lowercase, with no space ("deepseek/deepseek-v4.1-flash",
+// "deepseek-v4-1-flash"). A maker that writes its model's name so
+// (OpenAI's o3, gpt-oss-120b) has it back from the catalog.
+func idLike(name string) bool {
+	return name != "" && name == strings.ToLower(name) && !strings.ContainsFunc(name, unicode.IsSpace)
 }
 
 // Knows reports whether models.dev lists a model of this id at all, under
@@ -1688,7 +1978,15 @@ func fillNames(ms []Model, fallback []string, reserved ...Model) {
 //
 // A model it lists under another spelling alone (normalFor) counts.
 func Knows(id string) bool {
-	return ContextOf(id) > 0 || len(EffortsOf(id)) > 0 || Thinks(id)
+	c := load()
+	if c.contextOf(id) > 0 {
+		return true
+	}
+	if e, _ := lookup(c, id, c.efforts); len(e) > 0 {
+		return true
+	}
+	v, _ := lookup(c, id, c.thinks)
+	return v
 }
 
 // IsOneOf reports whether the model of this id is one of ids (bare,
@@ -1698,8 +1996,7 @@ func Knows(id string) bool {
 // rule kept for some models by name reaches them on a relay that renames
 // them.
 func IsOneOf(id string, ids map[string]bool) bool {
-	load()
-	_, ok := lookup(id, ids)
+	_, ok := lookup(load(), id, inMap(ids))
 	return ok
 }
 
@@ -1710,33 +2007,21 @@ func IsOneOf(id string, ids map[string]bool) bool {
 // so reaches a model newer than any list: provider.OffersUltra's every GPT
 // Sol, Astra and Terra.
 func IsOneLike(id string, like func(bare string) bool) bool {
-	load()
-	_, ok := lookupBy(bareID(id), func(b string) (bool, bool) { return true, like(b) }, true, true)
+	_, ok := lookupBy(load(), bareID(id), func(b string) (bool, bool) { return true, like(b) }, true)
 	return ok
-}
-
-// KnowsAsWritten is Knows without another spelling (normalFor): the
-// usage report sends a model's id only when models.dev knows it as
-// written, so an id a user typed that only folds into a known one
-// ("Kimi K3.1 Pro 261024") is not sent.
-func KnowsAsWritten(id string) bool {
-	if contextAs(id, false) > 0 {
-		return true
-	}
-	load()
-	if e, _ := lookupAs(id, efforts, false); len(e) > 0 {
-		return true
-	}
-	v, _ := lookupAs(id, thinks, false)
-	return v
 }
 
 // Lists reports whether models.dev lists a model by this very id (its
 // last part, any case), not one found by another spelling: claude-opus-5.5
 // only when that is how one of its providers spells it.
 func Lists(id string) bool {
-	load()
-	return listed[bareID(id)]
+	return load().isListed(bareID(id))
+}
+
+// ListsWhole is Lists by the whole id: a listed name with a path before it
+// isn't listed, for the path can be the user's own.
+func ListsWhole(id string) bool {
+	return !strings.Contains(id, "/") && Lists(id)
 }
 
 // SeesImages reports whether models.dev says a model of this id takes
@@ -1744,8 +2029,8 @@ func Lists(id string) bool {
 // doesn't list, serving a model it knows from others ("z-ai/glm-5.3" is
 // glm-5.3).
 func SeesImages(id string) bool {
-	load()
-	v, _ := lookup(id, images)
+	c := load()
+	v, _ := lookup(c, id, c.images)
 	return v
 }
 
@@ -1755,19 +2040,53 @@ func SeesImages(id string) bool {
 // own list gives no date is dated as models.dev dates it. "" when it
 // doesn't know the model or gives no date.
 func ReleasedOf(id string) string {
-	load()
-	v, _ := lookup(id, dates)
+	c := load()
+	v, _ := lookup(c, id, c.dates)
 	return v
 }
 
 // InputsOf is what models.dev says a model of this id takes (text, image,
 // audio, video, pdf), as most of the providers it lists serving it do,
-// found as SeesImages finds it; nil when it doesn't know the model. The
-// list is shared: the caller only reads it.
+// and the audio and video its maker's lab file lists (labMedia), found as
+// SeesImages finds it; nil when it doesn't know the model. The list is
+// shared: the caller only reads it.
 func InputsOf(id string) []string {
-	load()
-	v, _ := lookup(id, inputs)
+	c := load()
+	v, _ := lookup(c, id, c.inputs)
 	return v
+}
+
+// labMedia adds to inputs, by bare id, the audio and video the model's
+// maker lists it taking (models.dev's lab file, models.json) that most of
+// the providers serving it leave out. Relays copy a model's kinds in part,
+// so a vote of them lost what the model takes: GPT-6.3 Astra Healthcare's
+// audio went to one relay's "text" against OpenAI's own list, and
+// Phi-4-multimodal's to nano-gpt's (ZtqLoXBN9yuE on X: Astra takes audio,
+// and magpie said images and text only). Only audio and video are
+// added, the kinds a model's media are read as (the gateway's audioOn and
+// videoInput, the GUI's chips): images have their own vote (SeesImages),
+// and a pdf is lost to a translated request (#5452), so more of them is
+// not the vendor's word made good. A model no provider lists kinds for
+// is left as it is, with no list to add to; one only its lab lists has
+// the lab's list already (load).
+func (c *loadedCatalog) labMedia(labFile map[string]mdModel, held *shared) {
+	for id, x := range labFile {
+		i, ok := c.at[bareID(id)]
+		if !ok || c.facts[i].inputs == 0 {
+			continue
+		}
+		have := held.models.t.lists[c.facts[i].inputs]
+		lab := Kinds(x.Modalities.Input)
+		var add []string
+		for _, k := range []string{"audio", "video"} {
+			if slices.Contains(lab, k) && !slices.Contains(have, k) {
+				add = append(add, k)
+			}
+		}
+		if len(add) > 0 {
+			c.facts[i].inputs = held.models.list(held.list(kindOrder(append(slices.Clone(have), add...))))
+		}
+	}
 }
 
 // kindOrder is a list of kinds in one order, text, image, audio, video
@@ -1803,7 +2122,7 @@ func kindOrder(ks []string) []string {
 // Last, a model it lists under another spelling (normalFor): Volcengine
 // Ark's kimi-k3-1-pro-261024 has kimi-k3.1-pro's window. A window the
 // vendor's own list gives is read before this, by the caller, and stays.
-func ContextOf(id string) int { return contextAs(id, true) }
+func ContextOf(id string) int { return load().contextOf(id) }
 
 // WholeOf is the context window, prompt and reply together, that
 // models.dev gives model id beside an input limit of window: 1050000 for
@@ -1817,70 +2136,60 @@ func WholeOf(id string, window int) int {
 	if window <= 0 {
 		return 0
 	}
-	load()
-	return wholeIn(bareID(id), window, true)
+	return load().wholeIn(bareID(id), window, true)
 }
 
-func wholeIn(b string, window int, spellings bool) int {
-	if w, ok := found(b, wholes); ok {
+func (c *loadedCatalog) wholeIn(b string, window int, spellings bool) int {
+	if w, ok := found(b, inMap(c.wholes)); ok {
 		return w[window]
 	}
 	if !spellings {
 		return 0
 	}
-	if r, _, ok := renamed(b); ok {
-		if w := wholeIn(r, window, false); w > 0 {
+	if r, _, ok := c.renamed(b); ok {
+		if w := c.wholeIn(r, window, false); w > 0 {
 			return w
 		}
 	}
-	if n, ok := normalFor(b); ok {
-		return wholeIn(n, window, false)
+	if n, ok := c.normalFor(b); ok {
+		return c.wholeIn(n, window, false)
 	}
 	if t, ok := untagged(b); ok {
-		return wholeIn(t, window, true)
+		return c.wholeIn(t, window, true)
 	}
 	return 0
 }
 
-// contextAs is ContextOf, with another spelling (normalFor), the model
-// the user said it is the same as (UserSame) and a tag in brackets taken
-// off (untagged) only when spellings is true.
-func contextAs(id string, spellings bool) int {
-	load()
-	return contextIn(bareID(id), spellings, spellings)
-}
+func (c *loadedCatalog) contextOf(id string) int { return c.contextIn(bareID(id), true) }
 
-// contextIn is contextAs for a bare id, the user's word (UserSame) heard
+// contextIn is contextOf for a bare id, the user's word (UserSame) heard
 // only with user: the model it names is looked up as any other, but not
 // sent to the user's word again.
-func contextIn(b string, spellings, user bool) int {
-	if w, ok := found(b, windows); ok {
+func (c *loadedCatalog) contextIn(b string, user bool) int {
+	if w, ok := found(b, c.windows); ok {
 		return w
 	}
 	if s, ok := userSame(b, user); ok {
-		if w := contextIn(s, true, false); w > 0 {
+		if w := c.contextIn(s, false); w > 0 {
 			return w
 		}
 	}
-	if r, w, ok := renamed(b); ok {
+	if r, w, ok := c.renamed(b); ok {
 		if w > 0 {
 			return w
 		}
-		if w, ok := found(r, windows); ok {
+		if w, ok := found(r, c.windows); ok {
 			return w
 		}
 	}
-	if n, ok := normalFor(b); spellings && ok {
-		w, _ := found(n, windows)
+	if n, ok := c.normalFor(b); ok {
+		w, _ := found(n, c.windows)
 		return w
 	}
-	if t, ok := untagged(b); spellings && ok {
-		return contextIn(t, true, user)
+	if t, ok := untagged(b); ok {
+		return c.contextIn(t, user)
 	}
-	if spellings {
-		return geminiKinWindow(b)
-	}
-	return 0
+	return c.geminiKinWindow(b)
 }
 
 // geminiKinWindow is the window a Gemini model models.dev doesn't list
@@ -1889,7 +2198,7 @@ func contextIn(b string, spellings, user bool) int {
 // lists name it at once; Gemini 4 Carbon came after Argon and read no
 // window (stockAAAAA on X), where Google's model page gives both 1M.
 // Siblings that differ give no guess.
-func geminiKinWindow(b string) int {
+func (c *loadedCatalog) geminiKinWindow(b string) int {
 	rest, ok := strings.CutPrefix(b, "gemini-")
 	if !ok {
 		return 0
@@ -1905,7 +2214,8 @@ func geminiKinWindow(b string) int {
 	}
 	prefix := "gemini-" + rest[:i+1]
 	w := 0
-	for id, n := range windows {
+	for id, i := range c.at {
+		n := c.facts[i].window
 		if !strings.HasPrefix(id, prefix) || n <= 0 {
 			continue
 		}
@@ -1920,8 +2230,8 @@ func geminiKinWindow(b string) int {
 // OutputOf is the most tokens a reply from a model of this id may hold, as
 // most of the providers serving it give it, or 0 when not known.
 func OutputOf(id string) int {
-	load()
-	o, _ := lookup(id, outputs)
+	c := load()
+	o, _ := lookup(c, id, c.outputs)
 	return o
 }
 
@@ -1932,8 +2242,8 @@ func OutputOf(id string) int {
 // say it does, where it would otherwise be taken for a model that doesn't
 // reason, and an agent offer no levels for it.
 func EffortsOf(id string) []string {
-	load()
-	e, _ := lookup(id, efforts)
+	c := load()
+	e, _ := lookup(c, id, c.efforts)
 	return slices.Clone(e)
 }
 
@@ -1941,22 +2251,10 @@ func EffortsOf(id string) []string {
 // else as the relay's rename of a model found finds (renamed), else as
 // the spelling models.dev lists it by (normalFor). Every capability is
 // looked up the same way, so a model the catalog knows has all of them
-// or none.
-func lookup[T any](id string, table map[string]T) (T, bool) {
-	return lookupAs(id, table, true)
-}
-
-// lookupAs is lookup, with another spelling (normalFor), the model the
-// user said it is the same as (UserSame) and a tag in brackets taken off
-// (untagged) only when spellings is true.
-func lookupAs[T any](id string, table map[string]T, spellings bool) (T, bool) {
-	return lookupIn(bareID(id), table, spellings, spellings)
-}
-
-// lookupIn is lookupAs for a bare id, the user's word heard only with
-// user, as contextIn.
-func lookupIn[T any](b string, table map[string]T, spellings, user bool) (T, bool) {
-	return lookupBy(b, inMap(table), spellings, user)
+// or none. c is the catalog the id's other spellings are looked for in, the
+// table's own.
+func lookup[T any](c *loadedCatalog, id string, table func(string) (T, bool)) (T, bool) {
+	return lookupBy(c, bareID(id), table, true)
 }
 
 // inMap is a table's lookup of a bare id as it is written, for foundBy.
@@ -1967,27 +2265,28 @@ func inMap[T any](table map[string]T) func(string) (T, bool) {
 	}
 }
 
-// lookupBy is lookupIn for a table read through get, which may be a rule
-// rather than a map (IsOneLike).
-func lookupBy[T any](b string, get func(string) (T, bool), spellings, user bool) (T, bool) {
+// lookupBy is lookup for a bare id and a table read through get, which may
+// be a rule rather than a map (IsOneLike), the user's word heard only with
+// user, as contextIn.
+func lookupBy[T any](c *loadedCatalog, b string, get func(string) (T, bool), user bool) (T, bool) {
 	if v, ok := foundBy(b, get); ok {
 		return v, true
 	}
 	if s, ok := userSame(b, user); ok {
-		if v, ok := lookupBy(s, get, true, false); ok {
+		if v, ok := lookupBy(c, s, get, false); ok {
 			return v, true
 		}
 	}
-	if r, _, ok := renamed(b); ok {
+	if r, _, ok := c.renamed(b); ok {
 		if v, ok := foundBy(r, get); ok {
 			return v, true
 		}
 	}
-	if n, ok := normalFor(b); spellings && ok {
+	if n, ok := c.normalFor(b); ok {
 		return foundBy(n, get)
 	}
-	if t, ok := untagged(b); spellings && ok {
-		return lookupBy(t, get, true, user)
+	if t, ok := untagged(b); ok {
+		return lookupBy(c, t, get, user)
 	}
 	var zero T
 	return zero, false
@@ -2060,9 +2359,17 @@ func untagged(b string) (string, bool) {
 // dot or dash ("kimi-k3.1-pro", "kimi-k3-1-pro"), case and gaps, and a
 // snapshot date (Ark's six digits, "-261024"; "-20260801") don't keep
 // them apart, while a variant does (-pro-max is not -pro, -mini not the
-// model, k3.1 not k3). False for an id it knows as given, or none.
-func normalFor(b string) (string, bool) {
-	n, ok := normal[SameModel(b)]
+// model, k3.1 not k3). And last OpenAI's dashed date (undated), which
+// SameModel keeps: a relay's gpt-6.1-sol-2026-09-29 has gpt-6.1-sol's
+// window (#5643), while a snapshot listed as given, or under another
+// spelling, keeps its own (gpt-4o-2024-05-13's reply limit is 4096,
+// gpt-4o's 16384). False for an id it knows as given, or none.
+func (c *loadedCatalog) normalFor(b string) (string, bool) {
+	k := SameModel(b)
+	n, ok := c.normal[k]
+	if u, dated := undated(k); !ok && dated {
+		n, ok = c.normal[u]
+	}
 	if !ok || n == b {
 		return "", false
 	}
@@ -2072,8 +2379,8 @@ func normalFor(b string) (string, bool) {
 // found is what table holds for a bare id: by the id itself, a Bedrock
 // profile's without its geography, "gpt-5.4(high)" (CLIProxyAPI's level in
 // the id) as gpt-5.4, or "glm-5:free" (":batch", ":thinking") as glm-5.
-func found[T any](b string, table map[string]T) (T, bool) {
-	return foundBy(b, inMap(table))
+func found[T any](b string, table func(string) (T, bool)) (T, bool) {
+	return foundBy(b, table)
 }
 
 // foundBy is found for a table read through get.
@@ -2108,7 +2415,22 @@ var relayPrefixes = []string{"claude-"}
 // a model another of them lists is (openai-, databricks-, doubao-, zai-):
 // the model after it is the same model, its window, levels and images
 // included.
-var channelPrefix = lazyre.New(`^[a-z]{2,24}-`)
+//
+// It is ^[a-z]{2,24}- read by hand: every model of every list is looked
+// up on each Providers poll, and the regexp was most of what a lookup of
+// an id models.dev doesn't list cost.
+func channelPrefix(s string) string {
+	for i := 0; i < len(s) && i <= 24; i++ {
+		switch c := s[i]; {
+		case c >= 'a' && c <= 'z':
+		case c == '-' && i >= 2:
+			return s[:i+1]
+		default:
+			return ""
+		}
+	}
+	return ""
+}
 
 // renamed is the model a relay renamed to b, when models.dev lists none
 // by b (found), and the window the rename names, if any: a window mark
@@ -2120,18 +2442,18 @@ var channelPrefix = lazyre.New(`^[a-z]{2,24}-`)
 // claude-sonnet-4-0, not sonnet-4-0); a prefix comes off only when what is
 // left is known — listed, or an entry's canonical_model_id (#1520) — and
 // names a version ("claude-auto" is not the router "auto").
-func renamed(b string) (string, int, bool) { return renamedBy(b, true) }
+func (c *loadedCatalog) renamed(b string) (string, int, bool) { return c.renamedBy(b, true) }
 
 // renamedBy is renamed, a channel's word (channelPrefix) taken off only
 // with channels: the name a model is shown by keeps a channel's word, so
 // a relay's nyro-gpt-5.5 and its gpt-5.5 still read apart.
-func renamedBy(b string, channels bool) (string, int, bool) {
-	if _, ok := found(b, listed); ok || canonical[b] {
+func (c *loadedCatalog) renamedBy(b string, channels bool) (string, int, bool) {
+	if _, ok := found(b, c.listed); ok || c.canonical(b) {
 		return "", 0, false
 	}
 	r, w := unmarked(b)
 	if r != b {
-		if knownModel(r) {
+		if c.knownModel(r) {
 			return r, w, true
 		}
 	}
@@ -2140,12 +2462,15 @@ func renamedBy(b string, channels bool) (string, int, bool) {
 		if !ok || !strings.ContainsAny(rest, "0123456789") {
 			continue
 		}
-		if knownModel(rest) {
+		if c.knownModel(rest) {
 			return rest, w, true
 		}
 	}
-	if pre := channelPrefix.FindString(r); channels && pre != "" {
-		if rest := r[len(pre):]; strings.ContainsAny(rest, "0123456789") && knownModel(rest) {
+	if !channels {
+		return "", 0, false
+	}
+	if pre := channelPrefix(r); pre != "" {
+		if rest := r[len(pre):]; strings.ContainsAny(rest, "0123456789") && c.knownModel(rest) {
 			return rest, w, true
 		}
 	}
@@ -2155,11 +2480,11 @@ func renamedBy(b string, channels bool) (string, int, bool) {
 // knownModel is whether models.dev knows b as a model: listed by its id,
 // or named as an entry's canonical_model_id (#1520) — a model no catalog
 // lists by it, which relays serve and Claude Code asks for under a prefix.
-func knownModel(b string) bool {
-	if _, ok := found(b, listed); ok {
+func (c *loadedCatalog) knownModel(b string) bool {
+	if _, ok := found(b, c.listed); ok {
 		return true
 	}
-	return canonical[b]
+	return c.canonical(b)
 }
 
 // unmarked is a bare id without a window mark at its end ("[1m]",
@@ -2271,9 +2596,10 @@ func ListedByBorrowed(providers []string, id string) ([]string, bool) {
 }
 
 func listedBy(providers []string, id string, providerOverrides bool) ([]string, bool) {
-	all, at := loadGen()
+	c := load()
+	all := c.mdev
 	b := bareID(id)
-	if r, _, ok := renamed(b); ok {
+	if r, _, ok := c.renamed(b); ok {
 		b = r
 	}
 	if r, ok := unprofiled(b); ok {
@@ -2291,8 +2617,8 @@ func listedBy(providers []string, id string, providerOverrides bool) ([]string, 
 	}
 	for _, want := range []string{b, cutAt(b, '('), cutAt(b, ':')} {
 		for _, pid := range providers {
-			for _, key := range levelIndexOf(all, at, pid).bare[want] {
-				if e, ok := pick(pid, all[pid].Models[key]); ok {
+			for _, key := range c.levelIndexOf(pid).bare[want] {
+				if e, ok := pick(pid, all[pid].Models.one(key)); ok {
 					return e, true
 				}
 			}
@@ -2303,12 +2629,12 @@ func listedBy(providers []string, id string, providerOverrides bool) ([]string, 
 	// lists glm-5.3 on its plan, glm-5-3-flash-260828 pay-as-you-go. Of a
 	// provider's several such entries, the first in key order.
 	n := SameModel(b)
-	if _, ok := normal[n]; !ok {
+	if _, ok := c.normal[n]; !ok {
 		return nil, false
 	}
 	for _, pid := range providers {
-		for _, key := range levelIndexOf(all, at, pid).same[n] {
-			if e, ok := pick(pid, all[pid].Models[key]); ok {
+		for _, key := range c.levelIndexOf(pid).same[n] {
+			if e, ok := pick(pid, all[pid].Models.one(key)); ok {
 				return e, true
 			}
 		}
@@ -2328,36 +2654,36 @@ type levelIndex struct {
 	bare, same, kin map[string][]string
 }
 
-var levelIndexes struct {
+// levelIndexes are the levelIndex made so far, by provider.
+type levelIndexes struct {
 	sync.Mutex
-	gen int
-	by  map[string]*levelIndex
+	by map[string]*levelIndex
 }
 
-// levelIndexOf is pid's levelIndex in all, the catalog loaded at Reset
-// count at.
-func levelIndexOf(all map[string]mdProvider, at int, pid string) *levelIndex {
-	levelIndexes.Lock()
-	defer levelIndexes.Unlock()
-	if levelIndexes.by == nil || levelIndexes.gen != at {
-		levelIndexes.gen, levelIndexes.by = at, map[string]*levelIndex{}
-	}
-	if x, ok := levelIndexes.by[pid]; ok {
+// levelIndexOf is pid's levelIndex.
+func (c *loadedCatalog) levelIndexOf(pid string) *levelIndex {
+	c.levelIndexes.Lock()
+	defer c.levelIndexes.Unlock()
+	if x, ok := c.levelIndexes.by[pid]; ok {
 		return x
 	}
+	all := c.mdev
 	x := &levelIndex{bare: map[string][]string{}, same: map[string][]string{}, kin: map[string][]string{}}
-	for _, key := range slices.Sorted(maps.Keys(all[pid].Models)) {
+	for key, m := range all[pid].Models.all() {
 		b := bareID(key)
 		x.bare[b] = append(x.bare[b], key)
 		n := SameModel(b)
 		x.same[n] = append(x.same[n], key)
-		if m := all[pid].Models[key]; (m.Thinks || len(m.efforts("")) > 0) && !m.budgeted() {
+		if (m.Thinks || len(m.efforts("")) > 0) && !m.budgeted() {
 			if s, ok := versionless(b); ok {
 				x.kin[s] = append(x.kin[s], key)
 			}
 		}
 	}
-	levelIndexes.by[pid] = x
+	if c.levelIndexes.by == nil {
+		c.levelIndexes.by = map[string]*levelIndex{}
+	}
+	c.levelIndexes.by[pid] = x
 	return x
 }
 
@@ -2385,7 +2711,8 @@ func Unsuffixed(id string) (string, bool) {
 // from mimo-v2.6-flash): a model newer than the catalog on this machine
 // offers its line's levels, not none. False when none of them has one.
 func KinEfforts(providers []string, id string) ([]string, bool) {
-	all, at := loadGen()
+	c := load()
+	all := c.mdev
 	shape, ok := versionless(bareID(id))
 	if !ok {
 		return nil, false
@@ -2396,8 +2723,8 @@ func KinEfforts(providers []string, id string) ([]string, bool) {
 		found              bool
 	)
 	for _, pid := range providers {
-		for _, key := range levelIndexOf(all, at, pid).kin[shape] {
-			m := all[pid].Models[key]
+		for _, key := range c.levelIndexOf(pid).kin[shape] {
+			m := all[pid].Models.one(key)
 			// the newest; of two the same day, the first provider's, then
 			// the greater id, whatever order the map gives
 			if !found || m.ReleaseDate > newest || m.ReleaseDate == newest && pid == from && key > name {
@@ -2443,54 +2770,6 @@ func cutAt(s string, sep byte) string {
 	return s
 }
 
-// mostListed is the list most providers give; a tie goes to the shorter,
-// then the first in order, so the answer doesn't change from run to run.
-func mostListed(by map[string]int) string {
-	best, n := "", 0
-	for l, c := range by {
-		if c > n || c == n && (strings.Count(l, ",") < strings.Count(best, ",") || strings.Count(l, ",") == strings.Count(best, ",") && l < best) {
-			best, n = l, c
-		}
-	}
-	return best
-}
-
-// mostNamed is the name most providers give; a tie goes to the shorter,
-// then the first in order, so the answer doesn't change from run to run.
-func mostNamed(by map[string]int) string {
-	best, n := "", 0
-	for s, c := range by {
-		if c > n || c == n && (len(s) < len(best) || len(s) == len(best) && s < best) {
-			best, n = s, c
-		}
-	}
-	return best
-}
-
-// mostDated is the release date most providers give; a tie goes to the
-// earlier, the day the first of them served it.
-func mostDated(by map[string]int) string {
-	best, n := "", 0
-	for d, c := range by {
-		if c > n || c == n && d < best {
-			best, n = d, c
-		}
-	}
-	return best
-}
-
-// mostGiven is the size most providers give; a tie goes to the smaller,
-// which a prompt fits either way.
-func mostGiven(by map[int]int) int {
-	best, n := 0, 0
-	for w, c := range by {
-		if c > n || c == n && w < best {
-			best, n = w, c
-		}
-	}
-	return best
-}
-
 // routerIDs are ids that name a vendor's router, not a model: OpenRouter's
 // openrouter/auto, model-oracle-ai's auto, Kilo's kilo-auto/free and the
 // rest are each their own, and a plugin's "auto" (豆包工作 picks Doubao's
@@ -2512,20 +2791,35 @@ func bareID(id string) string {
 }
 
 // bedrockGeos are the geographies a Bedrock inference profile's id starts
-// with.
+// with. unprofiled spells them again as a switch;
+// TestUnprofiledAsEachGeography holds the two the same.
 var bedrockGeos = []string{"global.", "us.", "us-gov.", "eu.", "apac.", "jp.", "au.", "ca.", "in."}
 
 // unprofiled is a Bedrock inference profile's id without its geography
 // (apac.anthropic.claude-opus-5-5 is anthropic.claude-opus-5-5): models.dev
 // lists each model in only some of them, the model id in all.
+//
+// Each geography ends at its one ".", so only what is before b's first
+// "." can be one: asked of every id's window, price and name, trying the
+// nine prefixes in turn was 1.4% of a Providers poll.
 func unprofiled(b string) (string, bool) {
-	for _, g := range bedrockGeos {
-		if r, ok := strings.CutPrefix(b, g); ok && strings.Contains(r, ".") {
+	i := strings.IndexByte(b, '.')
+	if i < 0 {
+		return "", false
+	}
+	switch b[:i+1] {
+	case "global.", "us.", "us-gov.", "eu.", "apac.", "jp.", "au.", "ca.", "in.":
+		if r := b[i+1:]; strings.Contains(r, ".") {
 			return r, true
 		}
 	}
 	return "", false
 }
+
+// Unprofiled is a Bedrock inference profile's id without its geography
+// (global.anthropic.claude-fable-5-2 is anthropic.claude-fable-5-2), and
+// whether it had one. id is lowercase, without a provider's "…/" prefix.
+func Unprofiled(id string) (string, bool) { return unprofiled(id) }
 
 // The APIs a model Serves is made for.
 const (
@@ -2541,17 +2835,23 @@ const (
 // bge-reranker-v2-m3, tts-1, gpt-4o-mini-tts, whisper-1,
 // gpt-4o-transcribe). Voyage AI makes embedding models alone, and names
 // them voyage-* (voyage-4, voyage-code-3), with no "embed" in the id.
+// OpenAI's gpt-live-transcribe and gpt-realtime-whisper transcribe over its
+// Realtime API alone, not in answer to a file
+// (developers.openai.com/api/docs/guides/speech-to-text): none of these.
 func ServesOf(id string) string {
 	id = strings.ToLower(id)
 	if i := strings.LastIndex(id, "/"); i >= 0 {
 		id = id[i+1:]
 	}
 	switch {
+	case strings.HasPrefix(id, "gpt-live-") || strings.HasPrefix(id, "gpt-realtime-"):
+		return ""
 	case strings.Contains(id, "rerank"):
 		return ServesRerank
 	case strings.Contains(id, "embed") || strings.HasPrefix(id, "bge-") || strings.HasPrefix(id, "voyage-"):
 		return ServesEmbedding
-	case strings.Contains(id, "whisper") || strings.Contains(id, "transcribe"):
+	case strings.Contains(id, "whisper") || strings.Contains(id, "transcribe") ||
+		(strings.HasPrefix(id, "mimo-") && (strings.HasSuffix(id, "-asr") || strings.Contains(id, "-asr-"))):
 		return ServesTranscription
 	case strings.HasPrefix(id, "tts-") || strings.Contains(id, "-tts"):
 		return ServesSpeech
@@ -2571,7 +2871,7 @@ func textModel(m mdModel) bool {
 			return false
 		}
 	}
-	id := m.ID
+	id := bareID(m.ID)
 	for _, bad := range []string{"embed", "-tts", "image", "audio", "-live", "robotics", "computer-use", "deep-research", "transcribe", "realtime", "moderation", "whisper", "dall-e", "sora"} {
 		if strings.Contains(id, bad) {
 			return false
@@ -2602,7 +2902,7 @@ func draws(m mdModel) bool {
 // its spelling there (#2071). SenseNova's U1 models (sensenova-u1.5-lite,
 // -fast) draw only, on its images API (lileo0668 on Discord).
 func DrawsID(id string) bool {
-	id = strings.ToLower(id)
+	id = bareID(id)
 	if FilmsID(id) || namesVideo(id) {
 		return false
 	}
@@ -2620,14 +2920,14 @@ func DrawsID(id string) bool {
 // generators (Hy-Image-3.5-preview) draw on its images API too (#4913).
 // Z-Image draws on DashScope's native image API, not chat (#7834).
 func ImagesAPI(id string) bool {
-	id = strings.ToLower(id)
+	id = bareID(id)
 	if FilmsID(id) || namesVideo(id) {
 		return false
 	}
-	if m := bareID(id); m == "z-image" || strings.HasPrefix(m, "z-image-") {
+	if id == "z-image" || strings.HasPrefix(id, "z-image-") {
 		return true
 	}
-	for _, w := range []string{"gpt-image", "chatgpt-image", "dall-e", "imagen", "imagine", "qwen-image", "wanx", "wan2", "seedream", "cogview", "flux", "stable-diffusion", "sdxl", "kolors", "hidream", "sensenova-u1", "hy-image", "h3-image"} {
+	for _, w := range []string{"gpt-image", "chatgpt-image", "dall-e", "imagen", "imagine", "muse-image", "qwen-image", "wanx", "wan2", "seedream", "cogview", "flux", "stable-diffusion", "sdxl", "kolors", "hidream", "sensenova-u1", "hy-image", "h3-image"} {
 		if strings.Contains(id, w) {
 			return true
 		}
@@ -2645,8 +2945,12 @@ func ImagesAPI(id string) bool {
 // Seedance at its tasks (gateway arkVideoModel), a MiniMax key's H3
 // (video_minimax.go), and a model the user says makes videos (#1399).
 func FilmsID(id string) bool {
-	return strings.Contains(strings.ToLower(id), "sora")
+	return strings.Contains(bareID(id), "sora")
 }
+
+// NamesVideo is namesVideo for a caller choosing a model to talk to: one
+// whose name says video is asked last.
+func NamesVideo(id string) bool { return namesVideo(id) }
 
 // namesVideo is whether a model's id has the word video, t2v or i2v in
 // it: no image model, whatever else the id says. grok-imagine-video says
@@ -2658,8 +2962,44 @@ func FilmsID(id string) bool {
 // the user marks them Video, unless the list says their kind
 // (xaiFilms for xAI's own). A word, not a substring: cogvideox stays.
 func namesVideo(id string) bool {
-	words := strings.FieldsFunc(strings.ToLower(id), func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') })
-	return slices.ContainsFunc(words, func(w string) bool { return w == "video" || w == "t2v" || w == "i2v" })
+	if i := strings.LastIndexByte(id, '/'); i >= 0 {
+		id = id[i+1:]
+	}
+	n := len(id)
+	for i := range n {
+		if id[i] >= 0x80 {
+			words := strings.FieldsFunc(strings.ToLower(id), func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') })
+			return slices.ContainsFunc(words, func(w string) bool { return w == "video" || w == "t2v" || w == "i2v" })
+		}
+	}
+	for i := 0; i < n; {
+		for i < n {
+			c := id[i]
+			if ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') {
+				break
+			}
+			i++
+		}
+		start := i
+		for i < n {
+			c := id[i]
+			if !(('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9')) {
+				break
+			}
+			i++
+		}
+		switch i - start {
+		case 3:
+			if strings.EqualFold(id[start:i], "t2v") || strings.EqualFold(id[start:i], "i2v") {
+				return true
+			}
+		case 5:
+			if strings.EqualFold(id[start:i], "video") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // PointsToImagesAPI is whether a vendor's refusal of a chat request names
@@ -2823,12 +3163,12 @@ func Words(body []byte) []byte {
 // Drawers are the models of one models.dev provider that make images,
 // newest first.
 func Drawers(id string) []Model {
-	p, ok := load()[id]
+	p, ok := load().mdev[id]
 	if !ok {
 		return nil
 	}
 	var out []Model
-	for _, m := range p.Models {
+	for _, m := range p.Models.all() {
 		if !draws(m) {
 			continue
 		}
@@ -2852,32 +3192,30 @@ func AtEndpoint(base string) []string {
 	if want == "" {
 		return nil
 	}
-	all, at := loadGen()
-	endpoints.Lock()
-	defer endpoints.Unlock()
-	if endpoints.by == nil || endpoints.gen != at {
+	c := load()
+	c.endpoints.once.Do(func() {
 		// every provider's API, keyed once a load rather than each
 		// look-up: a provider's price asks for it, and a model list
 		// priced row by row asked it once a model (/v1/models' pricing)
-		endpoints.gen, endpoints.by = at, map[string][]string{}
-		for id, p := range all {
+		by := map[string][]string{}
+		for id, p := range c.mdev {
 			if k := endpointKey(p.API); k != "" {
-				endpoints.by[k] = append(endpoints.by[k], id)
+				by[k] = append(by[k], id)
 			}
 		}
-		for _, ids := range endpoints.by {
+		for _, ids := range by {
 			slices.Sort(ids)
 		}
-	}
-	return slices.Clone(endpoints.by[want])
+		c.endpoints.by = by
+	})
+	return slices.Clone(c.endpoints.by[want])
 }
 
 // endpoints are the models.dev providers by the API they serve at
-// (endpointKey), for the load of Reset count gen.
-var endpoints struct {
-	sync.Mutex
-	gen int
-	by  map[string][]string
+// (endpointKey).
+type endpoints struct {
+	once sync.Once
+	by   map[string][]string
 }
 
 func endpointKey(u string) string {
@@ -2887,7 +3225,7 @@ func endpointKey(u string) string {
 // Providers returns models.dev provider ids known to the catalog.
 func Providers() []string {
 	var ids []string
-	for id := range load() {
+	for id := range load().mdev {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
@@ -2898,7 +3236,7 @@ func Providers() []string {
 func CodexHome() string { return appdir.CodexHome() }
 
 // CodexModelsCache is the model list Codex CLI keeps, under CodexHome.
-func CodexModelsCache() string { return filepath.Join(CodexHome(), "models_cache.json") }
+func CodexModelsCache() string { return appdir.Join(CodexHome(), "models_cache.json") }
 
 // Codex returns the models Codex itself lists, straight from the cache the
 // Codex CLI writes; there is no compiled-in list to fall back to.
@@ -2940,7 +3278,8 @@ func parseCodex(b []byte) ([]Model, error) {
 		// the window Codex holds a conversation to (272K on a ChatGPT
 		// plan), which models.dev's input limit for the id, OpenAI's
 		// API's (gpt-5.5's 922K), would otherwise stand in for
-		mm := Model{ID: m.Slug, Name: m.DisplayName, Provider: "openai", ImageInput: imageInput(m.Input), Context: Window(m.Context)}
+		mm := Model{ID: m.Slug, Name: m.DisplayName, Provider: "openai", ImageInput: imageInput(m.Input), Context: Window(m.Context),
+			InputModalities: Kinds(m.Input)}
 		if m.Max > m.Context && m.Context > 0 {
 			mm.MaxContext = m.Max
 		}

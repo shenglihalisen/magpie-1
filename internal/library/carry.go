@@ -25,10 +25,13 @@ import (
 type Bundle struct {
 	Instructions Instructions      `json:"instructions"`
 	Texts        map[string]string `json:"texts,omitempty"` // set → its text
-	Extra        map[string]string `json:"extra,omitempty"` // agent → what it gets besides
-	MCP          []*Server         `json:"mcp"`
-	Skills       []*CarriedSkill   `json:"skills"`
-	Icons        map[string]string `json:"icons,omitempty"`
+	// Subs are the sets' sub-rules' texts: set → path in it → text
+	// (instr_pack.go). A magpie from before them leaves them out.
+	Subs   map[string]map[string]string `json:"subs,omitempty"`
+	Extra  map[string]string            `json:"extra,omitempty"` // agent → what it gets besides
+	MCP    []*Server                    `json:"mcp"`
+	Skills []*CarriedSkill              `json:"skills"`
+	Icons  map[string]string            `json:"icons,omitempty"`
 	// Subagents are nil in a bundle from a magpie before they were
 	// carried, which knew nothing of this computer's: Put keeps them. Collect
 	// always sets it, empty too, so taking the last one out is carried.
@@ -108,6 +111,9 @@ type CarriedSkill struct {
 	Fetch  bool   `json:"fetch,omitempty"`
 	Hash   string `json:"hash,omitempty"`
 	Commit string `json:"commit,omitempty"`
+	// Calls is Skill.Calls: the skills of its source it calls, for the
+	// other computer's page to name too
+	Calls []SkillCall `json:"calls,omitempty"`
 }
 
 // A skill's file bigger than maxCarried is left out, and so are the
@@ -143,10 +149,23 @@ func Collect() (*Bundle, error) {
 	for i := range b.Instructions.Sets {
 		b.Instructions.Sets[i].File = ""
 		b.Instructions.Sets[i].Agents = slices.Clone(b.Instructions.Sets[i].Agents)
+		b.Instructions.Sets[i].Subs = slices.Clone(b.Instructions.Sets[i].Subs)
+		b.Instructions.Sets[i].SubLocked = slices.Clone(b.Instructions.Sets[i].SubLocked)
 	}
 	for _, s := range l.sets() {
 		if text := setText(l.textPath(s.ID)); text != "" {
 			b.Texts[s.ID] = text
+		}
+		for _, n := range s.Subs {
+			if text := readText(subPath(s.ID, n)); text != "" {
+				if b.Subs == nil {
+					b.Subs = map[string]map[string]string{}
+				}
+				if b.Subs[s.ID] == nil {
+					b.Subs[s.ID] = map[string]string{}
+				}
+				b.Subs[s.ID][n] = text
+			}
 		}
 	}
 	if len(b.Texts) == 0 {
@@ -215,6 +234,7 @@ func Collect() (*Bundle, error) {
 			c.From = tr.repoOf(s)
 		}
 		c.Name, c.Source, c.Agents, c.Called, c.Note, c.Router = s.Name, carriedSource(s), orNone(slices.Sorted(slices.Values(s.Agents))), s.Called, s.Note, s.Router
+		c.Calls = s.Calls
 		b.Skills = append(b.Skills, c)
 	}
 	subs := []*Subagent{}
@@ -283,10 +303,11 @@ func orNone(xs []string) []string {
 	return xs
 }
 
-// readSkills is each skill folder's files, without installed dependencies,
-// bytecode, links, .git or non-plain files
-// Lock files stay so another computer can rebuild the dependencies
-// What goes is chosen smallest first across every skill
+// readSkills is each skill folder's files, without what isn't part of the
+// skill (SkipInSkill) or what installing its dependencies wrote
+// (fromInstall); lock files stay so another computer can rebuild them.
+// What goes is chosen smallest first across every skill, so the text of
+// them all comes before any big file.
 func readSkills(dirs []string) []*CarriedSkill { return readSkillsMax(dirs, maxCarried, maxCarriedAll) }
 
 // readSkillsMax is readSkills with a file's and the whole's budget given.
@@ -305,6 +326,12 @@ func readSkillsMax(dirs []string, perFile, all int64) []*CarriedSkill {
 			if err != nil {
 				return nil
 			}
+			if p != dir && skipSkillEntry(d.Name(), d.IsDir()) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 			if p != dir && fromInstall(d.Name(), d.IsDir(), false) {
 				if d.IsDir() {
 					return filepath.SkipDir
@@ -312,9 +339,6 @@ func readSkillsMax(dirs []string, perFile, all int64) []*CarriedSkill {
 				return nil
 			}
 			if d.IsDir() {
-				if p != dir && (d.Name() == ".git" || d.Name() == marker) {
-					return filepath.SkipDir
-				}
 				return nil
 			}
 			if !d.Type().IsRegular() || d.Name() == marker {
@@ -375,6 +399,31 @@ func (b *Bundle) check() error {
 	for id := range b.Texts {
 		if id != defaultSet && !slices.ContainsFunc(b.Instructions.Sets, func(s InstrSet) bool { return s.ID == id }) {
 			return fmt.Errorf("a text for no set, %q", id)
+		}
+	}
+	// a sub-rule's path is a path in its set's folder: one that climbs out
+	// would write outside the library
+	for _, s := range b.Instructions.Sets {
+		for _, n := range s.Subs {
+			if c, err := checkSubName(n); err != nil || c != n {
+				return fmt.Errorf("set %q: sub-rule %q isn't one", s.ID, n)
+			}
+		}
+		for _, n := range s.SubLocked {
+			if !slices.Contains(s.Subs, n) {
+				return fmt.Errorf("set %q: locked sub-rule %q isn't in subs", s.ID, n)
+			}
+		}
+	}
+	for id, subs := range b.Subs {
+		i := slices.IndexFunc(b.Instructions.Sets, func(s InstrSet) bool { return s.ID == id })
+		if i < 0 {
+			return fmt.Errorf("a sub-rule for no set, %q", id)
+		}
+		for n := range subs {
+			if !slices.Contains(b.Instructions.Sets[i].Subs, n) {
+				return fmt.Errorf("set %q: a text for no sub-rule, %q", id, n)
+			}
 		}
 	}
 	for id := range b.Extra {
@@ -525,8 +574,9 @@ func localFile(rel string) bool {
 		!slices.Contains(strings.Split(rel, "/"), "..")
 }
 
-// WithoutSecrets empties the values of the servers' environment variables
-// and headers that secret says hold one; their names stay, to be filled in.
+// WithoutSecrets empties the values of the servers' environment variables,
+// headers and tools' default arguments that secret says hold one; their
+// names stay, to be filled in.
 func (b *Bundle) WithoutSecrets(secret func(string) bool) {
 	// billion-context.json holds no keys (bili takes a key's variable or
 	// its own store's name), except a storage DSN's password: a file
@@ -548,6 +598,7 @@ func (b *Bundle) WithoutSecrets(secret func(string) bool) {
 	for i, s := range b.MCP {
 		c := *s
 		c.Env, c.Headers = blank(s.Env, secret), blank(s.Headers, secret)
+		c.ToolDefaults = s.ToolDefaults.Blank(secret)
 		c.Accounts = nil
 		for _, a := range s.Accounts {
 			a.Headers = blank(a.Headers, secret)
@@ -602,6 +653,7 @@ func (b *Bundle) WithSecrets(have *Bundle, secret func(string) bool) *Bundle {
 		i := slices.IndexFunc(have.MCP, func(h *Server) bool { return h.Name == s.Name })
 		if i >= 0 {
 			c.Env, c.Headers = filled(s.Env, have.MCP[i].Env, secret), filled(s.Headers, have.MCP[i].Headers, secret)
+			c.ToolDefaults = s.ToolDefaults.Filled(have.MCP[i].ToolDefaults, secret)
 			c.Accounts = nil
 			for _, a := range s.Accounts {
 				if j := slices.IndexFunc(have.MCP[i].Accounts, func(h Account) bool { return h.ID == a.ID }); j >= 0 {
@@ -756,7 +808,7 @@ func Put(b *Bundle) (*Result, error) {
 			for _, s := range b.Skills {
 				// turned off here stays off here: that is this computer's own
 				off := l.skill(s.Name) != nil && l.skill(s.Name).OffHere
-				n := &Skill{Name: s.Name, Source: s.Source, Agents: slices.Clone(orNone(s.Agents)), OffHere: off, Called: s.Called, Note: s.Note, Router: s.Router}
+				n := &Skill{Name: s.Name, Source: s.Source, Agents: slices.Clone(orNone(s.Agents)), OffHere: off, Called: s.Called, Note: s.Note, Router: s.Router, Calls: s.Calls}
 				// where it came from: the other computer's trace, else what
 				// this one has found itself (Group again) for the same skill,
 				// which a bundle from before From was carried says nothing of
@@ -839,6 +891,19 @@ func Put(b *Bundle) (*Result, error) {
 		for id, text := range b.Extra {
 			texts[extraPath(id)] = text
 		}
+		// the sets' sub-rules, those here b hasn't taken out
+		subDirs := map[string]bool{}
+		for _, s := range l.sets() {
+			for _, n := range s.Subs {
+				texts[subPath(s.ID, n)] = ""
+				subDirs[s.ID] = true
+			}
+		}
+		for _, s := range b.Instructions.Sets {
+			for _, n := range s.Subs {
+				texts[subPath(s.ID, n)] = b.Subs[s.ID][n]
+			}
+		}
 		for _, p := range slices.Sorted(maps.Keys(texts)) {
 			if readText(p) == strings.TrimSpace(texts[p]) {
 				continue
@@ -850,10 +915,16 @@ func Put(b *Bundle) (*Result, error) {
 				return err
 			}
 		}
+		for id := range subDirs {
+			// a set's folder of sub-rules left empty goes
+			pruneEmpty(subDir(id))
+		}
 		l.Instructions = Instructions{Agents: slices.Sorted(slices.Values(orNone(b.Instructions.Agents))),
 			Sets: slices.Clone(b.Instructions.Sets), Active: b.Instructions.Active, Each: b.Instructions.Each}
 		for i := range l.Instructions.Sets {
 			l.Instructions.Sets[i].Agents = slices.Clone(l.Instructions.Sets[i].Agents)
+			l.Instructions.Sets[i].Subs = slices.Clone(l.Instructions.Sets[i].Subs)
+			l.Instructions.Sets[i].SubLocked = slices.Clone(l.Instructions.Sets[i].SubLocked)
 		}
 		// a bundle from a magpie before each set had a switch: its Active
 		// set is the one on, for every agent, as it was there
@@ -986,8 +1057,15 @@ func Put(b *Bundle) (*Result, error) {
 	return res, err
 }
 
+// sameSource is whether two skills come from one place, whoever installed
+// them (Source.Anonymous).
 func sameSource(a, b *Source) bool {
-	return (a == nil) == (b == nil) && (a == nil || *a == *b)
+	if a == nil || b == nil {
+		return a == b
+	}
+	x, y := *a, *b
+	x.Anonymous, y.Anonymous = false, false
+	return x == y
 }
 
 // sameFiles reports whether a folder here has what c carries.
@@ -1057,7 +1135,10 @@ func isDir(p string) bool {
 
 // Changed is when the library was last changed: library.json, or a file
 // of its own (links not followed), or billion-context.json or Claude
-// Code's plugin records, which a sync carries with it.
+// Code's plugin records, which a sync carries with it. A download being
+// probed and an install being put together (.downloads, .installing) are
+// magpie's work, not a change: a probe's download stays a quarter of an
+// hour, and would be walked and taken for one at every check.
 func Changed() time.Time {
 	var t time.Time
 	if fi, err := os.Stat(path()); err == nil {
@@ -1072,6 +1153,9 @@ func Changed() time.Time {
 	filepath.WalkDir(Dir(), func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
+		}
+		if d.IsDir() && (p == downloadsDir() || p == staging()) {
+			return filepath.SkipDir
 		}
 		if fi, err := d.Info(); err == nil && fi.ModTime().After(t) {
 			t = fi.ModTime()

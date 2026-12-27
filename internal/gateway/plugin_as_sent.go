@@ -143,8 +143,16 @@ func asSentQuery(raw string) string {
 // leaves the request to it (done false).
 func (s *Server) relayAsSent(w http.ResponseWriter, r *http.Request, p provider.Provider, proto provider.Protocol, model string, a *agentRequest, u *Usage) (status int, msg string, done bool) {
 	r = r.WithContext(provider.WithModel(r.Context(), p.ID, model))
-	upstream := provider.UpstreamNameAsIn(wiresOf(r.Context()), p.ID, model, p.SentIDAt(model, sentEffortIf(p, model, proto, a.body)))
-	body := rewriteModel(a.body, upstream)
+	// as sent, but at a level the calling key may use (key_levels.go)
+	asked := s.withinKeyLevels(r.Context(), proto, a.body, p, model)
+	upstream := provider.UpstreamNameAsIn(wiresOf(r.Context()), p.ID, model, sentIDFor(r.Context(), p, model, sentEffortIf(p, model, proto, asked)))
+	body := heldBody(r, p, proto, upstream, asked)
+	if proto == provider.Anthropic && (keyHeldAt(r, p) != nil || advisorOff(r, p, body)) {
+		// as sent, but for an advisor the key may not use, or one the user
+		// turned off (advisor.go)
+		body = advisorTools(r, body, p, upstream, wiresOf(r.Context()), advisorAllowed(r, p))
+	}
+	body = rewriteModel(body, upstream)
 	r = r.WithContext(provider.WithSentName(r.Context(), p.ID, upstream))
 	path := upstreamPath(p, proto, model, upstream)
 	if q := asSentQuery(r.URL.RawQuery); q != "" {
@@ -153,7 +161,7 @@ func (s *Server) relayAsSent(w http.ResponseWriter, r *http.Request, p provider.
 	ctx := context.WithValue(r.Context(), sendingAsSentKey{}, true)
 	res, err := s.forward(ctx, p, proto, model, path, body, r.Header)
 	if err != nil {
-		return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+		return writeForwardDone(w, proto, p, err)
 	}
 	defer res.Body.Close()
 	u.RequestID = requestID(res.Header)
@@ -165,7 +173,7 @@ func (s *Server) relayAsSent(w http.ResponseWriter, r *http.Request, p provider.
 		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 		msg := explained(p, model, res, b)
 		if s.noChannelElsewhere(p, model, proto, res.StatusCode, b) {
-			s.markUnfit(p.ID, model, proto)
+			s.markNoChannel(p.ID, model, proto)
 			u.RequestID = ""
 			return res.StatusCode, msg, false
 		}
@@ -197,13 +205,20 @@ func (s *Server) relayAsSent(w http.ResponseWriter, r *http.Request, p provider.
 	f, _ := w.(http.Flusher)
 	sniff := newSniffer(proto, res.Header.Get("Content-Type"))
 	defer func() { u.add(sniff.usage()) }()
+	// a message_start that counts no prompt tells the request's estimate
+	// to a client that reads the prompt from it alone (start_usage.go)
+	fill := startFillFor(r, proto, sse, body)
 	buf := make([]byte, 32<<10)
 	var rerr error
 	for {
 		n, err := rd.Read(buf)
 		if n > 0 {
 			sniff.write(buf[:n])
-			if _, werr := w.Write(buf[:n]); werr != nil {
+			out := buf[:n]
+			if fill != nil {
+				out = fill.write(out)
+			}
+			if _, werr := w.Write(out); werr != nil {
 				return res.StatusCode, "", true
 			}
 			if sse && f != nil {
@@ -214,6 +229,9 @@ func (s *Server) relayAsSent(w http.ResponseWriter, r *http.Request, p provider.
 			rerr = err
 			break
 		}
+	}
+	if fill != nil {
+		w.Write(fill.flush())
 	}
 	if sse && rerr != io.EOF && r.Context().Err() == nil {
 		// the upstream died mid-reply: said in the stream, after what
@@ -255,7 +273,7 @@ func (s *Server) forwardAsSent(ctx context.Context, p provider.Provider, to prov
 	}
 	req.Header.Set(provider.ConversationHeader, conversationID(in, body))
 	tellPluginSession(ctx, req.Header, in, body)
-	tellWorkPlace(req.Header, to, body)
+	tellWorkPlace(ctx, req.Header, to, body)
 	tellCaller(ctx, req.Header)
 	if hasFallback(ctx) {
 		req.Header.Set(provider.FallbackHeader, "1")
@@ -267,6 +285,17 @@ func (s *Server) forwardAsSent(ctx context.Context, p provider.Provider, to prov
 		return revokedReply(req, why), nil
 	}
 	sentUp(ctx, len(body), len(body))
-	res, err := p.Do(s.client, req)
+	res, err := p.Do(s.client, saidBody(p, req, body))
 	return gotDown(ctx, res), err
+}
+
+// saidBody is req, to a plugin's provider, saying body is what it was made
+// of: the plugin's fetch then takes body as it is once the request's body
+// reads the same, rather than reading it into a copy of its own
+// (provider/plugin_sent_body.go). Any other request goes as it is.
+func saidBody(p provider.Provider, req *http.Request, body []byte) *http.Request {
+	if !p.IsPlugin() || req.Body == nil || req.ContentLength != int64(len(body)) {
+		return req
+	}
+	return req.WithContext(provider.WithSentBody(req.Context(), body))
 }

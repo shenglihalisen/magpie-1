@@ -162,7 +162,7 @@ func TestWindowsOnArmGetsNativeBun(t *testing.T) {
 	if got, err := bunTarget(); err != nil || got != "bun-windows-aarch64" {
 		t.Fatalf("bunTarget = %q, %v; want bun-windows-aarch64", got, err)
 	}
-	if got := bunChecksum(BunVersion, "bun-windows-aarch64"); got != "a7a16b876a305fd1029c66dbd27007b4f6112ae896532f675878731a21e50cfd" {
+	if got := bunChecksum(BunVersion, "bun-windows-aarch64"); got != "57487677cf4310a3770b6eab8758611cb267a40b50df5f13eefd0bcdff2e42c5" {
 		t.Fatalf("bun-windows-aarch64 checksum = %q, not Bun %s's SHASUMS256.txt", got, BunVersion)
 	}
 	asked := bunReleases(t, []byte("windows arm64 build"))
@@ -349,6 +349,83 @@ func TestDownloadBunDefaultSkipsOfficialSums(t *testing.T) {
 	}
 	if zipAsked.Load() != 1 {
 		t.Fatalf("zip asked %d times", zipAsked.Load())
+	}
+}
+
+// Bun's zip is written to a file beside where Bun goes and read from
+// there, not held in memory (a server's resident memory rose ~65 MB at a
+// Bun update, precis1onz on X), and the file is gone afterwards, whether
+// the download's checksum matched or not.
+func TestDownloadBunGoesThroughAFileLeftBehindNever(t *testing.T) {
+	target, err := bunTarget()
+	if err != nil {
+		t.Skip(err)
+	}
+	var zb bytes.Buffer
+	zw := zip.NewWriter(&zb)
+	h := &zip.FileHeader{Name: target + "/" + bunExe(), Method: zip.Deflate}
+	h.SetMode(0o755)
+	w, _ := zw.CreateHeader(h)
+	w.Write(bytes.Repeat([]byte("bun "), 1<<18))
+	zw.Close()
+	sum := sha256.Sum256(zb.Bytes())
+	var dir string
+	var during []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		half := zb.Len() / 2
+		w.Write(zb.Bytes()[:half])
+		w.(http.Flusher).Flush()
+		es, _ := os.ReadDir(dir)
+		for _, e := range es {
+			during = append(during, e.Name())
+		}
+		w.Write(zb.Bytes()[half:])
+	}))
+	defer srv.Close()
+	oldRelease := bunRelease
+	bunRelease = srv.URL
+	defer func() { bunRelease = oldRelease }()
+	oldSum, hadSum := bunSums[target+".zip"]
+	defer func() {
+		if hadSum {
+			bunSums[target+".zip"] = oldSum
+		} else {
+			delete(bunSums, target+".zip")
+		}
+	}()
+
+	for _, c := range []struct {
+		sum  string
+		fail bool
+	}{{hex.EncodeToString(sum[:]), false}, {strings.Repeat("0", 64), true}} {
+		bunSums[target+".zip"] = c.sum
+		dir = filepath.Join(t.TempDir(), "1.2.3")
+		during = nil
+		exe := filepath.Join(dir, bunExe())
+		err := downloadBun(context.Background(), BunVersion, exe)
+		if (err != nil) != c.fail {
+			t.Fatalf("sum %s: err = %v", c.sum[:8], err)
+		}
+		if len(during) != 1 || !strings.HasPrefix(during[0], ".bun-") || !strings.HasSuffix(during[0], ".zip") {
+			t.Fatalf("while downloading the folder held %q, want one .bun-*.zip", during)
+		}
+		es, _ := os.ReadDir(dir)
+		var left []string
+		for _, e := range es {
+			left = append(left, e.Name())
+		}
+		want := []string{bunExe()}
+		if c.fail {
+			want = nil
+		}
+		if fmt.Sprint(left) != fmt.Sprint(want) {
+			t.Fatalf("sum %s: the folder holds %q, want %q", c.sum[:8], left, want)
+		}
+		if !c.fail {
+			if b, _ := os.ReadFile(exe); len(b) != 1<<20 {
+				t.Fatalf("bun is %d bytes, want %d", len(b), 1<<20)
+			}
+		}
 	}
 }
 

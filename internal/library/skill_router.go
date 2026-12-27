@@ -134,7 +134,7 @@ func (l *Library) checkRouterName(name string, targets []*Target) error {
 		if t.Skills == "" || t.Gone {
 			continue
 		}
-		p := filepath.Join(t.Skills, name)
+		p := skillEntry(t, name)
 		if _, err := os.Lstat(p); err == nil && !routerEntry(p) {
 			return fmt.Errorf("skill router name %q: %s has a skill called that (%s)", name, t.Agent.Name, p)
 		}
@@ -307,7 +307,7 @@ func (l *Library) routedFor(t *Target, sharers []string, cp bool, inShared func(
 		}
 		// the agent's own skill by that name, or one blocked, stays as it
 		// is: the user settles it as with the router off
-		q := filepath.Join(t.Skills, s.Name)
+		q := skillPath(t, s.Name)
 		if l.blocked(q) {
 			continue
 		}
@@ -323,7 +323,8 @@ func (l *Library) routedFor(t *Target, sharers []string, cp bool, inShared func(
 // skills routed, and its entry in the folder; with none routed, the entry
 // magpie made there goes, and its folder. An entry of magpie's by another
 // name (the router's before the user renamed it) goes either way.
-func (l *Library) placeRouter(t *Target, routed, slash map[string]bool, a *Applied, res *Result) {
+// sharers are the agents reading t's folder too (skillsSharers).
+func (l *Library) placeRouter(t *Target, sharers []string, routed, slash map[string]bool, a *Applied, res *Result) {
 	id := t.Agent.ID
 	name := l.routerName()
 	p := filepath.Join(t.Skills, name)
@@ -365,7 +366,12 @@ func (l *Library) placeRouter(t *Target, routed, slash map[string]bool, a *Appli
 		return
 	}
 	a.RouterUnnamed = unnamed
-	placeStubs(t, slash, at, res)
+	placeStubs(t, slash, at, res, func(n string) string {
+		if as := l.nameIn(t, sharers, n); as != "" {
+			return as
+		}
+		return n
+	})
 	if !routerEntry(p) || realDir(p) != realDir(dir) {
 		unlink(p) // magpie's, to an old folder: routerWhy left a user's alone
 		if err := dirLink(dir, p); err != nil {
@@ -598,6 +604,13 @@ func routedAt(dir, skills, name, n string) string {
 	return skillDir(n)
 }
 
+// claudeReserved are the names of Claude Code's built-in skills that a
+// command can't shadow (cannotBeShadowed in 2.1.337's source): ship
+// (registered as ship-local), steward, and computer-use where it is set
+// up. A command file of one of those names is dropped, and Claude Code
+// warns of it at every start (#8902).
+var claudeReserved = map[string]bool{"ship": true, "ship-local": true, "steward": true, "computer-use": true}
+
 // routerCommands keeps each routed skill a /name of Claude Code's (RoyShen
 // on X: with the router on, / no longer picked a skill). For each one it
 // writes a slash command, <claude dir>/commands/<name>.md, that has the
@@ -610,7 +623,9 @@ func routedAt(dir, skills, name, n string) string {
 // Kimi Code read too, and which would give them every description again.
 // What magpie wrote is recorded as a command's is (Applied.RouterCommands,
 // syncOwnFiles); a library command or a file of the user's by that name
-// stays, and that skill gets none. Other agents: none.
+// stays, and that skill gets none. A name Claude Code keeps for its own
+// (claudeReserved) gets none either, and that skill stays in the router
+// without a stub (#8902). Other agents: none.
 func (l *Library) routerCommands(t *Target, routed map[string]bool, a *Applied, res *Result) {
 	if len(routed) == 0 && len(a.RouterCommands) == 0 {
 		return
@@ -628,6 +643,9 @@ func (l *Library) routerCommands(t *Target, routed map[string]bool, a *Applied, 
 		rdir := routerDir(t.Skills)
 		for _, n := range slices.Sorted(maps.Keys(routed)) {
 			if strings.ContainsAny(n, `:/\`) {
+				continue
+			}
+			if claudeReserved[strings.ToLower(n)] {
 				continue
 			}
 			if c := l.command(n); c != nil && slices.Contains(c.Agents, t.Agent.ID) {
@@ -917,9 +935,11 @@ func writeIfNot(p, s string) (bool, error) {
 
 // placeStubs writes the stub of each skill in slash and links it into t's
 // folder by the skill's name; at is where each one's SKILL.md is read
-// (writeRouter). An entry there that isn't magpie's is left as it is:
-// routedFor routes no skill with one.
-func placeStubs(t *Target, slash map[string]bool, at map[string]string, res *Result) {
+// (writeRouter). The stub's SKILL.md names it as named gives: the skill's
+// name, or one an agent that drops that name takes (skill_specname.go). An
+// entry there that isn't magpie's is left as it is: routedFor routes no
+// skill with one.
+func placeStubs(t *Target, slash map[string]bool, at map[string]string, res *Result, named func(string) string) {
 	id := t.Agent.ID
 	sd := stubsDir(t.Skills)
 	for _, n := range slices.Sorted(maps.Keys(slash)) {
@@ -928,7 +948,7 @@ func placeStubs(t *Target, slash map[string]bool, at map[string]string, res *Res
 		}
 		m, _ := readMeta(skillDir(n))
 		d := filepath.Join(sd, n)
-		w1, err := writeIfNot(filepath.Join(d, "SKILL.md"), stubText(n, m, at[n]))
+		w1, err := writeIfNot(filepath.Join(d, "SKILL.md"), stubText(named(n), m, at[n]))
 		if err != nil {
 			res.fail(id, "skill:"+n, err)
 			continue

@@ -17,11 +17,8 @@ package agent
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -56,10 +53,12 @@ var grokModelTable = `model."` + magpieID + "/"
 // User-Agent beginning "Cursor" and Cursor's tool names; on magpie's plain
 // key the gateway took those turns for Cursor Private Inference's (#8838,
 // xxm459259 on X). The key is read before the User-Agent (agentOf).
-func grokModelTables(agent, v1, prefix string, had grokHad, wrote, wrotePct map[string]int) ([]edit.Table, map[string]int, map[string]int) {
+//
+// refs are the models it must have a table of besides (sharedModelsWith).
+func grokModelTables(agent, v1, prefix string, had grokHad, wrote, wrotePct map[string]int, refs ...string) ([]edit.Table, map[string]int, map[string]int) {
 	var out []edit.Table
 	st, gave, gavePct := settings.Load().ForAgent(agent), map[string]int{}, map[string]int{}
-	for _, m := range sharedModels(agent) {
+	for _, m := range sharedModelsWith(agent, refs...) {
 		kvs := []edit.KV{
 			{Path: "model", Value: m.ID},
 			{Path: "name", Value: m.Name},
@@ -191,13 +190,16 @@ func grokWindowsIn(path string) (map[string]int, error) {
 // nothing over it.
 func grokHadIn(path string) (grokHad, error) {
 	var had grokHad
-	b, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return had, nil
-	}
-	if err != nil {
+	b, err := edit.Read(path)
+	if err != nil || b == nil {
 		return had, err
 	}
+	return grokHadOf(b)
+}
+
+// grokHadOf is grokHad of a config's bytes.
+func grokHadOf(b []byte) (grokHad, error) {
+	var had grokHad
 	var doc struct {
 		Model   map[string]map[string]any `toml:"model"`
 		Session map[string]any            `toml:"session"`
@@ -268,7 +270,9 @@ type grokKind struct {
 }
 
 var grokBuild = grokKind{
-	id: "grok", name: "Grok Build", icon: "xai",
+	// Grok Build CLI, not Grok Build: the row configures ~/.grok/config.toml
+	// for xAI's grok CLI, not the official Grok Build desktop app (#10255)
+	id: "grok", name: "Grok Build CLI", icon: "xai",
 	aliases: []string{"grok-build", "grok-cli"},
 	ua:      []string{"grok-shell", "grok-pager", "xai-grok-build"}, // grok-pager: its terminal front end
 	env:     "GROK_HOME", dir: ".grok",
@@ -288,10 +292,11 @@ func grokLikeIn(k grokKind, at place) *Agent {
 		dir = at.join(k.dir)
 	}
 	path := filepath.Join(dir, "config.toml")
-	get := func(k string) (string, error) {
-		models, err := edit.GetTOMLTable(path, "models")
+	getIn := func(file, k string) (string, error) {
+		models, err := edit.GetTOMLTable(file, "models")
 		return models[k], err
 	}
+	get := func(k string) (string, error) { return getIn(path, k) }
 	wired := func() (bool, error) {
 		tables, err := edit.TOMLTables(path)
 		if err != nil {
@@ -308,8 +313,13 @@ func grokLikeIn(k grokKind, at place) *Agent {
 	// auto_compact_threshold_percent magpie last gave each of its models, so
 	// one the user set by hand since is told from it and kept
 	keyWindows, keyPercents := k.id+":"+path+":windows", k.id+":"+path+":percents"
-	writeMagpie := func() error {
-		had, err := grokHadIn(path)
+	// writeMagpie, dropMagpie, titlesFollow, ownDefault and setModel are
+	// each some of one change's edits of file, the config in onceThen.
+
+	// writeMagpie writes magpie's tables, that of on among them: the
+	// default, unless the gateway refuses it (sharedModelsWith)
+	writeMagpie := func(file string, then func(func()), on string) error {
+		had, err := grokHadIn(file)
 		if err != nil {
 			return err
 		}
@@ -322,9 +332,17 @@ func grokLikeIn(k grokKind, at place) *Agent {
 		if savedPct != "" {
 			json.Unmarshal([]byte(savedPct), &wrotePct)
 		}
-		tables, gave, gavePct := grokModelTables(k.id, at.v1(), grokPrefix(at, had), had, wrote, wrotePct)
-		if err := edit.SetTOMLTables(path, []string{grokModelTable}, tables); err != nil {
+		tables, gave, gavePct := grokModelTables(k.id, at.v1(), grokPrefix(at, had), had, wrote, wrotePct, strings.TrimPrefix(on, magpieID+"/"))
+		ref := strings.TrimPrefix(on, magpieID+"/")
+		kept, err := keepUnsure(k.id, ref, file, tables, "model."+strconv.Quote(on), "base_url", "api_key")
+		if err != nil {
 			return err
+		}
+		if n, ok := wrote[ref]; ok && kept {
+			gave[ref] = n
+		}
+		if n, ok := wrotePct[ref]; ok && kept {
+			gavePct[ref] = n
 		}
 		put := map[string]string{}
 		if !maps.Equal(gave, wrote) || saved == "" {
@@ -336,23 +354,73 @@ func grokLikeIn(k grokKind, at place) *Agent {
 			put[keyPercents] = string(b)
 		}
 		if len(put) > 0 {
-			stash(put)
+			then(func() { stash(put) })
 		}
-		return nil
+		return edit.SetTOMLTables(file, []string{grokModelTable}, tables)
 	}
-	dropMagpie := func() error {
-		if err := edit.SetTOMLTables(path, []string{grokModelTable}, nil); err != nil {
+	dropMagpie := func(file string, then func(func())) error {
+		then(func() { forget(keyWindows, keyPercents) })
+		return edit.SetTOMLTables(file, []string{grokModelTable}, nil)
+	}
+	// keyTitles is the [models] session_summary magpie last wrote, so one
+	// the user set themselves is told from it and kept
+	keyTitles := k.id + ":" + path + ":titles"
+	// titlesFollow has Grok title its sessions with model, the default the
+	// user picked, while that is one of magpie's. Grok asks its
+	// session_summary model, grok-4.6 unless set, for every session's title
+	// at the endpoint of the model it runs, so on magpie's gateway, with
+	// magpie's key: a pick of one model showed grok-4.6's provider on the
+	// Routing page beside it (ShuShu on Discord). Any other default takes
+	// back the line magpie wrote, and a session_summary of the user's own
+	// is never written over.
+	titlesFollow := func(file string, then func(func()), model string) error {
+		cur, err := getIn(file, "session_summary")
+		if err != nil {
 			return err
 		}
-		forget(keyWindows, keyPercents)
+		wrote := stashShared()[keyTitles]
+		if cur != "" && cur != wrote {
+			if wrote != "" {
+				then(func() { forget(keyTitles) })
+			}
+			return nil
+		}
+		// one of magpie's that has its table: Grok asks no model it has no
+		// table for at magpie's gateway
+		var table map[string]string
+		if strings.HasPrefix(model, magpieID+"/") {
+			if table, err = edit.GetTOMLTable(file, "model."+strconv.Quote(model)); err != nil {
+				return err
+			}
+		}
+		if table == nil {
+			if cur != "" {
+				if err := edit.DelTOMLKey(file, "models", "session_summary"); err != nil {
+					return err
+				}
+			}
+			if wrote != "" {
+				then(func() { forget(keyTitles) })
+			}
+			return nil
+		}
+		if cur != model {
+			if err := edit.SetTOMLKey(file, "models", "session_summary", model); err != nil {
+				return err
+			}
+		}
+		if wrote != model {
+			then(func() { stash(map[string]string{keyTitles: model}) })
+		}
 		return nil
 	}
 	// the default model is the user's, not a campaign's
-	ownDefault := func(features map[string]string) error {
-		if features["campaigns"] == "false" {
-			return nil
+	ownDefault := func(file string) error {
+		features, err := edit.GetTOMLTable(file, "features")
+		if err != nil || features["campaigns"] == "false" {
+			return err
 		}
-		return edit.SetTOMLKey(path, "features", "campaigns", false)
+		return edit.SetTOMLKey(file, "features", "campaigns", false)
 	}
 	// the efforts of a model through magpie, as its catalog entry has them
 	efforts := func(model string) []string {
@@ -360,7 +428,54 @@ func grokLikeIn(k grokKind, at place) *Agent {
 		if !ok {
 			return nil
 		}
-		return catalog.Efforts(sharedModels(k.id), ref) // only read
+		return catalog.Efforts(sharedModelsWith(k.id, ref), ref) // only read
+	}
+	// setModel makes v the default model, "" what Grok starts on by itself
+	setModel := func(file string, then func(func()), v string) error {
+		if v == "" {
+			if err := edit.DelTOMLKey(file, "models", "default"); err != nil {
+				return err
+			}
+			if err := edit.DelTOMLKey(file, "features", "campaigns"); err != nil {
+				return err
+			}
+			if err := titlesFollow(file, then, ""); err != nil {
+				return err
+			}
+			return dropMagpie(file, then)
+		}
+		if strings.HasPrefix(v, magpieID+"/") {
+			if err := writeMagpie(file, then, v); err != nil {
+				return err
+			}
+		} else if err := dropMagpie(file, then); err != nil {
+			return err
+		}
+		e, err := getIn(file, "default_reasoning_effort")
+		if err != nil {
+			return err
+		}
+		if e != "" {
+			// a model without the chosen effort starts at its nearest one
+			// (a tie goes up), not at Grok's default: switching to a group
+			// of low/medium/high from xhigh keeps high (Creat.wu on Discord)
+			if es := efforts(v); es != nil && !contains(es, e) {
+				if n := catalog.NearestEffort(e, es); contains(es, n) {
+					if err := edit.SetTOMLKey(file, "models", "default_reasoning_effort", n); err != nil {
+						return err
+					}
+				} else if err := edit.DelTOMLKey(file, "models", "default_reasoning_effort"); err != nil {
+					return err
+				}
+			}
+		}
+		if err := ownDefault(file); err != nil {
+			return err
+		}
+		if err := edit.SetTOMLKey(file, "models", "default", v); err != nil {
+			return err
+		}
+		return titlesFollow(file, then, v)
 	}
 	a := atomic(&Agent{
 		ID: k.id, Name: k.name, Icon: k.icon, Aliases: k.aliases, Spelled: prefixed,
@@ -368,23 +483,32 @@ func grokLikeIn(k grokKind, at place) *Agent {
 		Dir: dir, Path: path,
 		Sync: func() error {
 			ok, err := wired()
-			if err != nil || !ok {
+			if err != nil {
 				return err
 			}
 			model, err := get("default")
 			if err != nil {
 				return err
 			}
-			if model != "" {
-				features, err := edit.GetTOMLTable(path, "features")
-				if err != nil {
-					return err
-				}
-				if err := ownDefault(features); err != nil {
-					return err
-				}
+			// on magpie's model with none of its tables left: they are what
+			// it lost
+			on := ""
+			if usesMagpie(model) {
+				on = model
+			} else if !ok {
+				return nil
 			}
-			return writeMagpie()
+			return onceThen(path, func(file string, then func(func())) error {
+				if model != "" {
+					if err := ownDefault(file); err != nil {
+						return err
+					}
+				}
+				if err := writeMagpie(file, then, on); err != nil {
+					return err
+				}
+				return titlesFollow(file, then, model)
+			})
 		},
 		Notice: func() string {
 			if Running(k.proc) {
@@ -405,7 +529,7 @@ func grokLikeIn(k grokKind, at place) *Agent {
 				return err.Error()
 			}
 			if t == nil {
-				return k.name + "'s [model." + strconv.Quote(v) + "] (config.toml) is gone, so it no longer reaches magpie"
+				return modelGone(k.id, k.name, v, path, strings.TrimPrefix(v, magpieID+"/"))
 			}
 			// the plain key an older magpie wrote still reaches it; the
 			// next sync (magpie's start) writes the one naming the agent
@@ -421,49 +545,21 @@ func grokLikeIn(k grokKind, at place) *Agent {
 				Key: "model", Label: "model",
 				Get: func() string { v, _ := get("default"); return v },
 				Set: func(v string) error {
-					e, err := get("default_reasoning_effort")
-					if err != nil {
-						return err
+					ref, ours := strings.CutPrefix(v, magpieID+"/")
+					if ours && refused(k.id, ref) {
+						return unserved(k.name, ref)
 					}
-					features, err := edit.GetTOMLTable(path, "features")
-					if err != nil {
-						return err
-					}
-					if v == "" {
-						if err := edit.DelTOMLKey(path, "models", "default"); err != nil {
+					return onceThen(path, func(file string, then func(func())) error {
+						return setModel(file, then, v)
+					})
+				},
+				Back: func(v string) error {
+					return onceThen(path, func(file string, then func(func())) error {
+						if err := setModel(file, then, ""); err != nil {
 							return err
 						}
-						if err := edit.DelTOMLKey(path, "features", "campaigns"); err != nil {
-							return err
-						}
-						return dropMagpie()
-					}
-					if ref, ok := strings.CutPrefix(v, magpieID+"/"); ok && isMagpie(ref) {
-						if err := writeMagpie(); err != nil {
-							return err
-						}
-					} else if err := dropMagpie(); err != nil {
-						return err
-					}
-					if e != "" {
-						// a model without the chosen effort starts at its
-						// nearest one (a tie goes up), not at Grok's default:
-						// switching to a group of low/medium/high from xhigh
-						// keeps high (Creat.wu on Discord)
-						if es := efforts(v); es != nil && !contains(es, e) {
-							if n := catalog.NearestEffort(e, es); contains(es, n) {
-								if err := edit.SetTOMLKey(path, "models", "default_reasoning_effort", n); err != nil {
-									return err
-								}
-							} else if err := edit.DelTOMLKey(path, "models", "default_reasoning_effort"); err != nil {
-								return err
-							}
-						}
-					}
-					if err := ownDefault(features); err != nil {
-						return err
-					}
-					return edit.SetTOMLKey(path, "models", "default", v)
+						return setModel(file, then, v)
+					})
 				},
 				Options: func(cur map[string]string) []Option {
 					return k.options(dir, path, cur["model"])
@@ -503,14 +599,14 @@ func grokLikeIn(k grokKind, at place) *Agent {
 		if len(had.urls) == 0 {
 			return fmt.Errorf("connect %s to magpie first: pick one of magpie's models for it on the Agents page", k.name)
 		}
-		return edit.Atomically(func() error {
+		return edit.Once(path, func(file string) error {
 			for _, id := range slices.Sorted(maps.Keys(had.urls)) {
-				if err := edit.SetTOMLKey(path, "model."+strconv.Quote(magpieID+"/"+id), "base_url", prefix+at.v1()); err != nil {
+				if err := edit.SetTOMLKey(file, "model."+strconv.Quote(magpieID+"/"+id), "base_url", prefix+at.v1()); err != nil {
 					return err
 				}
 			}
 			return nil
-		}, path)
+		})
 	}
 	return a
 }
@@ -533,14 +629,26 @@ func GrokURL(a *Agent) string {
 	if a == nil {
 		return ""
 	}
-	had, err := grokHadIn(a.Path)
+	// read again only when the config changes: billion-context's keeper
+	// asks every 30 s, and a parse of the whole config is ~0.8 MB
+	u, err := filememo.Read("grok url", a.Path, grokURLOf)
 	if err != nil {
 		return ""
 	}
-	for _, id := range slices.Sorted(maps.Keys(had.urls)) {
-		return had.urls[id]
+	return u
+}
+
+// grokURLOf is the base_url of magpie's first model table, by catalog id,
+// in a config's bytes.
+func grokURLOf(b []byte) (string, error) {
+	had, err := grokHadOf(b)
+	if err != nil {
+		return "", err
 	}
-	return ""
+	for _, id := range slices.Sorted(maps.Keys(had.urls)) {
+		return had.urls[id], nil
+	}
+	return "", nil
 }
 
 // grokPrefix keeps a loopback proxy prefix across model picks and syncs,
@@ -642,7 +750,7 @@ func grokOwnOptions(dir, path, cur string) []Option {
 	if cur != "" && !seen[cur] && !strings.HasPrefix(cur, magpieID+"/") {
 		out = append([]Option{{Value: cur, Icon: modelIcon("", cur), Direct: "xAI"}}, out...)
 	}
-	return group("Grok Build", out)
+	return group("Grok Build CLI", out)
 }
 
 // what grok says after a change (notice.go)

@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -193,29 +192,18 @@ func deepseekModel(id string) bool {
 // with max_completion_tokens (packages/ai/src/protocols/openai-chat.ts,
 // detectMaxTokensField names max_tokens for DeepSeek's own provider and
 // deepseek.com, not opencode.ai), and the body openCodeChatBody shapes as
-// OpenCode's goes with it, not renamed after.
+// OpenCode's goes with it, not renamed after. Cloudflare Workers AI's older
+// models name max_tokens alone too, and give 256 without it
+// (Provider.CloudflareShort).
 func deepseekTokenField(p provider.Provider, to provider.Protocol, body []byte) []byte {
 	if provider.OpenCodeURL(p.Base(to)) {
 		return body
 	}
-	if to != provider.Chat || p.VendorPreset() != "deepseek" && provider.HostOf(p.Base(to)) != "api.deepseek.com" && p.VendorHost() != "api.deepseek.com" && !deepseekModel(topGet(body, "model").String()) {
+	if to != provider.Chat || p.VendorPreset() != "deepseek" && provider.HostOf(p.Base(to)) != "api.deepseek.com" && p.VendorHost() != "api.deepseek.com" && !deepseekModel(topGet(body, "model").String()) && !p.CloudflareShort(topGet(body, "model").String()) {
 		return body
 	}
 	if !bodyHas(body, `"max_completion_tokens"`) || topGet(body, "max_tokens").Exists() {
 		return body
 	}
-	v := topGet(body, "max_completion_tokens")
-	if !v.Exists() || v.Index <= 0 {
-		return body
-	}
-	// the key is the last string before its value: only a colon and
-	// spaces lie between them
-	key := bytes.LastIndex(body[:v.Index], []byte(`"max_completion_tokens"`))
-	if key < 0 || strings.Trim(string(body[key+len(`"max_completion_tokens"`):v.Index]), " \t\r\n:") != "" {
-		return body
-	}
-	out := make([]byte, 0, len(body))
-	out = append(out, body[:key]...)
-	out = append(out, `"max_tokens"`...)
-	return append(out, body[key+len(`"max_completion_tokens"`):]...)
+	return withTopKeyRenamed(body, "max_completion_tokens", "max_tokens")
 }

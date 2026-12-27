@@ -12,6 +12,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/sessions"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/update"
 )
 
 // A web page the user listed in Settings (#1051, SkyAerope: a preflight
@@ -242,6 +243,7 @@ func TestForeignPagesRefused(t *testing.T) {
 		{"POST", "/v1/audio/transcriptions", "--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nplan/m1\r\n--b--\r\n"},
 		{"POST", "/v1/audio/speech", `{"model":"plan/m1","input":"hi","voice":"coral"}`},
 		{"GET", "/v1/realtime?model=plan/m1", ""},
+		{"POST", "/v1/realtime/sd", `{"session":{"type":"skydive","model":"sd-fast"}}`},
 		{"POST", "/v1/images/generations", `{"model":"plan/m1","prompt":"hi"}`},
 		{"POST", "/v1/videos", `{"model":"plan/m1","prompt":"hi"}`},
 		{"POST", CodexPath + "/responses", `{"model":"plan/m1","input":"hi"}`},
@@ -250,7 +252,11 @@ func TestForeignPagesRefused(t *testing.T) {
 		{"POST", provider.RemoteRefreshPath, ""},
 		{"POST", provider.RemoteCodexResetPath + "?user=me@example.com", ""},
 		{"POST", provider.RemoteUpdatePath + "?version=v0.1.9999", ""},
+		{"GET", update.PushPath, ""},
+		{"POST", update.PushPath + "?check=1", `{"version":"0.1.9999"}`},
 		{"GET", "/v1/magpie/quotas", ""},
+		{"GET", "/v1/magpie/route?id=1", ""},
+		{"GET", DoctorPath, ""},
 		{"GET", "/v1/models", ""},
 		{"OPTIONS", "/v1/chat/completions", ""},
 	}
@@ -360,6 +366,8 @@ func TestOpaqueOriginNeedsAKey(t *testing.T) {
 		{"POST", "/v1/embeddings"},
 		{"POST", "/v1/decisions"},
 		{"GET", "/v1/models"},
+		{"GET", "/v1/magpie/route?id=1"},
+		{"GET", DoctorPath},
 	} {
 		if w := do(p.method, p.path, "null", ""); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "gateway key") || w.Header().Get("Access-Control-Allow-Origin") != "" {
 			t.Errorf("%s %s with no key: %d %v %s", p.method, p.path, w.Code, w.Header(), w.Body)
@@ -454,6 +462,8 @@ func TestLocalhostSubdomainNeedsAKey(t *testing.T) {
 		{"POST", "/v1/embeddings"},
 		{"GET", "/v1/models"},
 		{"GET", "/v1/magpie/quotas"},
+		{"GET", "/v1/magpie/route?id=1"},
+		{"GET", DoctorPath},
 	}
 	const gw = "127.0.0.1:3425"
 	for _, os := range []string{"darwin", "linux", "windows"} {

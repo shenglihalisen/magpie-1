@@ -90,7 +90,7 @@ function counting() {
   const f = window.fetch;
   const done = () => setTimeout(() => n--, 0);
   window.fetch = async (...a) => {
-    if (!String(a[0]).startsWith("/api/")) return f(...a);
+    if (!new URL(String(a[0]), location.href).pathname.startsWith("/api/")) return f(...a);
     n++;
     let r;
     try { r = await f(...a); } catch (e) { done(); throw e; }
@@ -343,8 +343,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || "chromium" }));
     t.after(() => browser.close());
     const OWN = repo("mu-zi-lee", PKG, PKG, 12);
-    // npm has this one's package from it: its card is npm's
-    const NPMS = { ...repo("griffinmartin", "opencode-claude-auth", "opencode-claude-auth", 1301), spec: "opencode-claude-auth" };
+    // npm has this one's package from it: its card is npm's. Its words
+    // match the search, so it is on the page and npm's answer doesn't
+    // draw it twice (a repository the search hides doesn't count, dawei)
+    const NPMS = { ...repo("griffinmartin", "opencode-claude-auth", "opencode-claude-auth", 1301), spec: "opencode-claude-auth", description: "Claude sign-in beside free-model plugins" };
     for (const lang of Object.keys(L)) {
       const w = L[lang];
       const ctx = await browser.newContext({ viewport: { width: 980, height: 860 } });

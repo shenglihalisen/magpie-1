@@ -225,6 +225,12 @@ func TestAgentAccountsWithAGatewayKey(t *testing.T) {
 	if w := ask(); w.Code != 403 || len(got()) != 0 || !strings.Contains(w.Body.String(), `\"Held\"`) || !strings.Contains(w.Body.String(), "claude is set to use") {
 		t.Fatalf("no key shared: %d %s", w.Code, w.Body.String())
 	}
+	// the agent's key is not the gateway key's, so its holder, who may be
+	// someone it was shared with, is never told it
+	agentKey := access.AccountsShown(provider.AccountNames(), []string{"relay/" + provider.KeyID("sk-B")})
+	if w := ask(); w.Code != 403 || strings.Contains(w.Body.String(), agentKey) || strings.Contains(w.Body.String(), provider.KeyID("sk-B")) {
+		t.Fatalf("the 403 names the agent's key %q, which the gateway key may not use: %s", agentKey, w.Body.String())
+	}
 	// the models listed to the agent are its usual ones
 	r := httptest.NewRequest("GET", "/v1/models", nil)
 	r.RemoteAddr = "127.0.0.1:1234"
@@ -356,21 +362,21 @@ func TestOwnRequestsRestingKeyFallsBack(t *testing.T) {
 func TestOwnAccountOnPicksMagpiesKey(t *testing.T) {
 	agentRelay(t)
 	p, _ := provider.Find("relay")
-	if q, ok := ownAccountOn(*p); !ok || q.Key != "sk-0" {
-		t.Fatalf("unset: %v %s", ok, q.Key)
+	if q, err := ownAccountOn(t.Context(), *p); err != nil || q.Key != "sk-0" {
+		t.Fatalf("unset: %v %s", err, q.Key)
 	}
 	if err := provider.SetAgentAccount("relay", OwnAgent, provider.KeyID("sk-B")); err != nil {
 		t.Fatal(err)
 	}
 	p, _ = provider.Find("relay")
-	if q, ok := ownAccountOn(*p); !ok || q.Key != "sk-B" {
-		t.Fatalf("set: %v %s", ok, q.Key)
+	if q, err := ownAccountOn(t.Context(), *p); err != nil || q.Key != "sk-B" {
+		t.Fatalf("set: %v %s", err, q.Key)
 	}
 	if err := provider.SetKeyOn("relay", provider.KeyID("sk-B"), false); err != nil {
 		t.Fatal(err)
 	}
 	p, _ = provider.Find("relay")
-	if q, ok := ownAccountOn(*p); ok {
+	if q, err := ownAccountOn(t.Context(), *p); err == nil {
 		t.Fatalf("off: on %s", q.Key)
 	}
 }

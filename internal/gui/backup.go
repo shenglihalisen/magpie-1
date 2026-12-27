@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/yetone/magpie/internal/appdir"
@@ -35,6 +37,10 @@ func backupRoutes(mux *http.ServeMux, w Windows) {
 			Memory  *bool // nil is yes
 			Usage   *bool // nil is yes: the usage history
 			SignIns bool  // the subscriptions' and plugins' sign-ins too
+			// MoveSignIns: with SignIns, the sign-ins that work on one
+			// computer at a time go into the file too, and this computer
+			// stops using them once it is written (provider.MoveSignIns)
+			MoveSignIns bool
 			// AgentFiles: the agents' own settings too (Claude Code's
 			// settings.json, Codex's config.toml, Pi's settings.json)
 			AgentFiles bool
@@ -70,8 +76,17 @@ func backupRoutes(mux *http.ServeMux, w Windows) {
 		if in.AgentFiles {
 			backup.WithAgentFiles(&b)
 		}
+		backup.WithPluginsLeft(&b)
+		var mv *provider.SignInsMove
+		if in.SignIns && in.MoveSignIns {
+			if mv, err = provider.MoveSignIns(b.SignIns); err != nil {
+				fail(rw, fmt.Errorf("no backup was made: %w", err))
+				return
+			}
+		}
 		data, err := backup.Seal(b, in.Pass)
 		if err != nil {
+			mv.Done(false)
 			fail(rw, err)
 			return
 		}
@@ -84,12 +99,40 @@ func backupRoutes(mux *http.ServeMux, w Windows) {
 			name = filepath.Join(dir, fmt.Sprintf("magpie-%s-%d%s", time.Now().Format("2006-01-02"), i, backup.Ext))
 		}
 		if err := edit.WriteAtomic(name, data); err != nil {
+			mv.Done(false)
 			fail(rw, err)
 			return
 		}
 		os.Chmod(name, 0o600)
+		moved, err := mv.Done(true)
+		if err != nil {
+			// this computer still has them, so the file mustn't
+			os.Remove(name)
+			fail(rw, fmt.Errorf("no backup was made: %w", err))
+			return
+		}
 		_ = w.OpenFolder(dir) // saved either way; the path is in the answer
-		writeJSON(rw, map[string]any{"path": tilde(name), "providers": len(b.Providers), "profiles": len(b.Profiles), "agents": len(b.Agents), "library": b.Library != nil, "signIns": signInCount(b.SignIns), "usage": usageCount(b.Usage), "agentFiles": agentFileCount(b.AgentFiles)})
+		writeJSON(rw, map[string]any{"path": tilde(name), "providers": len(b.Providers), "profiles": len(b.Profiles), "agents": len(b.Agents), "library": b.Library != nil, "signIns": signInCount(b.SignIns), "signInsStay": signInsStay(b.SignIns), "signInsLocal": signInsLocal(b.SignIns), "signInsMoved": moved, "usage": usageCount(b.Usage), "agentFiles": agentFileCount(b.AgentFiles), "pluginsLeft": backup.ShownNames(b.PluginsLeft)})
+	})
+	// the plugins an import of the file would install here: the page names
+	// them before it asks for one. Nothing is put in.
+	mux.HandleFunc("POST /api/backup/look", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ Data, Pass string }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		data, err := base64.StdEncoding.DecodeString(in.Data)
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		b, err := backup.Open(data, in.Pass)
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, map[string]any{"plugins": b.NewPlugins()})
 	})
 	mux.HandleFunc("POST /api/backup/import", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -107,6 +150,11 @@ func backupRoutes(mux *http.ServeMux, w Windows) {
 			// AgentFiles: nil is yes, the agents' own settings when the
 			// backup has them
 			AgentFiles *bool
+			// Plugins are the plugins to install, as POST /api/backup/look
+			// named them: the ones the user saw and kept ticked. None is
+			// installed for a caller that names none; the answer names them
+			// (PluginsSkipped).
+			Plugins []string
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			fail(rw, err)
@@ -124,12 +172,15 @@ func backupRoutes(mux *http.ServeMux, w Windows) {
 		}
 		b.Library = b.Library.Leaving(backup.LibraryOff(in.Skills, in.MCP)...)
 		parts := backup.All
+		// a key made here may be what another computer sends this one
+		parts.KeepKeysHere = true
 		parts.Agents = in.Agents
 		parts.Library = in.Library == nil || *in.Library
 		parts.Memory = in.Memory == nil || *in.Memory
 		parts.SignIns = in.SignIns == nil || *in.SignIns
 		parts.Usage = in.Usage == nil || *in.Usage
 		parts.AgentFiles = in.AgentFiles == nil || *in.AgentFiles
+		parts.Plugins = in.Plugins
 		res, err := backup.Restore(b, parts)
 		if err != nil {
 			fail(rw, err)
@@ -252,6 +303,7 @@ func backupRoutes(mux *http.ServeMux, w Windows) {
 		ctx := r.Context()
 		var err error
 		var brought []string
+		var took *provider.SignInsResult
 		switch r.PathValue("action") {
 		case "save": // and sync at once, so a wrong address or password shows now
 			var c davsync.Config
@@ -318,6 +370,19 @@ func backupRoutes(mux *http.ServeMux, w Windows) {
 					err = busy(davsync.SyncNow(ctx)) // how it went is in the status
 				}
 			}
+		case "take-parked": // the sign-ins another computer keeps on the server, here (plugins#2476)
+			var in struct{ Computer string }
+			if err = json.NewDecoder(r.Body).Decode(&in); err == nil {
+				var res provider.SignInsResult
+				if res, err = davsync.TakeParked(ctx, in.Computer); err == nil {
+					took = &res
+				}
+			}
+		case "update-plugin": // a plugin changed here takes its newer version, the changed files kept (cheez_ai on X)
+			var in struct{ ID string }
+			if err = json.NewDecoder(r.Body).Decode(&in); err == nil {
+				err = busy(davsync.TakePlugin(ctx, in.ID))
+			}
 		case "restore": // the server's setup over this computer's, which is kept
 			brought, err = davsync.Restore(ctx)
 		case "undo":
@@ -335,6 +400,31 @@ func backupRoutes(mux *http.ServeMux, w Windows) {
 				return
 			}
 			writeJSON(rw, map[string]string{"text": text})
+			return
+		case "gdrive-signin": // Google's page for the browser; its token stays in magpie, never on the page
+			st, err := davsync.StartGDriveSignIn()
+			if err != nil {
+				fail(rw, err)
+				return
+			}
+			writeJSON(rw, st)
+			return
+		case "gdrive-signin-status", "gdrive-signin-cancel": // the sign-in the form started
+			var in struct{ ID string }
+			if err = json.NewDecoder(r.Body).Decode(&in); err != nil {
+				fail(rw, err)
+				return
+			}
+			if r.PathValue("action") == "gdrive-signin-cancel" {
+				davsync.CancelGDriveSignIn(in.ID)
+				writeJSON(rw, davsync.GDriveSignIn{ID: in.ID, Done: true})
+				return
+			}
+			st, ok := davsync.GDriveSignInStatus(in.ID)
+			if !ok {
+				st = davsync.GDriveSignIn{ID: in.ID, Done: true, Error: "the Google sign-in has ended: sign in with Google again"}
+			}
+			writeJSON(rw, st)
 			return
 		case "setup-open": // a setup pasted from another computer, for the form: nothing is saved
 			var in struct{ Text, Passphrase string }
@@ -360,6 +450,13 @@ func backupRoutes(mux *http.ServeMux, w Windows) {
 			v.Error = err.Error()
 		case err != nil:
 			fail(rw, err)
+			return
+		}
+		if took != nil { // and what putting them in came to
+			writeJSON(rw, struct {
+				davsync.View
+				Took provider.SignInsResult `json:"took"`
+			}{v, *took})
 			return
 		}
 		if r.PathValue("action") == "restore" { // and what it brought in: nothing when it was the same
@@ -424,6 +521,26 @@ func signInCount(s *provider.SignIns) int {
 		return 0
 	}
 	return len(s.Logins) + len(s.Plugins)
+}
+
+// signInsStay are the names of the subscriptions whose sign-ins a backup
+// leaves on this computer (provider.SignIns.Stay): each is signed in to
+// again where it is opened.
+func signInsStay(s *provider.SignIns) []string {
+	if s == nil {
+		return nil
+	}
+	return slices.Compact(slices.Sorted(maps.Values(s.Stay)))
+}
+
+// signInsLocal are the names of the subscriptions with sign-ins taken
+// from the vendor's app here (provider.SignIns.Local): renewed only from
+// that app, they stay, and the other computer signs in by itself.
+func signInsLocal(s *provider.SignIns) []string {
+	if s == nil {
+		return nil
+	}
+	return slices.Compact(slices.Sorted(maps.Values(s.Local)))
 }
 
 // usageCount is how many calls a backup's usage history holds.

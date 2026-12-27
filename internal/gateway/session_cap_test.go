@@ -2,10 +2,12 @@ package gateway
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,14 +28,28 @@ func (c *sessionTime) on(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
+// sessionHeld is the clock a test holds, nil while none does.
+var sessionHeld atomic.Pointer[sessionTime]
+
+// sessionClock is set once, before any test, and asks sessionHeld: a
+// socket's request leaves its conversation after the client has seen it
+// end, while its test may be letting the clock go (#11202).
+func init() {
+	sessionClock = func() time.Time {
+		if c := sessionHeld.Load(); c != nil {
+			return c.get()
+		}
+		return time.Now()
+	}
+}
+
 // sessionClockHeld holds sessionClock at a time the test moves, and gives
 // it back after.
 func sessionClockHeld(t *testing.T) *sessionTime {
 	t.Helper()
 	c := &sessionTime{now: time.Date(2026, 12, 1, 9, 0, 0, 0, time.Local)}
-	was := sessionClock
-	sessionClock = c.get
-	t.Cleanup(func() { sessionClock = was })
+	was := sessionHeld.Swap(c)
+	t.Cleanup(func() { sessionHeld.Store(was) })
 	return c
 }
 
@@ -242,6 +258,66 @@ func TestAccountSessionsMoveOn(t *testing.T) {
 	from("s2", "k2")
 }
 
+// FarSignalX on X (0.1.7615): a request passed over an account full of
+// sessions had it first in its order with nothing on it to say why. Its row
+// says how many it serves at once and when a place is free, or no time
+// while each of them has a request out; an account asked says nothing.
+func TestAccountSessionsFullIsOnTheRecord(t *testing.T) {
+	fresh(t)
+	now := sessionClockHeld(t)
+	v := &atOnceVendor{}
+	up := httptest.NewServer(v)
+	t.Cleanup(up.Close)
+	if err := provider.Save(provider.Provider{ID: "ses", Name: "Ses", Key: "k1", Keys: []provider.KeyAccount{{Key: "k2"}}, Models: []string{"m"}, Chat: up.URL + "/v1",
+		Routing: provider.Ordered, MaxSessions: 1}); err != nil {
+		t.Fatal(err)
+	}
+	s := New()
+	h := lanGuard(s.Handler())
+	ask := func(opens string) Route {
+		t.Helper()
+		// a client that names no session, as the reporter's: each request
+		// opens in words of its own, so each is a conversation
+		keysCall(h, "POST", "/v1/chat/completions", fromHere, "", `{"model":"ses/m","messages":[{"role":"user","content":"`+opens+`"}]}`)
+		s.trace.mu.Lock()
+		defer s.trace.mu.Unlock()
+		return *s.trace.routes[len(s.trace.routes)-1]
+	}
+	began := now.get()
+	if r := ask("one"); len(r.Order) != 2 || r.Order[0].SessionsFull != 0 || r.Order[1].SessionsFull != 0 {
+		t.Fatalf("with room on both: %+v", r.Order)
+	}
+	now.on(5 * time.Minute)
+	r := ask("two")
+	if a, b := r.Order[0], r.Order[1]; a.SessionsFull != 1 || a.SessionsFree == nil || !a.SessionsFree.Equal(began.Add(sessionIdle)) || b.SessionsFull != 0 {
+		t.Fatalf("the first full: %+v; want its place free at %v", r.Order, began.Add(sessionIdle))
+	}
+	r = ask("three")
+	if a, b := r.Order[0], r.Order[1]; r.Status != http.StatusTooManyRequests || a.SessionsFull != 1 || b.SessionsFull != 1 || b.SessionsFree == nil || !b.SessionsFree.Equal(began.Add(5*time.Minute+sessionIdle)) {
+		t.Fatalf("both full: %d %+v", r.Status, r.Order)
+	}
+	// its one conversation with a request out: no time to tell
+	s = New()
+	h = lanGuard(s.Handler())
+	ask("four")
+	s.acctSessions.mu.Lock()
+	var first string
+	for owner := range s.acctSessions.by {
+		first = owner
+	}
+	s.acctSessions.mu.Unlock()
+	now.on(sessionIdle + time.Minute)
+	leave, full, _ := s.acctSessions.enter([]sessionCap{{first, 1}}, "held")
+	if full != nil {
+		t.Fatalf("no room for a conversation after the idle time")
+	}
+	defer leave(true)
+	r = ask("five")
+	if a, b := r.Order[0], r.Order[1]; a.SessionsFull != 1 || a.SessionsFree != nil || b.SessionsFull != 0 || r.Status != http.StatusOK {
+		t.Fatalf("the first full, its request out: %d %+v", r.Status, r.Order)
+	}
+}
+
 // A key's limit holds on every route a conversation reaches a model by,
 // not only the chat routes: System One, a native call and a Realtime
 // session each open one, and past the limit each is refused before a
@@ -282,5 +358,134 @@ func TestKeySessionsHoldEveryRoute(t *testing.T) {
 	}
 	if w := keysCall(h, "POST", NativePath+"ses/chat/completions", fromThere, secrets[0], body, "x-session-id", "n1"); w.Code == http.StatusTooManyRequests {
 		t.Fatalf("the native conversation's next turn: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// heldVendor answers "from <key>" at once, but holds a request whose
+// message says "hold" until release is closed.
+type heldVendor struct {
+	mu      sync.Mutex
+	asked   []string
+	release chan struct{}
+}
+
+func (v *heldVendor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	b, _ := io.ReadAll(r.Body)
+	k := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	v.mu.Lock()
+	v.asked = append(v.asked, k)
+	v.mu.Unlock()
+	if strings.Contains(string(b), "hold") {
+		<-v.release
+	}
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, `{"id":"x","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"from %s"},"finish_reason":"stop"}]}`, k)
+}
+
+func (v *heldVendor) n() int { v.mu.Lock(); defer v.mu.Unlock(); return len(v.asked) }
+
+// Under Sessions at once, a conversation with a request out on an account
+// sends its next one there too (WhiCCX on X: one conversation an
+// account, one request at a time, a new conversation on the next
+// account): with Requests at once 1 it waits for that account's slot,
+// not given way to a free account, and whatever the routing it isn't
+// sent to another one. Before, it went to the free account and held it
+// too, and a new conversation was turned away with an account free.
+func TestBusyConversationStaysOnItsAccount(t *testing.T) {
+	for _, tc := range []struct {
+		routing string
+		atOnce  int
+	}{{"", 1}, {provider.Ordered, 1}, {provider.Rotate, 1}, {provider.LeastUsed, 1}, {provider.Rotate, 0}, {provider.LeastUsed, 0}} {
+		t.Run(fmt.Sprintf("routing=%q,at once=%d", tc.routing, tc.atOnce), func(t *testing.T) {
+			fresh(t)
+			sessionClockHeld(t)
+			v := &heldVendor{release: make(chan struct{})}
+			up := httptest.NewServer(v)
+			t.Cleanup(up.Close)
+			released := false
+			release := func() {
+				if !released {
+					released = true
+					close(v.release)
+				}
+			}
+			t.Cleanup(release)
+			p := provider.Provider{ID: "ses", Name: "Ses", Key: "k1", Keys: []provider.KeyAccount{{Key: "k2"}, {Key: "k3"}}, Models: []string{"m"}, Chat: up.URL + "/v1",
+				Routing: tc.routing, MaxSessions: 1}
+			if tc.atOnce > 0 {
+				p.MaxConcurrency = &tc.atOnce
+			}
+			if err := provider.Save(p); err != nil {
+				t.Fatal(err)
+			}
+			s := New()
+			h := lanGuard(s.Handler())
+			call := func(session, text string) (int, string) {
+				w := keysCall(h, "POST", "/v1/chat/completions", fromHere, "", `{"model":"ses/m","messages":[{"role":"user","content":"`+text+`"}]}`, "x-session-id", session)
+				if w.Code != http.StatusOK {
+					return w.Code, w.Body.String()
+				}
+				_, from, _ := strings.Cut(w.Body.String(), "from ")
+				return w.Code, from[:2]
+			}
+			code, k2 := call("s2", "hi")
+			if code != http.StatusOK {
+				t.Fatalf("s2: %d %s", code, k2)
+			}
+			// s1 opens, held at the vendor
+			type answer struct {
+				code int
+				from string
+			}
+			first, second := make(chan answer, 1), make(chan answer, 1)
+			go func() { c, f := call("s1", "hold"); first <- answer{c, f} }()
+			for v.n() < 2 {
+				time.Sleep(5 * time.Millisecond)
+			}
+			v.mu.Lock()
+			k1 := v.asked[1]
+			v.mu.Unlock()
+			if k1 == k2 {
+				t.Fatalf("s1 went to s2's account %s", k2)
+			}
+			go func() { c, f := call("s1", "and then"); second <- answer{c, f} }()
+			if tc.atOnce > 0 {
+				// it waits in s1's account's lane, nowhere else
+				for waiting := 0; waiting == 0; {
+					select {
+					case a := <-second:
+						t.Fatalf("s1's second request, while its first is out: %d %s, want it to wait for %s", a.code, a.from, k1)
+					default:
+					}
+					waiting = 0
+					for _, ln := range s.Lanes() {
+						waiting += ln.Waiting
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				if n := v.n(); n != 2 {
+					t.Fatalf("the vendor was asked %d times, want 2: s1's second request went on beside its first", n)
+				}
+			} else {
+				a := <-second
+				if a.code != http.StatusOK || a.from != k1 {
+					t.Fatalf("s1's second request, while its first is out on %s: %d %s", k1, a.code, a.from)
+				}
+			}
+			// the third account is free for a new conversation
+			code, k3 := call("s3", "hi")
+			if code != http.StatusOK || k3 == k1 || k3 == k2 {
+				t.Fatalf("s3 with an account free: %d %s", code, k3)
+			}
+			release()
+			if a := <-first; a.code != http.StatusOK || a.from != k1 {
+				t.Fatalf("s1's held request: %d %s", a.code, a.from)
+			}
+			if tc.atOnce > 0 {
+				if a := <-second; a.code != http.StatusOK || a.from != k1 {
+					t.Fatalf("s1's second request: %d %s, want %s", a.code, a.from, k1)
+				}
+			}
+		})
 	}
 }

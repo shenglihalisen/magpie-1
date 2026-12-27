@@ -72,17 +72,176 @@ func described() bool { return Described != nil && Described() }
 // catalog was ~140 MB of what twenty polls allocated. Each caller gets
 // its own copy of the lists.
 func CatalogFor(agent string) (shown, hidden []Entry) {
+	catalogsCopied.Add(1)
 	c := catalogKept(agent)
 	return slices.Clone(c.shown), slices.Clone(c.hidden)
 }
+
+// ShownFor is CatalogFor's shown list as kept, for a caller that only
+// reads it: the agents' pickers (agent.buildVia, buildModels) build from
+// it once a minute for each agent, and a copy of the whole list for each
+// was ~8 MB of what sixteen window polls allocated.
+func ShownFor(agent string) []Entry { return catalogKept(agent).shown }
+
+// ShownEntry is the model id as CatalogFor's shown list for agent has it,
+// found without that list: Pi's thinking levels for the one model its row
+// has picked (agent.piOffered) built the list, each of its entries copied,
+// once a minute for each agent like Pi.
+func ShownEntry(agent, id string) (Entry, bool) {
+	e, ok := catalogEntry(agent, id)
+	if !ok {
+		return Entry{}, false
+	}
+	// as ListedFor and catalogFor leave it out
+	if names, ok := VisibleTo(agent); ok && !Shows(names, e) || ModelOff(agent)(e.ID) {
+		return Entry{}, false
+	}
+	if bars := KeptFrom(agent); bars != nil && bars(e) {
+		return Entry{}, false
+	}
+	st := heldSettings()
+	return forAgentLevels(agent, withFullWindows(*st, agent, withAgentWindows(*st, agent, []Entry{e})))[0], true
+}
+
+// ServedFor is ref as the gateway answers agent for it, whether or not the
+// agent's list has it: a model unchecked for the agent, one no list of its
+// provider's has (#2642), a group by the name it had before, a found group
+// the gateway stands in for (AutoStandInFor), a value with Claude Code's
+// [1m] mark. The entry's ID is the one it is served under, not always ref.
+// ok is false for what the gateway refuses now: no provider takes it, or
+// Resolve answers it while the user turned it off (DisableModels) or left
+// it unticked in its provider's list (Unticked), or its provider is kept to
+// other agents (KeptFrom) with no fallback agent may use. That can be for a
+// moment, a plugin not having answered yet; Refuses says whether it is for
+// good.
+// An agent that keeps magpie's models in its own file asks it for the model
+// it starts on, whose entry outlives its place in the list.
+func ServedFor(agent, ref string) (Entry, bool) {
+	e, ok := servedEntry(agent, ThroughSelf(strings.TrimSuffix(strings.TrimSpace(ref), "[1m]")))
+	if !ok {
+		return Entry{}, false
+	}
+	st := heldSettings()
+	return forAgentLevels(agent, withFullWindows(*st, agent, withAgentWindows(*st, agent, []Entry{e})))[0], true
+}
+
+// servedEntry is ServedFor before the agent's own windows and levels, for
+// an id with no mark on it.
+func servedEntry(agent, id string) (Entry, bool) {
+	e, ok := answeredEntry(agent, id)
+	if !ok || barsEntry(agent, e) && !fallsBackFor(agent, e) {
+		return Entry{}, false
+	}
+	return e, true
+}
+
+// barsEntry reports whether e is kept from agent (KeptFrom).
+func barsEntry(agent string, e Entry) bool {
+	bars := KeptFrom(agent)
+	return bars != nil && bars(e)
+}
+
+// fallsBackFor reports whether a request of agent's for e, a model of a
+// provider kept to other agents, goes on to a fallback agent may use. A
+// routing group's doesn't: its members' fallbacks are not followed.
+func fallsBackFor(agent string, e Entry) bool {
+	return e.Group == "" && slices.ContainsFunc(FallbackModels(*e.Provider), func(m Member) bool { return m.Provider.ServesAgent(agent) })
+}
+
+// answeredEntry is servedEntry for an agent no provider is kept from.
+func answeredEntry(agent, id string) (Entry, bool) {
+	entries := providerEntries()
+	if gid, ok := GroupIDOf(id); ok {
+		groups := groupEntries(entries)
+		if e, ok := entryIn(groups, id); ok {
+			return e, true
+		}
+		// renamed since: routing answers it by the name it has now
+		if g, ok := routedGroupOf(sharedGroupsIn(entries), gid); ok && g.ID != gid {
+			return entryIn(groups, GroupPrefix+g.ID)
+		}
+		if sid, ok := AutoStandInFor(agent, id); ok {
+			return entryIn(entries, sid)
+		}
+		return Entry{}, false
+	}
+	if e, ok := entryIn(entries, id); ok {
+		return e, true
+	}
+	p, model, ok := Resolve(id)
+	if !ok {
+		return Entry{}, false
+	}
+	if _, off := ModelDisabled(p, model); off {
+		return Entry{}, false
+	}
+	if _, _, off := Unticked(id); off {
+		return Entry{}, false
+	}
+	id = p.ID + "/" + model
+	if e, ok := entryIn(entries, id); ok {
+		return e, true
+	}
+	if e, ok := ServedEntryOf(id); ok {
+		return e, true
+	}
+	// a model no list of the provider's has, which it is asked for as it is
+	return EntriesOf(p, []catalog.Model{{ID: model}})[0], true
+}
+
+// catalogEntry is the entry id of catalogOf(agent), found without a copy
+// of the catalog.
+func catalogEntry(agent, id string) (Entry, bool) {
+	entries := providerEntries()
+	for _, e := range groupEntries(entries) {
+		if e.ID == id {
+			return e, true
+		}
+	}
+	var l *listing
+	for i := range entries {
+		if entries[i].ID != id {
+			continue
+		}
+		if l == nil {
+			// what the lists leave out, asked only once the model is found
+			of := listingFor(agent, entries)
+			l = &of
+		}
+		if l.has(&entries[i]) {
+			return entries[i], true
+		}
+	}
+	return Entry{}, false
+}
+
+// catalogsCopied counts the copies CatalogFor gave its callers, for a test
+// that counts them.
+var catalogsCopied atomic.Int64
 
 // catalogKept is CatalogFor's lists as kept, only for reading.
 func catalogKept(agent string) catalogLists {
 	return keptOf("catalog-for\x00"+agent, func() catalogLists {
 		catalogsBuilt.Add(1)
 		s, h := catalogFor(agent)
+		return catalogLists{slices.Clip(forAgentLevels(agent, s)), slices.Clip(forAgentLevels(agent, h))}
+	})
+}
+
+// CatalogWithCodexLevels is CatalogFor's shown list with Codex's own
+// levels kept (codexOnlyLevels): what another magpie asking as agent is
+// listed, which offers them to its own Codex. Kept as CatalogFor is.
+func CatalogWithCodexLevels(agent string) []Entry {
+	if CodexLevelsFor(agent) {
+		shown, _ := CatalogFor(agent)
+		return shown
+	}
+	c := keptOf("catalog-for-all-levels\x00"+agent, func() catalogLists {
+		catalogsBuilt.Add(1)
+		s, h := catalogFor(agent)
 		return catalogLists{slices.Clip(s), slices.Clip(h)}
 	})
+	return slices.Clone(c.shown)
 }
 
 type catalogLists struct{ shown, hidden []Entry }
@@ -93,6 +252,11 @@ var catalogsBuilt atomic.Int64
 func catalogFor(agent string) (shown, hidden []Entry) {
 	listed, hidden := ListedFor(agent)
 	off := ModelOff(agent)
+	// listed is this call's own (catalogOf copies the catalog), so what is
+	// shown is kept in place, ahead of where it is read: appended to a
+	// new list, grown from nothing, it was about twice the catalog an agent
+	// a poll, for every agent the Providers and Agents pages list
+	shown = listed[:0]
 	for _, e := range listed {
 		if off(e.ID) {
 			hidden = append(hidden, e)
@@ -101,22 +265,41 @@ func catalogFor(agent string) (shown, hidden []Entry) {
 		}
 	}
 	// the windows the user set for this agent alone (settings.AgentContexts)
-	shown = withAgentWindows(heldSettings(), agent, shown)
-	return shown, hidden
+	shown = withAgentWindows(*heldSettings(), agent, shown)
+	// and, under Full window, the most each model takes
+	shown = withFullWindows(*heldSettings(), agent, shown)
+	return shown, append(hidden, KeptEntries(agent)...)
+}
+
+// KeptEntries are the entries of the catalog agent may not use at all:
+// those of the providers kept to other agents (OnlyAgents), and the
+// routing groups with no member left. nil when no provider is kept from
+// it.
+func KeptEntries(agent string) []Entry {
+	bars := KeptFrom(agent)
+	if bars == nil {
+		return nil
+	}
+	return slices.DeleteFunc(catalogOf(agent), func(e Entry) bool { return !bars(e) })
 }
 
 // ListedFor is the catalog agent's visibility gives it, the models it may
-// pick to show or not among, and what the visibility keeps from it.
+// pick to show or not among, and what the visibility keeps from it. The
+// models of a provider kept to other agents (OnlyAgents) are in neither:
+// no pick of the agent's shows them.
 func ListedFor(agent string) (listed, kept []Entry) {
 	all := catalogOf(agent)
 	names, ok := VisibleTo(agent)
-	if !ok {
+	bars := KeptFrom(agent)
+	if !ok && bars == nil {
 		return InOrder(agent, all), nil
 	}
 	for _, e := range all {
-		if Shows(names, e) {
+		switch {
+		case bars != nil && bars(e):
+		case !ok || Shows(names, e):
 			listed = append(listed, e)
-		} else {
+		default:
 			kept = append(kept, e)
 		}
 	}
@@ -442,6 +625,36 @@ func SetOwnModelsHidden(agent string, on bool) error {
 	return nil
 }
 
+// PickerTiersHidden reports whether agent omits the extra tier rows
+// (opus, sonnet, haiku, fable) from its /model picker when its built-in
+// lineup is replaced (sleepy_shibe on Discord). Default is false (shown).
+func PickerTiersHidden(agent string) bool {
+	return slices.Contains(heldSettings().PickerTiersHidden, strings.ToLower(strings.TrimSpace(agent)))
+}
+
+// SetPickerTiersHidden switches whether agent omits the extra tier rows
+// from its /model picker when its built-in lineup is replaced.
+func SetPickerTiersHidden(agent string, hidden bool) error {
+	agent = strings.ToLower(strings.TrimSpace(agent))
+	if agent == "" {
+		return errors.New("no agent")
+	}
+	s := settings.Load()
+	if slices.Contains(s.PickerTiersHidden, agent) == hidden {
+		return nil
+	}
+	s.PickerTiersHidden = slices.DeleteFunc(s.PickerTiersHidden, func(a string) bool { return a == agent })
+	if hidden {
+		s.PickerTiersHidden = append(s.PickerTiersHidden, agent)
+		slices.Sort(s.PickerTiersHidden)
+	}
+	if err := settings.Save(s); err != nil {
+		return err
+	}
+	catalog.Touched()
+	return nil
+}
+
 // Families are the families providers and groups are tagged with, sorted.
 func Families() []string {
 	var out []string
@@ -692,7 +905,7 @@ func JoinPicks(p Provider, before *Provider) ([]string, error) {
 		for _, m := range before.Models {
 			had[before.ListedModelID(strings.TrimSpace(m))] = true
 		}
-		if len(before.Models) == 0 {
+		if len(before.Models) == 0 || len(before.Match) > 0 {
 			for _, m := range before.Exposed() {
 				had[m.ID] = true
 			}

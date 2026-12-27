@@ -44,12 +44,12 @@ func toolsAre(t *testing.T, n int) {
 	t.Cleanup(func() { toolsOn = was })
 }
 
-// With nothing set up, only memory, sessions and artifacts, which need no
-// model, are listed.
+// With nothing set up, only memory, sessions, artifacts and the mailbox,
+// which need no model, are listed.
 func TestOwnMCPNoneWhenNothingIsOn(t *testing.T) {
 	fresh(t)
 	toolsAre(t, 0)
-	if got := ownMCPNames(t, New()); len(got) != 3 || got[memoryServerName] != MemoryMCPPath || got[sessionsServerName] != SessionsMCPPath || got[artifactsServerName] != ArtifactsMCPPath {
+	if got := ownMCPNames(t, New()); len(got) != 4 || got[memoryServerName] != MemoryMCPPath || got[sessionsServerName] != SessionsMCPPath || got[artifactsServerName] != ArtifactsMCPPath || got[mailboxServerName] != MailboxMCPPath {
 		t.Fatalf("listed %v", got)
 	}
 }
@@ -153,7 +153,7 @@ func TestOwnUnreadyWhileNotListed(t *testing.T) {
 		t.Fatalf("a model sees: listed %v, unready %q", got, OwnUnready("magpie-vision"))
 	}
 	noVision(t)
-	if why := OwnUnready("magpie-vision"); !strings.Contains(why, "off in Settings") {
+	if why := OwnUnready("magpie-vision"); !strings.Contains(why, "off in Settings") || !strings.Contains(why, "read_video works without it") {
 		t.Fatalf("vision off: %q", why)
 	}
 	st := settings.Load()

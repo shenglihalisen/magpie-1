@@ -12,6 +12,7 @@ import (
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/update"
 )
 
 // keySurfaceNeither is every route that is neither a model's nor an MCP
@@ -21,28 +22,51 @@ import (
 var keySurfaceNeither = []string{
 	"GET /{$}", "GET /v1", "GET /v1/{$}", "/",
 	// usage, a key's own limits and slots, the Library's skills
-	"GET /v1/magpie/usage", "GET /v1/magpie/usage/requests", "POST /v1/magpie/usage/requests",
+	"GET /v1/magpie/usage", "GET " + provider.RemoteUsagePath, "GET /v1/magpie/usage/requests", "POST /v1/magpie/usage/requests",
 	"GET /v1/magpie/limit", "GET /v1/magpie/concurrency", "GET /v1/magpie/library",
 	"GET " + SkillsArchivePath, "GET " + SkillsPullPath,
+	// a run on a visitor's comment, by its own secret, never with a key
+	"POST " + visitorRunPath + "{run}/v1/messages", visitorRunPath + "{run}/mcp",
+	// another computer's magpie telling its agents and their models: it
+	// uses no model and is told nothing back (agent_reports.go)
+	"POST " + provider.RemoteAgentReportPath,
+	// a release's file for another magpie's update (update_files.go)
+	"GET " + update.UpstreamPath + "{sum}",
 	// pages and files answered without a key, joins and proofs
 	"GET " + KeyPagePath, "GET " + keyPageData, "GET " + ChatPagePath, "GET " + ChatPagePath + "/{path...}",
 	"GET " + JoinPagePath, "GET " + joinData, "POST " + joinData, "GET " + CAPath,
 	"POST " + provider.RemoteProvePath, "POST " + provider.RemoteUpdatePath,
+	// an update another magpie pushes to this one (update_push.go)
+	"GET " + update.PushPath, "POST " + update.PushPath,
 	// this magpie's own: debugging, a restart, the admin API, issuing keys
 	"GET " + ClaudeRunsPath, "GET " + HeapPath, "GET " + CPUPath, "GET " + GoroutinesPath, "POST " + RestartPath,
 	AdminPath, "POST " + KeysPath, "GET " + KeysPath, "DELETE " + KeysPath + "/{id}", "POST " + OIDCKeysPath,
 	"GET /v1/magpie/omarchy", "OPTIONS /v1/magpie/omarchy",
 	// Try now from a magpie window beside this one (unrestAsked)
 	"POST " + UnrestPath,
+	// Reconnect from a magpie window beside this one (mcpReconnectAsked)
+	"POST " + MCPReconnectPath,
+	// a reading's word told by a magpie beside this one, which lets a
+	// rest go as a lifted one does (toldAsked)
+	"GET " + ToldPath,
+	"POST " + ToldPath,
 	// the Claude bridge's own helper, by a token of its own, not a key
 	"POST " + claudeMCPPath + "{token}",
 	// artifacts' pages and the Magpie Browser extension
+	"GET " + ArtifactLibsPath + "{name}",
 	"GET " + ArtifactPagePath + "{ref}", "GET " + ArtifactPagePath + "{ref}/{path...}",
 	"POST " + ArtifactPagePath + "{ref}/_api/db", "GET " + ArtifactPagePath + "{ref}/_api/events",
-	"POST " + ArtifactPagePath + "{ref}/_api/publish", "POST " + ArtifactPagePath + "{ref}/_api/meta",
+	"POST " + ArtifactPagePath + "{ref}/_api/publish", "POST " + ArtifactPagePath + "{ref}/_api/meta", "POST " + ArtifactPagePath + "{ref}/_api/search",
 	"POST " + ArtifactPagePath + "{ref}/_api/upload", "POST " + ArtifactPagePath + "{ref}/_api/assets",
-	"GET " + ArtifactPagePath + "{ref}/_api/shell",
+	"POST " + ArtifactPagePath + "{ref}/_api/comment-image", "GET " + ArtifactPagePath + "{ref}/_api/comment-image/{img}",
+	"GET " + ArtifactPagePath + "{ref}/_api/shell", "POST " + ArtifactPagePath + "{ref}/_api/shell",
+	"POST " + ArtifactPagePath + "{ref}/_api/telemetry",
 	"POST " + ArtifactPagePath + "{ref}/_api/files",
+	"POST " + ArtifactPagePath + "{ref}/_api/reads", "GET " + ArtifactPagePath + "{ref}/_api/reads/events",
+	"GET " + ArtifactPagePath + "{ref}/_api/session/events",
+	"POST " + ArtifactPagePath + "{ref}/_api/endpoints",
+	"POST " + ArtifactPagePath + "{ref}/_api/server", "GET " + ArtifactPagePath + "{ref}/_api/server/events",
+	"POST " + ArtifactPagePath + "{ref}/_api/desktop", "GET " + ArtifactPagePath + "{ref}/_api/desktop/events",
 	"GET " + ArtifactPagePath + "{ref}/_api/live",
 	"GET " + artifactBlobPath + "{id}", "GET " + BrowserExtensionPath, "GET " + BrowserStatusPath,
 }

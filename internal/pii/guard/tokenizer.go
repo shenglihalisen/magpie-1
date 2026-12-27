@@ -6,10 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
+	"math/bits"
 	"os"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/clipperhouse/uax29/v2/graphemes"
 )
@@ -25,7 +29,7 @@ import (
 const vocabSize = 40003
 
 type tokenizer struct {
-	pieces  map[string]int
+	pieces  pieceIndex
 	scores  []float64
 	maxLen  int // the longest piece, in bytes
 	unk     int
@@ -77,33 +81,57 @@ func loadTokenizer(path string, size int) (*tokenizer, error) {
 			} `json:"pretokenizers"`
 		} `json:"pre_tokenizer"`
 		Model struct {
-			Type  string               `json:"type"`
-			UnkID int                  `json:"unk_id"`
-			Vocab [][2]json.RawMessage `json:"vocab"`
+			Type  string    `json:"type"`
+			UnkID int       `json:"unk_id"`
+			Vocab vocabSpan `json:"vocab"`
 		} `json:"model"`
 	}
 	if err := json.Unmarshal(b, &f); err != nil {
 		return nil, err
 	}
-	if f.Model.Type != "Unigram" || len(f.Model.Vocab) != size {
-		return nil, fmt.Errorf("a %s model of %d pieces", f.Model.Type, len(f.Model.Vocab))
+	if f.Model.Type != "Unigram" {
+		return nil, fmt.Errorf("a %s model", f.Model.Type)
 	}
-	t := &tokenizer{pieces: make(map[string]int, size), scores: make([]float64, size), unk: f.Model.UnkID}
+	t := &tokenizer{scores: make([]float64, 0, size), unk: f.Model.UnkID}
+	// the pieces' text is made in one string of its size, held for the
+	// life of the tokenizer: a JSON string's text is no longer than it
+	room := 0
+	if err := f.Model.Vocab.each(false, func(piece []byte, _ bool, _ float64) error {
+		room += len(piece)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	var text strings.Builder
+	text.Grow(room)
+	starts := make([]uint32, 1, size+1)
 	least := 0.0
-	for i, v := range f.Model.Vocab {
-		var p string
-		if err := json.Unmarshal(v[0], &p); err != nil {
-			return nil, err
+	err = f.Model.Vocab.each(true, func(piece []byte, quoted bool, score float64) error {
+		if quoted {
+			var p string
+			if err := json.Unmarshal(piece, &p); err != nil {
+				return err
+			}
+			text.WriteString(p)
+		} else {
+			text.Write(piece)
 		}
-		if err := json.Unmarshal(v[1], &t.scores[i]); err != nil {
-			return nil, err
-		}
-		if _, ok := t.pieces[p]; !ok {
-			t.pieces[p] = i
-		}
-		t.maxLen = max(t.maxLen, len(p))
-		least = min(least, t.scores[i])
+		starts = append(starts, uint32(text.Len()))
+		n := len(starts) - 1
+		t.maxLen = max(t.maxLen, int(starts[n]-starts[n-1]))
+		t.scores = append(t.scores, score)
+		least = min(least, score)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
+	if len(t.scores) != size {
+		return nil, fmt.Errorf("a %s model of %d pieces", f.Model.Type, len(t.scores))
+	}
+	b = nil // f.Model.Vocab was the file's; what is needed of it is copied
+	f.Model.Vocab = nil
+	t.pieces = newPieceIndex(text.String(), starts)
 	t.unkCost = least - 10
 	for _, a := range f.AddedTokens {
 		if a.Special {
@@ -130,6 +158,102 @@ func loadTokenizer(path string, size int) (*tokenizer, error) {
 	}
 	t.norm = raw[4+n:]
 	return t, nil
+}
+
+// vocabSpan is a tokenizer.json's model.vocab, [["piece", score], ...],
+// as the file's own bytes: decoded as [][2]json.RawMessage it was each
+// piece's pair copied, in a list grown 250,002 entries long, 136 MB
+// allocated to load the embedder's 16 MB file.
+type vocabSpan []byte
+
+// UnmarshalJSON keeps the list's bytes, which are the file's: no copy.
+func (v *vocabSpan) UnmarshalJSON(b []byte) error {
+	*v = b
+	return nil
+}
+
+// each gives every entry's piece and score in order: the piece's text
+// as it is in the file, or, when quoted says so, the JSON string (quotes
+// and escapes) for the caller to decode. Without scores, each score is
+// skipped, not read, and given as 0.
+func (v vocabSpan) each(scores bool, f func(piece []byte, quoted bool, score float64) error) error {
+	b := []byte(v)
+	i := 0
+	ws := func() {
+		for i < len(b) && (b[i] == ' ' || b[i] == '\n' || b[i] == '\r' || b[i] == '\t') {
+			i++
+		}
+	}
+	bad := func() error { return fmt.Errorf("model.vocab: unexpected byte at %d", i) }
+	expect := func(c byte) bool {
+		ws()
+		if i < len(b) && b[i] == c {
+			i++
+			return true
+		}
+		return false
+	}
+	if !expect('[') {
+		return bad()
+	}
+	if expect(']') {
+		return nil
+	}
+	for {
+		if !expect('[') || !expect('"') {
+			return bad()
+		}
+		start, escaped := i, false
+		for i < len(b) && b[i] != '"' {
+			if b[i] == '\\' {
+				escaped = true
+				i++
+			}
+			i++
+		}
+		if i >= len(b) {
+			return bad()
+		}
+		piece := b[start:i]
+		i++
+		quoted := escaped || !utf8.Valid(piece)
+		if quoted {
+			piece = b[start-1 : i]
+		}
+		if !expect(',') {
+			return bad()
+		}
+		ws()
+		end := i
+		for end < len(b) && strings.IndexByte("+-.0123456789eE", b[end]) >= 0 {
+			end++
+		}
+		score := 0.0
+		if scores {
+			var err error
+			// read in place: a string of each would be 250,002 more
+			// allocations; the error is made into text of its own
+			if end == i {
+				return bad()
+			}
+			if score, err = strconv.ParseFloat(unsafe.String(&b[i], end-i), 64); err != nil {
+				return fmt.Errorf("model.vocab: a score: %v", err)
+			}
+		}
+		i = end
+		if !expect(']') {
+			return bad()
+		}
+		if err := f(piece, quoted, score); err != nil {
+			return err
+		}
+		if expect(']') {
+			return nil
+		}
+		if !expect(',') {
+			return bad()
+		}
+	}
 }
 
 // encode is text's tokens, without <s> and </s>.
@@ -342,62 +466,69 @@ func (t *tokenizer) transform(s string) (string, bool) {
 // tokenizers library finds it (on a tie the split found first), with a
 // run of characters no piece has as one <unk>.
 func (t *tokenizer) unigram(out []token, word []nchar) []token {
-	var sb strings.Builder
-	at := make([]int, 0, len(word)+1) // byte offset of each character
+	n := len(word)
+	if n == 0 {
+		return out
+	}
+	var atStack [64]int
+	at := atStack[:0]
+	if n+1 > len(atStack) {
+		at = make([]int, 0, n+1)
+	}
+	var bufStack [128]byte
+	buf := bufStack[:0]
 	for _, c := range word {
-		at = append(at, sb.Len())
-		sb.WriteRune(c.r)
+		at = append(at, len(buf))
+		buf = utf8.AppendRune(buf, c.r)
 	}
-	s := sb.String()
-	at = append(at, len(s))
-	charAt := make(map[int]int, len(at))
-	for i, b := range at {
-		charAt[b] = i
-	}
+	at = append(at, len(buf))
 	type node struct {
 		score float64
 		from  int
 		id    int
 		set   bool
 	}
-	best := make([]node, len(s)+1)
+	var bestStack [64]node
+	var best []node
+	if n+1 <= len(bestStack) {
+		best = bestStack[:n+1]
+	} else {
+		best = make([]node, n+1)
+	}
 	best[0].set = true
-	for ci := 0; ci < len(word); ci++ {
-		from := at[ci]
-		if !best[from].set {
+	for ci := 0; ci < n; ci++ {
+		if !best[ci].set {
 			continue
 		}
-		base := best[from].score
+		from := at[ci]
+		base := best[ci].score
 		single := false
-		mb := at[ci+1] - from
-		for cj := ci + 1; cj <= len(word) && at[cj]-from <= t.maxLen; cj++ {
-			to := at[cj]
-			id, ok := t.pieces[s[from:to]]
+		for cj := ci + 1; cj <= n && at[cj]-from <= t.maxLen; cj++ {
+			id, ok := t.pieces.find(buf[from:at[cj]])
 			if !ok {
 				continue
 			}
 			c := base + t.scores[id]
-			if n := &best[to]; !n.set || c > n.score {
-				*n = node{c, from, id, true}
+			if nd := &best[cj]; !nd.set || c > nd.score {
+				*nd = node{c, ci, id, true}
 			}
-			if to-from == mb {
+			if cj == ci+1 {
 				single = true
 			}
 		}
 		if !single {
-			to := from + mb
 			c := base + t.unkCost
-			if n := &best[to]; !n.set || c > n.score {
-				*n = node{c, from, t.unk, true}
+			if nd := &best[ci+1]; !nd.set || c > nd.score {
+				*nd = node{c, ci, t.unk, true}
 			}
 		}
 	}
-	var rev []token
-	for to := len(s); to > 0; {
-		n := best[to]
-		a, b := charAt[n.from], charAt[to]
-		rev = append(rev, token{n.id, word[a].s, word[b-1].e})
-		to = n.from
+	var revStack [64]token
+	rev := revStack[:0]
+	for cj := n; cj > 0; {
+		nd := best[cj]
+		rev = append(rev, token{nd.id, word[nd.from].s, word[cj-1].e})
+		cj = nd.from
 	}
 	for i := len(rev) - 1; i >= 0; i-- {
 		tk := rev[i]
@@ -408,4 +539,58 @@ func (t *tokenizer) unigram(out []token, word []nchar) []token {
 		out = append(out, tk)
 	}
 	return out
+}
+
+// pieceIndex is a tokenizer's pieces, each to its id: every piece's bytes
+// back to back in one string, where each starts, and an open-addressed
+// table of ids by a hash of the bytes. A piece that is there twice is the
+// first id, as the map it replaces kept. A map[string]int of the
+// embedder's 250,002 pieces held a string of its own for each and the
+// map's slots: the loaded tokenizer held 18.7 MB, and holds 7.7 MB with
+// this (BenchmarkTokenizerReal).
+type pieceIndex struct {
+	text   string
+	starts []uint32 // piece i is text[starts[i]:starts[i+1]]
+	slots  []uint32 // an id + 1; 0 is an empty slot
+	seed   maphash.Seed
+}
+
+func newPieceIndex(text string, starts []uint32) pieceIndex {
+	n := len(starts) - 1
+	x := pieceIndex{text: text, starts: starts, seed: maphash.MakeSeed()}
+	// at most three quarters full, so a miss ends after a few slots
+	x.slots = make([]uint32, 1<<bits.Len(uint(max(n+n/3, 1))))
+	mask := uint64(len(x.slots) - 1)
+	for id := range n {
+		p := text[starts[id]:starts[id+1]]
+		for i := maphash.String(x.seed, p) & mask; ; i = (i + 1) & mask {
+			if x.slots[i] == 0 {
+				x.slots[i] = uint32(id + 1)
+				break
+			}
+			if x.piece(int(x.slots[i]-1)) == p {
+				break // the first id stays
+			}
+		}
+	}
+	return x
+}
+
+func (x *pieceIndex) piece(id int) string { return x.text[x.starts[id]:x.starts[id+1]] }
+
+// find is the id of the piece whose bytes are b.
+func (x *pieceIndex) find(b []byte) (int, bool) {
+	if len(x.slots) == 0 {
+		return 0, false
+	}
+	mask := uint64(len(x.slots) - 1)
+	for i := maphash.Bytes(x.seed, b) & mask; ; i = (i + 1) & mask {
+		s := x.slots[i]
+		if s == 0 {
+			return 0, false
+		}
+		if x.piece(int(s-1)) == string(b) {
+			return int(s - 1), true
+		}
+	}
 }

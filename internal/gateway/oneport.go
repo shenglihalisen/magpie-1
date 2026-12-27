@@ -27,7 +27,7 @@ var clientPrefixes = []string{
 	"/v1", "/v1beta",
 	"/models", "/chat/completions", "/responses", "/messages",
 	"/images", "/embeddings", "/rerank", "/decisions", "/audio", "/videos", "/realtime",
-	"/muse-code/models", CodexPath, AlphaSearchPath, "/mcp",
+	"/muse-code/models", CodexPath, AlphaSearchPath, "/mcp", FirecrawlPath,
 	// CLIProxyAPI's management API, which a hub's limits reader asks at
 	// the address its agents are sent to (cliproxy_mgmt.go)
 	"/v0/management",
@@ -47,8 +47,10 @@ var clientPrefixes = []string{
 	// over, it is from another machine, so it reads as a shared copy
 	// does, with no token and every capability null, and only while
 	// magpie is on the network (artifactPageAsked, artifactPage). Its
-	// _api (ClientPath) and the assets under /_blob/ stay the gateway
-	// port's.
+	// _api isn't a client path, nor are the assets under /_blob/: on
+	// magpie web's port they are served behind its sign-in, a tab signed
+	// in to it sent to the page's token folder (gui's onePort,
+	// ServeArtifactSignedIn).
 	strings.TrimSuffix(ArtifactPagePath, "/"),
 }
 

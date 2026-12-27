@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yetone/magpie/internal/memory"
 	"github.com/yetone/magpie/internal/sessions"
@@ -163,15 +165,19 @@ func TestReadsQuietSessionsOnce(t *testing.T) {
 	if res, err := Run(context.Background(), "auto/m", sb.complete); err != nil || res.Read != 0 || len(sb.asked) != 1 {
 		t.Fatalf("read again: %+v %v %q", res, err, sb.asked)
 	}
-	// it went on: read again, once quiet, with the model picked; the same
-	// memories aren't added twice
+	// it went on: read again, once quiet, with the model picked, from
+	// where the last read ended (its new turn alone); the same memories
+	// aren't added twice
 	sb.at = sb.at.Add(time.Hour)
 	sb.list[0].Last = sb.at.Add(-40 * time.Minute)
+	tr := sb.trs["quiet"]
+	tr.Parts = append(slices.Clone(tr.Parts), sessions.Part{Role: "user", Kind: "text", Text: "quiet: never use npm here, pnpm only"})
+	sb.trs["quiet"] = tr
 	on(t, "picked/m")
 	if res, err := Run(context.Background(), "auto/m", sb.complete); err != nil || res.Read != 2 || res.Added != 0 {
 		t.Fatalf("%+v %v %q", res, err, sb.asked)
 	}
-	if got := sb.asked[1:]; got[0] != "picked/m User: quiet: we deploy with make ship" || got[1] != "picked/m User: going: one" {
+	if got := sb.asked[1:]; got[0] != "picked/m User: quiet: never use npm here, pnpm only" || got[1] != "picked/m User: going: one" {
 		t.Fatalf("%q", got)
 	}
 	if n := len(memories(t)); n != 3 {
@@ -243,19 +249,29 @@ func TestWhatIsSent(t *testing.T) {
 	}
 }
 
-// A long conversation is cut to its start and end within budget, never
-// mid-rune.
+// A long conversation is sent in order until budget is full, never
+// mid-rune, and used says how far it went; one turn alone longer than
+// budget is cut to it and still counted gone through.
 func TestLongConversationCut(t *testing.T) {
 	var parts []sessions.Part
 	for i := range 200 {
 		parts = append(parts, sessions.Part{Role: "user", Kind: "text", Text: fmt.Sprintf("turn %d 用中文回答", i)}, sessions.Part{Role: "assistant", Kind: "text", Text: strings.Repeat("长", 3000)})
 	}
-	s, turns := transcript(sessions.Transcript{Parts: parts})
-	if turns != 200 || len(s) > budget+20 || !strings.Contains(s, "turn 0 ") || !strings.Contains(s, "turn 199 ") || !strings.Contains(s, "[…]") || !strings.ContainsRune(s, '长') {
-		t.Fatalf("%d %d", turns, len(s))
+	s, turns, used := upTo(parts)
+	if len(s) > budget || used >= len(parts) || used == 0 || turns != (used+1)/2 || !strings.Contains(s, "turn 0 ") || strings.Contains(s, "turn 199 ") || !strings.ContainsRune(s, '长') {
+		t.Fatalf("%d turns, %d used, %d bytes", turns, used, len(s))
 	}
-	if !strings.Contains(s, "…") || strings.ContainsRune(s, '�') {
+	if !strings.Contains(s, "…") || strings.ContainsRune(s, '�') || !utf8.ValidString(s) {
 		t.Fatal("cut badly")
+	}
+	// what is left starts where used ends
+	rest, _, _ := upTo(parts[used:])
+	if strings.Contains(rest, "turn 0 ") || !strings.HasPrefix(rest, "User: turn ") && !strings.HasPrefix(rest, "Assistant: ") {
+		t.Fatalf("%.40q", rest)
+	}
+	long := []sessions.Part{{Role: "user", Kind: "text", Text: strings.Repeat("长", 4000) + strings.Repeat("x", 30000)}}
+	if s, turns, used := upTo(long); len(s) > budget || turns != 1 || used != 1 || !utf8.ValidString(s) {
+		t.Fatalf("%d %d %d", len(s), turns, used)
 	}
 }
 
@@ -581,6 +597,102 @@ func TestKeepOffAsksNoModel(t *testing.T) {
 	<-asked // the round after, waited on and not timed
 }
 
+// The nightly tidy has a switch of its own: with reading conversations
+// off, a tidy that is due runs, on the model picked or the automatic one,
+// and nothing of the reading does. No session is listed or read, nothing
+// is marked read, no cursor moves and nothing is saved from one.
+func TestKeepTidiesWithReadingOff(t *testing.T) {
+	for _, c := range []struct{ name, picked, asks string }{
+		{"no model picked", "", "a/m"},
+		{"a model picked", "p/q", "p/q"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			sb := newSandbox(t)
+			sb.session("s1", time.Hour, "I always use pnpm here")
+			var looked atomic.Int32
+			listed, opened := list, read
+			list = func() []sessions.Session { looked.Add(1); return listed() }
+			read = func(s sessions.Session) (sessions.Transcript, error) { looked.Add(1); return opened(s) }
+			at := sb.at.Add(-time.Hour)
+			src := []memory.Source{{Agent: "codex", Session: "c1"}}
+			if n, err := memory.Import([]*memory.Memory{
+				{ID: "m_a", Text: "Deploys go out on Fridays", Kind: memory.Fact, Scope: memory.Global, Origin: memory.FromAgent, Status: memory.Active, Created: at, Updated: at, Sources: src},
+				{ID: "m_b", Text: "Deploys go out on a Friday", Kind: memory.Fact, Scope: memory.Global, Origin: memory.FromAgent, Status: memory.Active, Created: at, Updated: at, Sources: src},
+			}, nil); n != 2 || err != nil {
+				t.Fatal(n, err)
+			}
+			// both switched on two days ago, which each does for itself
+			// alone, then reading off: the tidy stays on, and what was
+			// read stays as it was
+			was, today := sb.at.Add(-72*time.Hour), sb.at
+			sb.at = today.Add(-48 * time.Hour)
+			on(t, c.picked)
+			if st, err := Load(); err != nil || st.Dream {
+				t.Fatalf("reading switched the tidy on: %+v %v", st, err)
+			}
+			if _, err := SetDream(true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := change(func(s *State) {
+				s.Done, s.Cursors = map[string]time.Time{"codex/s0": was}, map[string]Cursor{"codex/s0": {N: 3, Sum: "x", At: was}}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if st, err := Set(false, c.picked); err != nil || st.On || !st.Dream {
+				t.Fatalf("reading off, the tidy still on: %+v %v", st, err)
+			}
+			sb.at = today
+			before, err := Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			asked := make(chan [2]string, 40)
+			done := make(chan struct{})
+			t.Cleanup(func() { cancel(); <-done })
+			rounds := make(chan struct{})
+			go func() {
+				defer close(done)
+				Keep(ctx, time.Millisecond, time.Millisecond, func() string { return "a/m" },
+					func(_ context.Context, model, _, system, _ string) (string, error) {
+						asked <- [2]string{model, system}
+						return `{"merge":[],"stale":[]}`, nil
+					}, func() bool {
+						select {
+						case rounds <- struct{}{}:
+						case <-ctx.Done():
+						}
+						return true
+					})
+			}()
+			// a round begins once the one before it is over: twenty, counted
+			for range 20 {
+				<-rounds
+			}
+			if n := len(asked); n != 1 {
+				t.Fatalf("asked %d times, want the one tidy that was due", n)
+			}
+			if got := <-asked; got != [2]string{c.asks, dreamPrompt} {
+				t.Fatalf("asked %s with %.60q, want the tidy on %s", got[0], got[1], c.asks)
+			}
+			st, err := Load()
+			if err != nil || !st.Dreamt.Equal(sb.at) {
+				t.Fatalf("not tidied: %+v %v", st, err)
+			}
+			if n := looked.Load(); n != 0 {
+				t.Fatalf("sessions listed or read %d times with reading off", n)
+			}
+			if st.On || !st.Last.IsZero() || st.Read+st.Added+st.Left != 0 || st.Error != "" ||
+				!reflect.DeepEqual(st.Done, before.Done) || !reflect.DeepEqual(st.Cursors, before.Cursors) {
+				t.Fatalf("the tidy moved the reading's record: %+v, was %+v", st, before)
+			}
+			if ms := memories(t); len(ms) != 2 {
+				t.Fatalf("%d memories, want the two there were", len(ms))
+			}
+		})
+	}
+}
+
 // A magpie that doesn't serve the gateway (the app beside the service,
 // magpie web beside the app) leaves reading and tidying to the one that
 // does: switched on, its rounds ask no model and write no run into
@@ -720,16 +832,29 @@ func TestSecondConversationPutsItInUse(t *testing.T) {
 			}
 		}
 	}
-	// a goes on and is read again: still one conversation
+	// a goes on, with a turn of the user's, and is read again: still one
+	// conversation
 	sb.at = sb.at.Add(time.Hour)
 	sb.list[0].Last = sb.at.Add(-40 * time.Minute)
+	tr := sb.trs["a"]
+	tr.Parts = append(slices.Clone(tr.Parts), sessions.Part{Role: "user", Kind: "text", Text: "pnpm for now, and tabs, as I said"})
+	sb.trs["a"] = tr
 	if res, err := Run(context.Background(), "a/m", sb.complete); err != nil || res.Read != 1 || res.Added != 0 {
 		t.Fatalf("%+v %v", res, err)
 	}
 	if ms := memories(t); len(ms) != 1 || ms[0].Status != memory.Candidate || len(ms[0].Sources) != 1 {
 		t.Fatalf("a read again: %+v", ms[0])
 	}
-	sb.session("b", time.Hour, "pnpm for now, and tabs", "ok")
+	// another conversation in the same folder: a global memory needs two
+	// projects
+	sb.session("a2", time.Hour, "pnpm for now, and tabs", "ok")
+	if res, err := Run(context.Background(), "a/m", sb.complete); err != nil || res.Read != 1 || res.Added != 0 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if ms := memories(t); len(ms) != 1 || ms[0].Status != memory.Candidate || len(ms[0].Sources) != 2 {
+		t.Fatalf("a second conversation in one project: %+v", ms[0])
+	}
+	sb.session("b", time.Hour, "pnpm for now, and tabs", "ok").Cwd = filepath.Join(sb.dir, "other")
 	if res, err := Run(context.Background(), "a/m", sb.complete); err != nil || res.Read != 1 || res.Added != 0 {
 		t.Fatalf("%+v %v", res, err)
 	}
@@ -738,8 +863,8 @@ func TestSecondConversationPutsItInUse(t *testing.T) {
 		t.Fatalf("a candidate was shown as known:\n%s", known)
 	}
 	ms := memories(t)
-	if len(ms) != 1 || ms[0].Text != "Uses pnpm for now" || ms[0].Status != memory.Active || ms[0].Origin != memory.FromInferred || len(ms[0].Sources) != 2 {
-		t.Fatalf("after a second conversation: %+v", ms)
+	if len(ms) != 1 || ms[0].Text != "Uses pnpm for now" || ms[0].Status != memory.Active || ms[0].Origin != memory.FromInferred || len(ms[0].Sources) != 3 {
+		t.Fatalf("after a conversation in a second project: %+v", ms)
 	}
 	// in use now, it is known and shown
 	sb.session("c", time.Hour, "pnpm for now, and tabs", "ok")

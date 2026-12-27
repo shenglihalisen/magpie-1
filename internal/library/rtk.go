@@ -62,6 +62,9 @@ type rtkSpec struct {
 	// blocked says why rtk's installer mustn't be run for the agent as it
 	// is where it lives (this machine, or its WSL distro), "" when it can be
 	blocked func(a *agent.Agent) string
+	// settle is what magpie gives the agent beside the hook, once the
+	// installer has added it, for rtk to work there (remove takes it out)
+	settle func(a *agent.Agent) error
 }
 
 func contains(path, s string) bool {
@@ -115,16 +118,18 @@ var rtkSpecs = map[string]rtkSpec{
 		},
 		files: func(a *agent.Agent) []string {
 			d := rtkCodexDir(a)
-			return []string{filepath.Join(d, "hooks.json"), filepath.Join(d, "AGENTS.md"), filepath.Join(d, "RTK.md")}
+			return []string{filepath.Join(d, "hooks.json"), filepath.Join(d, "AGENTS.md"), filepath.Join(d, "RTK.md"), filepath.Join(d, "config.toml")}
 		},
 		remove: func(a *agent.Agent) error {
 			d := rtkCodexDir(a)
 			return errors.Join(
 				dropHook(filepath.Join(d, "hooks.json"), "hooks.PreToolUse", "rtk hook codex"),
 				dropLines(filepath.Join(d, "AGENTS.md"), rtkRef),
-				rm(filepath.Join(d, "RTK.md")))
+				rm(filepath.Join(d, "RTK.md")),
+				takeCodexRTKRoot(a))
 		},
-		dir: func(a *agent.Agent) string { return rtkCodexDir(a) },
+		dir:    func(a *agent.Agent) string { return rtkCodexDir(a) },
+		settle: giveCodexRTKRoot,
 	},
 	"gemini": {
 		// --hook-only: without it the installer writes its own GEMINI.md
@@ -354,8 +359,12 @@ func openCodeBlocked(a *agent.Agent) string {
 	return fmt.Sprintf("OpenCode %s needs RTK 0.52 or newer, and this RTK is %s, whose plugin is written for OpenCode 1: OpenCode 2 refuses to load it (github.com/rtk-ai/rtk/issues/4311). Update RTK (brew upgrade rtk, or its installer again), then switch it on", v, r)
 }
 
-// openCode2 says whether OpenCode version v is 2 or later.
+// openCode2 says whether OpenCode version v is 2 or later: a build off
+// one of OpenCode 2's channels (0.0.0-dev-1431) is.
 func openCode2(v string) bool {
+	if agent.OpenCodeChannelBuild(v) {
+		return true
+	}
 	major, _, _ := strings.Cut(v, ".")
 	return major != "" && major != "0" && major != "1"
 }
@@ -455,7 +464,7 @@ var openCodeVersion = func() string {
 	defer cancel()
 	cmd := proc.ProbeContext(ctx, bin, "--version")
 	cmd.Stdin = nil
-	out, err := cmd.Output()
+	out, err := proc.OutputOf(cmd)
 	if err != nil {
 		return ""
 	}
@@ -911,7 +920,7 @@ func rtkGain(bin string) (*RTKGain, []RTKDay, string) {
 	cmd.Stdin = nil
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
+	if err := proc.RunOf(cmd); err != nil {
 		said := installerSaid(stderr.String()+"\n"+stdout.String(), 3)
 		if said == "" {
 			said = err.Error()
@@ -1117,6 +1126,17 @@ func rtkInstall(bin string, a *agent.Agent) error {
 	}
 	if !sp.has(a) {
 		return fmt.Errorf("rtk's installer didn't add its hook to %s: %s", a.Name, lastLines(out, 3))
+	}
+	return rtkSettle(a, sp)
+}
+
+// rtkSettle runs sp's settle for a, its hook in.
+func rtkSettle(a *agent.Agent, sp rtkSpec) error {
+	if sp.settle == nil {
+		return nil
+	}
+	if err := sp.settle(a); err != nil {
+		return fmt.Errorf("RTK is on for %s, but what it needs beside its hook wasn't set: %w", a.Name, err)
 	}
 	return nil
 }

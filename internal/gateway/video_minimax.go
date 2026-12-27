@@ -15,6 +15,7 @@ import (
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/urlmemo"
 )
 
 // MiniMax makes videos with its H3 models on any MiniMax API key, at its
@@ -66,7 +67,13 @@ var isMiniMaxHost = func(host string) bool {
 // Chat, Anthropic or Responses base: "" when p isn't MiniMax's.
 func minimaxHost(p provider.Provider) string {
 	for _, base := range []string{p.Base(provider.Chat), p.Base(provider.Anthropic), p.Base(provider.Responses)} {
-		u, err := url.Parse(strings.TrimSpace(base))
+		// most providers name one or two of the three: an empty base has
+		// no host, and parsing it made a URL all the same
+		base = strings.TrimSpace(base)
+		if base == "" {
+			continue
+		}
+		u, err := urlmemo.Parse(base)
 		if err != nil || u.Host == "" || !isMiniMaxHost(u.Host) {
 			continue
 		}
@@ -90,9 +97,10 @@ func minimaxVideomakers(p provider.Provider) []catalog.Model {
 	return out
 }
 
-// makesMiniMaxVideo is whether model is one of p's H3 models.
+// makesMiniMaxVideo is whether model is one of p's H3 models, or one the
+// user said makes videos, made at the same API (withMarkedVideos).
 func makesMiniMaxVideo(p provider.Provider, model string) bool {
-	return filmsMiniMax(p) && slices.ContainsFunc(minimaxVideoModels, func(m catalog.Model) bool { return m.ID == model })
+	return filmsMiniMax(p) && slices.ContainsFunc(withMarkedVideos(p, minimaxVideomakers(p)), func(m catalog.Model) bool { return sameModel(p, m.ID, model) })
 }
 
 // minimaxVideoBody is f as MiniMax's video API takes it: the prompt and

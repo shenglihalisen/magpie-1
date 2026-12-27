@@ -50,8 +50,10 @@ func relayWindowSandbox(t *testing.T) (home, path string) {
 // desktopPlan asked only whether a window was typed on the provider
 // (WindowTyped), never in the agent's own sheet (Entry.WindowSet), though
 // Codex's CompactFor did. A window the user set for the agent runs the
-// model to it; a model they set none for keeps Long conversations' 272K;
-// a Compact at they typed still comes first.
+// model to it; a model they set none for keeps Long conversations' 272K,
+// unless Desktop shows it by its 1M entry (the 1M DeepSeek,
+// TestClaudeDesktop1MEntryRunsTo1M); a Compact at they typed still comes
+// first.
 func TestClaudeDesktopOwnWindowRunsWhole(t *testing.T) {
 	home, path := relayWindowSandbox(t)
 	if err := claudeDesktop(home).Field("provider").Set("magpie"); err != nil {
@@ -80,8 +82,9 @@ func TestClaudeDesktopOwnWindowRunsWhole(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Long conversations' default, nothing typed: both at 272K
-	if runs("dq/deepseek-v4.1-flash") != "272000" || runs("dq/gpt-5.5") != "272000" {
+	// Long conversations' default, nothing typed: the GPT at 272K, the
+	// 1M DeepSeek, shown by its 1M entry, at the whole window told
+	if runs("dq/deepseek-v4.1-flash") != "1048576" || runs("dq/gpt-5.5") != "272000" {
 		t.Fatalf("default: deepseek %q gpt %q: %s", runs("dq/deepseek-v4.1-flash"), runs("dq/gpt-5.5"), readFile(path))
 	}
 	// Context window 1M for every model, in Claude Desktop's sheet: each
@@ -122,9 +125,11 @@ func TestClaudeCodeOwnWindowRunsWhole(t *testing.T) {
 	home, path := relayWindowSandbox(t)
 	a := claude(home)
 	get := func(k string) string { v, _ := edit.GetJSON(path, "env."+k); return v }
-	for _, c := range []struct{ main, window, compact string }{
-		{"dq/gpt-5.5", "400000", ""},
-		{"dq/deepseek-v4.1-flash", "", ""},
+	// the DeepSeek is told the largest beside the GPT, which /model
+	// offers below it, and each runs to its own there (#4509)
+	for _, c := range []struct{ main, window, compact, gpt string }{
+		{"dq/gpt-5.5", "400000", "", ""},
+		{"dq/deepseek-v4.1-flash", "1000000", "1000000", "400000"},
 	} {
 		if err := provider.SetAgentContexts("claude", nil); err != nil {
 			t.Fatal(err)
@@ -132,8 +137,10 @@ func TestClaudeCodeOwnWindowRunsWhole(t *testing.T) {
 		if err := a.Field("model").Set(c.main); err != nil {
 			t.Fatal(err)
 		}
-		if get(claudeCompactEnv) != "272000" {
-			t.Fatalf("%s, default: %s %q: %s", c.main, claudeCompactEnv, get(claudeCompactEnv), readFile(path))
+		// beside the GPT the DeepSeek is held to the working window by a
+		// plan of each model's own (#4509), as by the variable alone
+		if v := claudeRunsAt(path, c.main); v != "272000" {
+			t.Fatalf("%s, default: compacts at %q: %s", c.main, v, readFile(path))
 		}
 		if err := provider.SetAgentContexts("claude", map[string]int{"*": 1000000}); err != nil {
 			t.Fatal(err)
@@ -141,8 +148,12 @@ func TestClaudeCodeOwnWindowRunsWhole(t *testing.T) {
 		if err := a.Sync(); err != nil {
 			t.Fatal(err)
 		}
-		if get(claudeCompactEnv) != c.compact || get(claudeContextEnv) != c.window {
-			t.Fatalf("%s, 1M in Claude Code's sheet: compact %q window %q: %s", c.main, get(claudeCompactEnv), get(claudeContextEnv), readFile(path))
+		compact := get(claudeCompactEnv)
+		if c.compact != "" {
+			compact = claudeRunsAt(path, c.main)
+		}
+		if compact != c.compact || get(claudeContextEnv) != c.window || c.gpt != "" && claudeRunsAt(path, "dq/gpt-5.5") != c.gpt {
+			t.Fatalf("%s, 1M in Claude Code's sheet: compact %q window %q: %s", c.main, compact, get(claudeContextEnv), readFile(path))
 		}
 	}
 }

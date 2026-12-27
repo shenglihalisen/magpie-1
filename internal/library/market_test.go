@@ -5,13 +5,17 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/gateway"
+	"github.com/yetone/magpie/internal/provider"
 )
 
 func registryEntry(t *testing.T, s string) *registryServer {
@@ -660,6 +664,42 @@ func TestSettingsServerInDiscover(t *testing.T) {
 	}
 }
 
+// Magpie Mailbox is in Discover, opt in, run by this magpie as `mcp
+// mailbox`, and given only to the agents on this computer: what the
+// agents here tell each other stays here (zhDoveLie on X).
+func TestMailboxServerInDiscover(t *testing.T) {
+	sandbox(t)
+	list, err := MarketServers("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(list, func(m MarketServer) bool { return m.ID == mailboxServerName && m.OptIn }) {
+		t.Fatalf("%s not in Discover as opt-in: %+v", mailboxServerName, list)
+	}
+	ok(t)(InstallServer(mailboxServerName, nil, []string{"claude", "codex"}))
+	l, err := load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := l.server(mailboxServerName)
+	if s == nil || strings.Join(s.Agents, ",") != "claude,codex" || !filepath.IsAbs(s.Command) || strings.Join(s.Args, " ") != "mcp mailbox" {
+		t.Fatalf("added as %+v", s)
+	}
+	if !hereOnly(s) || !hubServerOf(s).HereOnly {
+		t.Fatal("the mailbox is offered to other computers")
+	}
+	if (gateway.HubVisitor{Away: true, Key: "k1"}).Gives(hubServerOf(s)) {
+		t.Fatal("a keyed visitor from another computer is given the mailbox")
+	}
+	if !wantsCaller(s, "post") || wantsCaller(s, "read") {
+		t.Fatal("the router names the caller to read, or not to post")
+	}
+	other := Server{Name: "box", Transport: "stdio", Command: "/opt/other/magpie", Args: []string{"mcp", "mailbox"}}
+	if serverKey(&other) != serverKey(s) {
+		t.Fatalf("keys %q and %q", serverKey(&other), serverKey(s))
+	}
+}
+
 // EverMe and Nowledge Mem are offered as memory sources, each added in one
 // step with what its own docs give (OipsAnthony on X).
 func TestThirdPartyMemoryServers(t *testing.T) {
@@ -833,5 +873,113 @@ func TestFigmaInTheMarket(t *testing.T) {
 	}
 	if !slices.Contains(routed, "figma-desktop") || slices.Contains(routed, "figma") {
 		t.Fatalf("the router serves %v", routed)
+	}
+}
+
+// siteIconKept has host's website's icon kept, as provider.AskSiteIcons
+// leaves it.
+func siteIconKept(t *testing.T, host string) string {
+	t.Helper()
+	icon, err := provider.StoreIcon([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR-" + host))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := filepath.Join(appdir.Cache(), "site-icons.json")
+	kept := map[string]map[string]any{}
+	if b, err := os.ReadFile(f); err == nil {
+		if err := json.Unmarshal(b, &kept); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kept[host] = map[string]any{"icon": icon, "at": time.Now()}
+	b, _ := json.Marshal(kept)
+	if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := provider.SiteIcon(host); got != icon {
+		t.Fatalf("%s's icon kept: %q, want %q", host, got, icon)
+	}
+	return icon
+}
+
+// A server by URL shows its website's icon before its publisher's GitHub
+// avatar (normalcoder_ on X); the user's own and the market's logo stay
+// before it, and a server with no website of its own has none.
+func TestServerSiteIcon(t *testing.T) {
+	sandbox(t)
+	remote := func(u string) *Server { return &Server{Name: "x", Transport: "http", URL: u} }
+	const cf = "https://mcp.cloudflare.com/mcp"
+	l := &Library{Icons: map[string]string{
+		serverKey(remote("https://mcp.avatar.dev/mcp")): gh("someone"),
+		serverKey(remote("https://mcp.logo.dev/mcp")):   "https://logo.dev/logo.png",
+	}}
+	icons := map[string]string{}
+	for _, h := range []string{"mcp.cloudflare.com", "mcp.avatar.dev", "mcp.logo.dev", "mcp.plain.dev", "me.workers.dev", "mcp.context7.com"} {
+		icons[h] = siteIconKept(t, h)
+	}
+	var ctx7 MarketServer
+	for _, m := range featuredServers() {
+		if m.ID == "context7" {
+			ctx7 = m
+		}
+	}
+	own := remote(cf)
+	kept, err := keepServerIcon([]byte("a picture"), "png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	own.OwnIcon = kept
+	bridge, plugin := remote(cf), remote("https://mcp.plain.dev/mcp")
+	bridge.Bridge, plugin.Plugin = "home", "p"
+	for name, c := range map[string]struct {
+		s          *Server
+		want, host string
+	}{
+		"the publisher's avatar":    {remote(cf), icons["mcp.cloudflare.com"], "mcp.cloudflare.com"},
+		"added with an avatar":      {remote("https://mcp.avatar.dev/mcp"), icons["mcp.avatar.dev"], "mcp.avatar.dev"},
+		"nothing known":             {remote("https://mcp.plain.dev/mcp?key=secret"), icons["mcp.plain.dev"], "mcp.plain.dev"},
+		"not asked yet":             {remote("https://bindings.mcp.cloudflare.com/mcp"), gh("cloudflare"), "bindings.mcp.cloudflare.com"},
+		"a featured one's logo":     {remote("https://docs.mcp.cloudflare.com/mcp"), gh("cloudflare"), ""},
+		"added with a logo":         {remote("https://mcp.logo.dev/mcp"), "https://logo.dev/logo.png", ""},
+		"the market's by its name":  {&Server{Name: "context7", Transport: "http", URL: "https://mcp.plain.dev/mcp"}, ctx7.Icon, ""},
+		"the user's own":            {own, ownIconPrefix + own.OwnIcon, ""},
+		"a platform others are on":  {remote("https://me.workers.dev/mcp"), "", ""},
+		"this computer":             {remote("http://localhost:3000/mcp"), "", ""},
+		"run by a command":          {&Server{Name: "x", Transport: "stdio", Command: "npx", Args: []string{"mcp-remote", "https://mcp.plain.dev/mcp"}}, "", ""},
+		"a Remote magpie's servers": {bridge, gh("cloudflare"), ""},
+		"a plugin's":                {plugin, "", ""},
+	} {
+		if got := serverIcon(l, c.s); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+		if _, host := marketIcon(l, c.s); host != c.host {
+			t.Errorf("%s: asks %q, want %q", name, host, c.host)
+		}
+	}
+	if ctx7.server.Remote() {
+		if got := serverIcon(l, &ctx7.server); got != ctx7.Icon {
+			t.Errorf("a market server: %q, want %q", got, ctx7.Icon)
+		}
+	}
+}
+
+// The page's servers, found ones too, say which websites to ask, and
+// reading the page asks none.
+func TestViewIconHosts(t *testing.T) {
+	h := sandbox(t)
+	write(t, filepath.Join(h, ".claude.json"), `{"mcpServers":{"found":{"type":"http","url":"https://found.dev/mcp"}}}`)
+	ok(t)(SaveServer("", Server{Name: "mine", Transport: "http", URL: "https://mcp.plain.dev/k/secret?key=secret", Headers: map[string]string{"Authorization": "secret"}, Agents: []string{"claude"}}))
+	ok(t)(SaveServer("", Server{Name: "lan", Transport: "http", URL: "http://192.168.1.2/mcp", Agents: []string{"claude"}}))
+	for name, read := range map[string]func([]Problem) (*View, error){"Read": Read, "ReadMCP": ReadMCP} {
+		v, err := read(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(v.iconHosts, []string{"mcp.plain.dev", "found.dev"}) || v.IconsDue {
+			t.Errorf("%s: asks %v, due %v", name, v.iconHosts, v.IconsDue)
+		}
 	}
 }

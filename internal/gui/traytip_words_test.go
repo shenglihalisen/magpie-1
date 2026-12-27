@@ -25,6 +25,7 @@ func TestTrayTooltipSaysWindowWordsAsTheCard(t *testing.T) {
 		"zh-TW": "WorkBuddy\n積分 0 / 500 積分 · 已用 0% · 27 天 13 小時 後重設",
 		"ja":    "WorkBuddy\nクレジット 0 / 500 クレジット · 使用済み 0% · 27日 13時間 後にリセット",
 		"de":    "WorkBuddy\nCredits 0 / 500 Credits · 0% verbraucht · Reset in 27 T 13 h",
+		"ko":    "WorkBuddy\n크레딧 0 / 500 크레딧 · 0% 사용됨 · 27일 13시간 후 초기화",
 	}
 	for lang, w := range want {
 		if _, tip := trayCardText(lang, card, now, false, false, nil); tip != w {
@@ -39,6 +40,57 @@ func TestTrayTooltipSaysWindowWordsAsTheCard(t *testing.T) {
 	if _, tip := trayCardText("zh", pooled, now, false, false, nil); !strings.Contains(tip, "Gemini · 5 小时 已用 10%") {
 		t.Errorf("zh pooled tooltip = %q", tip)
 	}
+
+	// #10969: a Remote magpie key's issuer-limit window translates the
+	// "issuer" tag too, in every non-English language, keeping model patterns
+	// verbatim and respecting "window: Daily" over the update channel word.
+	issuerWant := map[string][2]string{
+		"en":    {"Tokens today · issuer", "Spend this week · issuer · codex/*"},
+		"zh":    {"今日 Token · 签发密钥", "本周花费 · 签发密钥 · codex/*"},
+		"zh-TW": {"今日 Token · 簽發金鑰", "本週花費 · 簽發金鑰 · codex/*"},
+		"ja":    {"今日のトークン · 発行元キー", "今週の費用 · 発行元キー · codex/*"},
+		"de":    {"Token heute · Aussteller", "Ausgaben diese Woche · Aussteller · codex/*"},
+		"ko":    {"오늘 토큰 · 발급 키", "이번 주 비용 · 발급 키 · codex/*"},
+	}
+	for lang, want := range issuerWant {
+		if got := trayWindowName(lang, "Tokens today · issuer"); got != want[0] {
+			t.Errorf("%s trayWindowName(Tokens today · issuer) = %q, want %q", lang, got, want[0])
+		}
+		if got := trayWindowName(lang, "Spend this week · issuer · codex/*"); got != want[1] {
+			t.Errorf("%s trayWindowName(Spend this week · issuer · codex/*) = %q, want %q", lang, got, want[1])
+		}
+	}
+	if got := trayWindowName("zh", "Daily"); got != "每日" {
+		t.Errorf("zh trayWindowName(Daily) = %q, want 每日", got)
+	}
+
+	// a window counting one model's tokens says its words for any model,
+	// the one its plugin adds next too, and keeps the id (0xMixiaoxiao's
+	// WorkBuddy AI card said DeepSeek's in Chinese and Kimi's in English)
+	for lang, want := range map[string][2]string{
+		"en":    {"{m} tokens (est.)", "{m} tokens"},
+		"zh":    {"{m} token（估算）", "{m} token"},
+		"zh-TW": {"{m} token（估算）", "{m} token"},
+		"ja":    {"{m} のトークン（推定）", "{m} のトークン"},
+		"de":    {"{m}-Token (geschätzt)", "{m}-Token"},
+		"ko":    {"{m} 토큰 (추정)", "{m} 토큰"},
+	} {
+		for _, m := range []string{"deepseek-v4.1-flash", "kimi-k3.2-flash", "vendor/next-9"} {
+			for i, name := range []string{m + " tokens (est.)", m + " tokens"} {
+				says := strings.ReplaceAll(want[i], "{m}", m)
+				if got := trayWindowName(lang, name); got != says {
+					t.Errorf("%s trayWindowName(%s) = %q, want %q", lang, name, got, says)
+				}
+				if got := trayWindowName(lang, "WorkBuddy · "+name); got != "WorkBuddy · "+says {
+					t.Errorf("%s trayWindowName(WorkBuddy · %s) = %q, want %q", lang, name, got, "WorkBuddy · "+says)
+				}
+			}
+		}
+	}
+	// a name that isn't a model's id is left as given
+	if got := trayWindowName("zh", "Bonus tokens"); got != "Bonus tokens" {
+		t.Errorf("zh trayWindowName(Bonus tokens) = %q", got)
+	}
 }
 
 // The words plugins name and count their usage windows in are said in every
@@ -51,7 +103,7 @@ func TestPluginWindowWordsSaidInEveryLanguage(t *testing.T) {
 		// units
 		"credits", "tokens", "requests", "questions",
 		// window names
-		"Credits", "Extra credits", "Prepaid credits", "Free model tokens", "deepseek-v4.1-flash tokens (est.)", "deepseek-v4.1-flash tokens", // workbuddy
+		"Credits", "Extra credits", "Prepaid credits", "Free model tokens", "{model} tokens (est.)", "{model} tokens", "tokens (est.)", // workbuddy
 		"Add-on credits", "Dedicated credits", "Shared credits", "Total credits", // qoder
 		"Monthly credits", "Purchased credits", "5-hour window", // agnes
 		"Promotional Credits",                         // gcp-ai
@@ -63,8 +115,9 @@ func TestPluginWindowWordsSaidInEveryLanguage(t *testing.T) {
 		"AI Q&A",                       // orcaterm
 		"5 hours", "7 days",
 		"Spending limit", // a ChatGPT workspace seat's (provider.CodexSpendLimit, #8431)
+		"window: issuer", // Remote magpie issued key's issuer-limit tag (#10969)
 	}
-	for _, lang := range []string{"zh", "zh-TW", "ja", "de"} {
+	for _, lang := range []string{"zh", "zh-TW", "ja", "de", "ko"} {
 		for _, w := range words {
 			if _, ok := pageWords(lang)[w]; !ok {
 				t.Errorf("i18n.js's %s doesn't say %q", lang, w)

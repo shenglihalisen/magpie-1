@@ -2,14 +2,17 @@
 // A folded fold of Kiro accounts whose month is used up said only "Credits
 // 300 / 300 · 100% used", though the accounts go on on their trial credits:
 // the trial's figure was on hover alone. Now, its figure used up, the fold
-// says beside it each window with some left (Trial credits 300 / 600). A
-// fold whose figure isn't used up says it alone, as before. In each
+// says each window with some left (Trial credits 300 / 600) on its
+// windows line, under its bar, as an account's own row says its windows
+// (chen on Discord: beside the figure it ran to two lines). A fold whose
+// figure isn't used up says it alone beside its name, as before. In each
 // language, at a window's width and at 420px, in both engines.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { settled, reach } = require("./reader.cjs");
 
 const assets = path.resolve(process.env.MAGPIE_ASSETS || path.join(__dirname, "../assets"));
 const now = Date.now();
@@ -74,22 +77,29 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             await spent.waitFor();
             await left.waitFor();
             await page.waitForFunction("typeof quotas !== \"undefined\" && Array.isArray(quotas) && quotas.length > 0");
-            const trial = await page.evaluate(() => t("Trial credits") + " " + quotaText({ name: "Trial credits", amount: 300, limit: 600, unit: "credits", used: 50 }));
+            const trial = await page.evaluate(() => quotaText({ name: "Trial credits", amount: 300, limit: 600, unit: "credits", used: 50 }));
             const credits = await page.evaluate(() => t("Credits"));
             const trialName = await page.evaluate(() => t("Trial credits"));
-            const text = (li) => li.evaluate((e) => e.querySelector("em").textContent);
+            const text = (li) => li.evaluate((e) => e.querySelector(":scope > em").textContent);
+            const wins = (li) => li.evaluate((e) => [...e.querySelectorAll(":scope > .wins > span")].map((s) => s.textContent));
+            await settled(page);
+            await reach(page, spent);
             await spent.click();
+            await reach(page, left);
             await left.click();
             await page.waitForFunction(() => document.querySelectorAll(".rt-accts > li.rt-fold:not(.open)").length === 2);
-            await page.waitForFunction(([w]) => [...document.querySelectorAll(".rt-accts > li.rt-fold:not(.open) em")].some((e) => e.textContent.includes(w)), [trial]);
-            // the month used up: the trial's figure is said beside it
-            const s = await text(spent);
+            await page.waitForFunction(([w]) => [...document.querySelectorAll(".rt-accts > li.rt-fold:not(.open) > .wins")].some((e) => e.textContent.includes(w)), [trial]);
+            // the month used up: the trial's figure is said on the windows
+            // line, and only there
+            const s = await text(spent), sw = await wins(spent);
             assert.ok(s.startsWith(credits + " "), s);
-            assert.ok(s.includes(" · " + trial), `${lang}: ${s} lacks ${trial}`);
-            // a month with some left: said alone, as before
+            assert.ok(!s.includes(trialName) && !s.includes(trial), `${lang}: ${s} says the trial again`);
+            assert.ok(sw.some((x) => x.includes(trial)), `${lang}: ${sw.join(" | ")} lacks ${trial}`);
+            // a month with some left: its figure alone beside the name
             const l = await text(left);
             assert.ok(l.startsWith(credits + " "), l);
             assert.ok(!l.includes(trialName), `${lang}: ${l}`);
+            assert.ok(!(await wins(left)).some((x) => x.includes(trial)), `${lang}: ${(await wins(left)).join(" | ")}`);
             // nothing runs past the list
             const over = await spent.evaluate((e) => Math.max(e.scrollWidth - e.clientWidth, document.documentElement.scrollWidth - innerWidth));
             assert.ok(over <= 1, `${lang} at ${width}: ${over}px past`);

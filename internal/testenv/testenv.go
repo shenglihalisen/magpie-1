@@ -5,7 +5,8 @@
 // CLIs on PATH are failing stand-ins, so that no test reads or writes the
 // files of the user running it. Setting HOME alone isn't that: on Windows
 // Go reads the home from USERPROFILE, and a test then meets the real
-// ~/.claude. A package uses it from its TestMain:
+// ~/.claude. They are off the network too (Offline). A package uses it from
+// its TestMain:
 //
 //	func TestMain(m *testing.M) { testenv.Main(m) }
 //
@@ -98,8 +99,10 @@ func Run(m *testing.M) int {
 }
 
 // RunIn is Run with setup called on the temporary home before the tests,
-// for fixtures that live in it.
+// for fixtures that live in it. Both, and a binary one of the tests
+// started again, are held off the network first (Offline).
 func RunIn(m *testing.M, setup func(home string)) int {
+	Offline()
 	if home := os.Getenv(Marker); home != "" {
 		// started again by one of the tests: keep what it set up
 		if err := checkChild(home); err != nil {
@@ -336,12 +339,28 @@ func StandIns(bin string, names []string) error {
 // Zone sets time.Local for the test, and puts it back after. It first
 // waits out the stand-ins' first runs: they os.Stat what ran, which reads
 // time.Local, so a test that swaps it while they are under way races them.
+// What the package under test leaves running behind a read (ZoneQuiet) is
+// waited out too, before each of the two swaps.
 func Zone(t testing.TB, loc *time.Location) {
 	warming.Wait()
+	quiet := func() {
+		if ZoneQuiet != nil {
+			ZoneQuiet()
+		}
+	}
+	quiet()
 	old := time.Local
 	time.Local = loc
-	t.Cleanup(func() { time.Local = old })
+	t.Cleanup(func() {
+		quiet()
+		time.Local = old
+	})
 }
+
+// ZoneQuiet, set by a package's TestMain, waits for the work its code does
+// behind a read and that asks the clock: time.Now reads time.Local, so
+// Zone's swap races it.
+var ZoneQuiet func()
 
 // warming is the stand-ins' first runs under way.
 var warming sync.WaitGroup
@@ -357,5 +376,26 @@ func within(path, dir string) bool {
 func remove(home string) {
 	if filepath.IsAbs(home) && filepath.Dir(home) == filepath.Clean(os.TempDir()) && strings.HasPrefix(filepath.Base(home), prefix) {
 		os.RemoveAll(home)
+	}
+}
+
+// CompactEnv sets the process's environment again to only what it holds
+// now. On Unix a variable unset leaves its slot in the environment Go
+// keeps, and os.Environ() copies every slot: after a package's earlier
+// tests set and cleaned up their variables, one call copied ~25,000 of
+// them (401 KB) for 144 live in internal/gui. A test that bounds what a
+// call allocates, where the call reads the environment, compacts it first
+// (#7032).
+func CompactEnv(t testing.TB) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return // Windows' environment is the system's, with no slots kept
+	}
+	kept := os.Environ()
+	os.Clearenv()
+	for _, kv := range kept {
+		if k, v, ok := strings.Cut(kv, "="); ok && k != "" {
+			os.Setenv(k, v)
+		}
 	}
 }

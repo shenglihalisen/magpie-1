@@ -112,6 +112,9 @@ func claudeEnvToken() (string, bool, error) {
 // when there is none of magpie's in its settings.json (none, the user's
 // own, or one that can't be read).
 func claudeTokenInUse() string {
+	if ClaudeIsolated() {
+		return "" // Claude Code's settings.json isn't read (claude_isolated.go)
+	}
 	claudeTokenEnvMu.Lock()
 	defer claudeTokenEnvMu.Unlock()
 	return claudeTokenOursLocked()
@@ -136,9 +139,7 @@ func ClaudeTokenUser() string {
 	if tok == "" {
 		return ""
 	}
-	loginsMu.Lock()
-	defer loginsMu.Unlock()
-	return claudeTokenUserIn(readLogins(), tok)
+	return claudeTokenUserIn(sharedLogins(), tok)
 }
 
 func claudeTokenUserIn(ls []savedLogin, tok string) string {
@@ -252,7 +253,7 @@ func claudeSettingsPrivate(path string) error {
 // sign-in; another account's, or the user's own, stays.
 func claudeTokenGone(l savedLogin) error {
 	tok := claudeSetupToken(l.Auth)
-	if tok == "" || l.Agent != "claude" {
+	if tok == "" || l.Agent != "claude" || ClaudeIsolated() {
 		return nil
 	}
 	claudeTokenEnvMu.Lock()

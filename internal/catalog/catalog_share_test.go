@@ -23,8 +23,8 @@ func TestLoadedCatalogSharesRepeats(t *testing.T) {
 	    "c": {"id":"c","name":"C","family":"gpt","modalities":{"input":["text"],"output":["text"]}}
 	  }}
 	}`)
-	m, _ := loadGen()
-	a, b, c := m["openai"].Models["a"], m["openai"].Models["b"], m["other"].Models["c"]
+	m := load().mdev
+	a, b, c := m["openai"].Models.one("a"), m["openai"].Models.one("b"), m["other"].Models.one("c")
 	same := func(x, y string) bool { return unsafe.StringData(x) == unsafe.StringData(y) }
 	if !same(a.Family, b.Family) || !same(a.Family, c.Family) || !same(a.ReleaseDate, b.ReleaseDate) {
 		t.Error("each model has its own copy of its family and release date")

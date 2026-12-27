@@ -3,6 +3,7 @@ package proc
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/windows/registry"
@@ -25,7 +26,7 @@ func UserPath() {
 // UserBinDirs are the folders a user's command-line tools are installed in
 // that exist here — npm's global one, bun's, volta's, pnpm's, mise's
 // shims, the standalone installers', each Node version of fnm's, its
-// default first — for finding one PATH doesn't reach.
+// default first, Tern's own omp — for finding one PATH doesn't reach.
 func UserBinDirs() []string {
 	home, _ := os.UserHomeDir()
 	// mise's data folder: MISE_DATA_DIR, else XDG_DATA_HOME's mise (which
@@ -43,15 +44,24 @@ func UserBinDirs() []string {
 		bunBin(),
 		filepath.Join(home, ".bun", "bin"),
 		filepath.Join(appdir.Getenv("LOCALAPPDATA"), "Volta", "bin"),
+		pnpmBin(),
 		filepath.Join(appdir.Getenv("LOCALAPPDATA"), "pnpm"),
+		filepath.Join(appdir.Getenv("LOCALAPPDATA"), "pnpm", "bin"),
 		filepath.Join(mise, "shims"),
+	}
+	if d := pnpmBin(); d != "" {
+		known = append(known, filepath.Join(d, "bin"))
 	}
 	for _, r := range fnmWinRoots(home, appdir.Getenv("APPDATA"), os.Getenv("FNM_DIR")) {
 		known = append(known, fnmWinBins(r)...)
 	}
+	known = append(known, ternBin(home))
 	var have []string
 	for _, d := range known {
-		if st, err := os.Stat(d); filepath.IsAbs(d) && err == nil && st.IsDir() {
+		if !filepath.IsAbs(d) || slices.Contains(have, d) {
+			continue
+		}
+		if st, err := os.Stat(d); err == nil && st.IsDir() {
 			have = append(have, d)
 		}
 	}
@@ -89,6 +99,19 @@ func LoginPath() []string {
 		key.Close()
 	}
 	return dirs
+}
+
+// loginPathSaid is LoginPath on Windows: the registry is read at once.
+func loginPathSaid() []string { return LoginPath() }
+
+// HookPath is LoginPath on Windows: cmd takes the registry's PATH as a
+// terminal does.
+func HookPath() []string { return LoginPath() }
+
+// nodeDirs are the folders this user's Nodes are in (winNodeDirs).
+func nodeDirs() []string {
+	home, _ := os.UserHomeDir()
+	return winNodeDirs(home, appdir.Getenv)
 }
 
 // LoginEnv is "" on Windows: an app started from the Start menu gets the

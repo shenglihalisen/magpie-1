@@ -43,8 +43,26 @@ func jittered(d time.Duration) time.Duration {
 // passingFor is passing for c's failure: the Qwen Token Plan's
 // concurrency 429 (qwenPlanBusy) passes as a rate limit does, for up to
 // rateRetries tries again after jittered pauses of about 1, 2 and 4s, or
-// what Retry-After says; any other failure is passing's.
+// what Retry-After says; any other failure is passing's. None passes on
+// a provider set never to be asked again or declining another try
+// (provider.RetryInPlaceOff, #1421), and the user's retry rules have
+// their say in how often and at which statuses (retryRules, #10287).
 func passingFor(c candidate, status int, header http.Header, body []byte, again int) (time.Duration, bool) {
+	if c.retryInPlaceOff() {
+		return 0, false
+	}
+	return rulesOf(c.p).asksAgain(status, header, body, again, func(again int) (time.Duration, bool) {
+		return passingOwn(c, status, header, body, again)
+	})
+}
+
+// passingOwn is passingFor as magpie has it, before the user's rules.
+func passingOwn(c candidate, status int, header http.Header, body []byte, again int) (time.Duration, bool) {
+	if wbQueued(c.p, status, body) {
+		// a queue doesn't clear in a second or two: the patience's rounds
+		// ask again, with their longer pauses
+		return 0, false
+	}
 	if !qwenPlanBusy(c.p, status, body) || routedThere(header) {
 		return passing(status, header, body, again)
 	}

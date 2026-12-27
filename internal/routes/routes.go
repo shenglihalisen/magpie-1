@@ -49,6 +49,11 @@ type Seat struct {
 	// it by the next one, as what that leaves at its reset is lost
 	// (#5639). 0 for every account whose windows don't tell their counts.
 	Unreached int
+	// Lost is when the first of what its windows have left is lost
+	// (Allowance.LostAt): the first renewal of Soon, a five-hour cap of a
+	// longer window left out. Zero when not known. Free quota by expiry
+	// goes by it (Expires).
+	Lost time.Time
 	// Lapse is when the soonest of what it has left is lost, apart from
 	// its windows' renewals (Allowance.Lapse): zero when not told. Smart
 	// goes by it when Soon ties.
@@ -61,8 +66,9 @@ type Seat struct {
 	// Pace is its week left per hour until that renews; an account not
 	// known has a whole week (provider.FreshPace), a key none
 	Pace float64
-	// Weight is its key's weight, at least 1
-	Weight int
+	// Weight is its key's or its account's weight, 0.1 or more: 1 when
+	// none is set, and one decimal place counts (Weighted)
+	Weight float64
 	// Resting: it rests after a failure now
 	Resting bool
 	// Spent: it rests because it is out of quota or credit, not for a
@@ -81,7 +87,8 @@ type Seat struct {
 	// Credits: an account that goes on past its allowance on its credits:
 	// a Codex account let spend them, or a plugin's whose plugin says so
 	// (a Kiro trial's). All but used up, it goes before those used up with
-	// nothing to go on with.
+	// nothing to go on with, and at 100% after those still under it
+	// (spentFirst).
 	Credits bool
 	// Trial: its credits cost nothing to spend, a plugin's own trial
 	// credits (a Kiro month used up with a trial left), not bought ones a
@@ -103,6 +110,14 @@ type Seat struct {
 	// TPS is how fast it wrote them, output tokens a second, 0 when not
 	// told (a reply let go in a burst tells none). Fastest goes by them.
 	TTFT, TPS float64
+	// Upload is how many ms longer than those answers' this request takes
+	// to go up to it, by the pace its big ones went up at lately: 0 when
+	// it is no bigger than they were, and when none told a pace.
+	Upload float64
+	// Untimed: its answers to such a request tell no speed (a picture, a
+	// clip of speech, an embedding, a decision), so Fastest spends no turn
+	// on measuring it.
+	Untimed bool
 	// Left is a prepaid wallet's balance, what it has left in its unit
 	// (provider.Allowance.Left, #3950), and LeftIn whose wallet that is:
 	// its provider and unit, empty when no balance was told. A wallet has
@@ -145,7 +160,7 @@ type Strategy struct {
 	// ByPlan: it weighs by FreePlan, so the gateway reads each account's
 	// plan, and the routing trace then shows a free one as free.
 	ByPlan bool
-	// BySpeed: it weighs by TTFT and TPS, so the gateway reads each seat's
+	// BySpeed: it weighs by TTFT, TPS and Upload, so the gateway reads each seat's
 	// recent speed, and the routing trace then shows it.
 	BySpeed bool
 	// ByPrice: it weighs by Priced, Cost and CacheCost, so the gateway

@@ -43,6 +43,44 @@ const advisorTool = "advisor"
 // AdvisorAgent is the User-Agent of the advisor's requests magpie makes.
 const AdvisorAgent = "magpie-advisor/1"
 
+// adviseForKey holds the session of the request that an advisor call, a
+// search or a group review magpie makes is for. The call's own request
+// carries no session header, so its route and row went under "No session
+// ID" on the Routing page, apart from the Claude Code session that asked
+// (JohnRee97129809 on X, #9086). The session is put on the call's route
+// and row only (advisedFor, logSearch), never on its headers: a stick, a
+// rule's key and a plugin read those, and the side call is not to take
+// over the lead's.
+type adviseForKey struct{}
+
+type adviseFor struct{ session, native string }
+
+// withAdviseFor is ctx with h's session, the request's whose side calls
+// are made from ctx. A request that has no session of its own (an advisor
+// call that searches) keeps the one ctx already carries.
+func withAdviseFor(ctx context.Context, h http.Header) context.Context {
+	f := adviseFor{sessionOf(h), nativeSessionOf(h)}
+	if f.session == "" && f.native == "" {
+		if _, ok := ctx.Value(adviseForKey{}).(adviseFor); ok {
+			return ctx
+		}
+	}
+	return context.WithValue(ctx, adviseForKey{}, f)
+}
+
+// advisedFor is the session of the request r, an advisor call, search or
+// group review magpie made, is made for, and that request's own session
+// id. Any other request has none here: what it says is in its headers.
+func advisedFor(r *http.Request) (session, native string) {
+	switch r.UserAgent() {
+	case AdvisorAgent, SearchAgent, ReviewAgent, ActionCheckAgent:
+	default:
+		return "", ""
+	}
+	f, _ := r.Context().Value(adviseForKey{}).(adviseFor)
+	return f.session, f.native
+}
+
 // advisorUses is how many times one reply may call the advisor; one more
 // is answered max_uses_exceeded, as Anthropic's server answers it.
 const advisorUses = 3
@@ -249,15 +287,18 @@ func adviceFor(q *Request, said []Part, maxTokens int) *Request {
 func consultFor(q *Request, said []Part, ask string, maxTokens int) *Request {
 	c := *q
 	c.Advisor, c.WebSearch, c.Stream, c.Format = "", false, false, nil
-	c.Thinking, c.ThinkOff, c.Effort = false, false, ""
+	c.Thinking, c.ThinkOff, c.Effort, c.OutputEffort = false, false, "", ""
 	c.Metadata = nil
+	// the advisor's model is asked with magpie's words in the system and
+	// none of the client's deferred tools: built as any request is
+	c.asSent = false
 	c.MaxTokens = maxTokens
 	c.ToolChoice = "none"
 	c.Tools = slices.DeleteFunc(slices.Clone(q.Tools), func(t Tool) bool { return t.Name == advisorTool })
 	c.System, _ = advisorCut(q.System)
 	var msgs []Message
 	keep := func(m Message) Message {
-		m.Parts = slices.DeleteFunc(slices.Clone(m.Parts), func(p Part) bool { return p.Kind == Thinking })
+		m.Parts = slices.DeleteFunc(slices.Clone(m.Parts), func(p Part) bool { return p.Kind == Thinking || p.Kind == ServerBlock })
 		for i, p := range m.Parts {
 			if p.Kind == Text {
 				m.Parts[i].Text, _ = advisorCut(p.Text)
@@ -367,7 +408,7 @@ func (s *Server) advise(ctx context.Context, q *Request, said []Part, model stri
 		what := fmt.Sprintf("%d %s", w.Code, msg)
 		switch {
 		case ctx.Err() != nil:
-			what = ctx.Err().Error() + ", the ask cut short (" + what + ")"
+			what = context.Cause(ctx).Error() + ", the ask cut short (" + what + ")"
 		case err != nil:
 			what = "its reply didn't parse (" + what + ")"
 		}
@@ -404,7 +445,8 @@ func (s *Server) advise(ctx context.Context, q *Request, said []Part, model stri
 
 // adviceRound answers the model's nth advisor call, c, made after said:
 // the result the model is given, and the event the client is told of it
-// by.
+// by. The advice has the values q's placeholders stand for put back: the
+// client's is as it is, the caller masks the model's (lateMaskedResult).
 func (s *Server) adviceRound(ctx context.Context, q *Request, said []Part, c Part, n int) (Part, Event) {
 	res := Part{Kind: ToolResult, CallID: c.ID}
 	ev := Event{Kind: KAdvice, ID: adviceOutID(c.ID)}

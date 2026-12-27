@@ -7,6 +7,10 @@
 // imports this when it draws a model's row, so it weighs nothing on the core.
 // Its own system prompt (liucl on X) is staged as modelPrefs[id].system,
 // in a box shown at the row's end (app.css's order), before unsaved.
+// Its own note (lixiaoshuang15 on X), one line shown under its name in
+// Claude Desktop's model menu and sent nowhere else, is staged as
+// modelPrefs[id].note, under an Advanced fold of its own after the system
+// prompt, open while it has one: few set it, so the row stays light.
 window.modelLimitsFill = function (at, m, p, changed) {
   const id = m.id;
   return [...[
@@ -41,8 +45,47 @@ window.modelLimitsFill = function (at, m, p, changed) {
     at.append(box);
     const again = () => { if (document.activeElement !== i) i.value = shownOf(); i.placeholder = placeholder(); };
     return { i, own, again, saved: () => saved?.[id] || 0 };
-  }), modelSystemFill(at, m, changed), ...modelSpeedFill(at, m, changed), ...modelEffortByFill(at, m, changed), ...modelUpstreamFill(at, m, p, changed), ...modelListFill(at, m, changed)];
+  }), modelSystemFill(at, m, changed), ...modelSpeedFill(at, m, changed), ...modelEffortByFill(at, m, changed), ...modelUpstreamFill(at, m, p, changed), modelNoteFill(at, m, changed), ...modelListFill(at, m, p, changed), ...modelPersistFill(at, m, p)];
 };
+
+// Codex's Persistent, given to a model by hand (MiPoNianYou on X: a custom
+// provider's Astra had none). Only the Responses API has a word for it, so
+// its tick is greyed, saying so, while the model is asked on another:
+// asksResponses reads the draft as provider.CanSayPersistent reads what is
+// saved.
+const PERSIST = "persistent";
+const hasURL = (p, k) => !!(draft[k] ?? p[k] ?? "").trim() || !p[k] && !!p.speaks?.includes(k);
+const asksResponses = (m, p) => {
+  const urls = ["chat", "responses", "anthropic", "gemini"].filter((k) => hasURL(p, k));
+  if (!p.persists || !urls.includes("responses")) return false;
+  const set = draft.modelPrefs?.[m.id]?.api ?? m.api ?? "";
+  if (urls.length > 1 && urls.includes(set)) return set === "responses";
+  return !m.auto?.length || m.auto.includes("responses");
+};
+const drawPersist = (tk, can, on) => {
+  const cb = tk.querySelector("input");
+  cb.disabled = !can;
+  cb.checked = can && on;
+  tk.title = t("Codex's day-long mode; other agents aren't offered it");
+  tk.querySelector(".hint")?.remove();
+  if (!can) tk.append(el("span", "hint", t("Responses only")));
+};
+// the tick in the row's own levels, which app.js draws
+function modelPersistFill(at, m, p) {
+  const n = (m.efforts || []).indexOf(PERSIST);
+  if (n < 0 || !p.persists) return [];
+  const kept = () => {
+    const x = draft.modelPrefs?.[m.id] || {};
+    if (x.reasonless ?? m.reasonless) return [];
+    const own = x.efforts ?? m.kept ?? [];
+    return own.length || m.given ? own : m.efforts;
+  };
+  const again = () => {
+    const tk = at.parentElement?.querySelectorAll(":scope > .mlevels > label.tick")[n];
+    if (tk) drawPersist(tk, asksResponses(m, p), kept().includes(PERSIST));
+  };
+  return [{ i: { value: "", onchange() {} }, own: () => 0, again, saved: () => 0 }];
+}
 
 // Its upstream at OpenRouter (weir2009 on X): the provider of OpenRouter's
 // every request for it goes to, from the model's own list of them
@@ -109,13 +152,17 @@ function modelUpstreamFill(at, m, p, changed) {
 // and that it serves Fast, as .fastOffered. A fold of their own, open while
 // either is set. Neither is a default: agents are offered them.
 const LIST_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-function modelListFill(at, m, changed) {
+function modelListFill(at, m, p, changed) {
   const lv = !m.given || m.override;
   if (!lv && !m.offers) return [];
   const id = m.id, prefs = draft.modelPrefs = draft.modelPrefs || {};
   const pref = () => prefs[id] = prefs[id] || {};
   const saved = m.override ? m.efforts || [] : [];
-  const listed = m.override ? m.listedEfforts || [] : m.efforts || [];
+  // Persistent last, where it can be said, or could be of an Astra
+  const all = p.persists && (hasURL(p, "responses") || /astra/i.test(id + " " + m.name)) ? [...LIST_LEVELS, PERSIST] : LIST_LEVELS;
+  const sayable = (l) => l !== PERSIST || asksResponses(m, p);
+  // ticking the list's own levels sets nothing
+  const listed = () => (m.override ? m.listedEfforts || [] : m.efforts || []).filter((l) => all.includes(l) && sayable(l));
   const levelsNow = () => prefs[id]?.override ?? saved;
   const fastNow = () => prefs[id]?.fastOffered ?? !!m.fastOffered;
   const d = el("details", "mmore adv-fold");
@@ -125,16 +172,19 @@ function modelListFill(at, m, changed) {
   if (lv) {
     const row = el("div", "mlevels");
     row.title = t("The reasoning levels {id} takes, in place of the ones its provider's list gives; none ticked: the list's", { id });
-    const boxes = LIST_LEVELS.map((l) => {
+    const boxes = all.map((l) => {
       const [tk, cb] = tick(t(l), false);
       cb.onchange = () => {
-        const next = LIST_LEVELS.filter((x, i) => boxes[i][1].checked);
-        stage(next.join() === listed.join() ? [] : next);
+        const next = all.filter((x, i) => boxes[i][1].checked);
+        stage(next.join() === listed().join() ? [] : next);
       };
       row.append(tk);
       return [tk, cb];
     });
-    const draw = () => { const on = levelsNow().length ? levelsNow() : listed; for (const [i, l] of LIST_LEVELS.entries()) boxes[i][1].checked = on.includes(l); };
+    const draw = () => {
+      const on = levelsNow().length ? levelsNow() : listed();
+      for (const [i, l] of all.entries()) l === PERSIST ? drawPersist(boxes[i][0], sayable(l), on.includes(l)) : boxes[i][1].checked = on.includes(l);
+    };
     const stage = (v) => {
       if (v.join() === saved.join()) delete pref().override; else pref().override = v;
       draw();
@@ -171,7 +221,9 @@ function modelSpeedFill(at, m, changed) {
   const items = [["", t("Standard speed")], ["priority", t("Fast")]];
   if (m.canUltra || own() === "ultrafast") items.push(["ultrafast", t("Ultrafast")]);
   const box = el("div", "mspeed");
-  box.title = t("Sent at this speed with every request for {id} from an agent with no fast pick of its own; where an account has no Ultrafast it goes fast", { id });
+  // a Claude account's fast mode is billed as extra usage (k0255947 on X)
+  box.title = m.fastExtra ? t("Sent at this speed with every request for {id} from an agent with no fast pick of its own. Fast is quicker, at a higher price, billed by Anthropic as extra usage", { id })
+    : t("Sent at this speed with every request for {id} from an agent with no fast pick of its own; where an account has no Ultrafast it goes fast", { id });
   const draw = () => { box.replaceChildren(segs(items, own(), (v) => stage(v))); };
   const stage = (v) => {
     const x = prefs[id] = prefs[id] || {};
@@ -229,6 +281,29 @@ function modelEffortByFill(at, m, changed) {
   at.append(box);
   // the reset's call: empty is the agent's
   return [{ i: { value: "", onchange: () => stage("") }, own: () => own() || 0, again: draw, saved: () => m.effortBy || 0 }];
+}
+
+// one line: its spaces and breaks are one space each, as the server keeps it
+function modelNoteFill(at, m, changed) {
+  const id = m.id, prefs = draft.modelPrefs = draft.modelPrefs || {};
+  const own = () => (prefs[id]?.note ?? m.note) || 0;
+  const box = el("label", "msame mnote");
+  const i = input(own() || "", t("Shown in Claude Desktop’s model menu"));
+  i.maxLength = 160;
+  box.title = t("Shown under {id} in Claude Desktop’s model menu, before what magpie says of it, from Desktop’s next start; never sent to a model", { id });
+  i.oninput = i.onchange = () => {
+    const v = i.value.split(/\s+/).filter(Boolean).join(" "), x = prefs[id] = prefs[id] || {};
+    if (v === (m.note || "")) delete x.note; else x.note = v;
+    changed();
+  };
+  let was = "";
+  i.onfocus = () => { was = i.value; };
+  i.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") i.blur(); else if (e.key === "Escape") { i.value = was; i.onchange(); i.blur(); } };
+  box.append(el("span", "", t("Note")), i);
+  const [d] = advFold({ cls: "madv", open: !!m.note, inner: false });
+  d.append(box);
+  at.append(d);
+  return { i, own, again: () => { if (document.activeElement !== i) i.value = own() || ""; }, saved: () => m.note || 0 };
 }
 
 function modelSystemFill(at, m, changed) {

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 
 	"github.com/yetone/magpie/internal/pii"
 	"github.com/yetone/magpie/internal/settings"
@@ -24,34 +25,51 @@ func Fingerprint(st settings.Settings) string {
 	if !Wanted(st) {
 		return ""
 	}
+	st = Live(st)
 	type modelPart struct {
 		ID         string  `json:"id"`
 		Score      float64 `json:"score"`
 		Generation string  `json:"generation,omitempty"`
 	}
 	f := struct {
-		Secrets  bool              `json:"secrets"`
-		Personal bool              `json:"personal"`
-		Kinds    map[string]bool   `json:"kinds,omitempty"`
-		Words    []string          `json:"words,omitempty"`
-		AnyCase  bool              `json:"anyCase,omitempty"`
-		Whole    bool              `json:"whole,omitempty"`
-		Rules    any               `json:"rules,omitempty"`
-		Actions  map[string]string `json:"actions,omitempty"`
-		Allow    []string          `json:"allow,omitempty"`
-		Shape    bool              `json:"shape,omitempty"`
-		Model    *modelPart        `json:"model,omitempty"`
+		Secrets   bool              `json:"secrets"`
+		Personal  bool              `json:"personal"`
+		Kinds     map[string]bool   `json:"kinds,omitempty"`
+		Words     []string          `json:"words,omitempty"`
+		AnyCase   bool              `json:"anyCase,omitempty"`
+		Whole     bool              `json:"whole,omitempty"`
+		Rules     any               `json:"rules,omitempty"`
+		Actions   map[string]string `json:"actions,omitempty"`
+		Allow     []string          `json:"allow,omitempty"`
+		Shape     bool              `json:"shape,omitempty"`
+		Model     *modelPart        `json:"model,omitempty"`
+		RulePacks []string          `json:"rulePacks,omitempty"`
+		// Images: "" sent as written, as a magpie from before images
+		// were masked sends them, so a magpie that covers their text
+		// never takes such a one's masking for its own
+		Images string `json:"images,omitempty"`
 	}{
 		Secrets: st.Redact, Personal: st.RedactPersonal, Kinds: st.RedactKinds, Words: st.RedactWords,
 		AnyCase: st.RedactWordsAnyCase, Whole: st.RedactWordsWhole, Rules: st.RedactRules,
 		Actions: st.RedactActions, Allow: st.RedactAllow, Shape: st.RedactShape,
+		Images: imagesPart(st),
 	}
 	if (st.Redact || st.RedactPersonal) && ModelWanted(st) {
 		// the model optionsCtx asks, without picked's download: one not
 		// on disk masks nothing yet, so it isn't part of it
-		if m := chosen(st); m.Installed() {
+		if m := chosen(st); installed(m) {
 			f.Model = &modelPart{ID: m.ID(), Score: pii.Threshold(st.RedactModelScore, m), Generation: m.Generation()}
 		}
+	}
+	if st.RedactPersonal {
+		var parts []string
+		for _, p := range pii.RulePacks() {
+			if p.Covers(st.RedactKinds) {
+				parts = append(parts, p.ID+":"+p.Generation())
+			}
+		}
+		slices.Sort(parts)
+		f.RulePacks = parts
 	}
 	b, err := json.Marshal(f)
 	if err != nil {
@@ -59,6 +77,18 @@ func Fingerprint(st settings.Settings) string {
 	}
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:16])
+}
+
+// imagesPart is what st does with the text in images, as Fingerprint
+// names it.
+func imagesPart(st settings.Settings) string {
+	switch {
+	case st.RedactImagesOff:
+		return ""
+	case st.RedactImagesStrict:
+		return "strict"
+	}
+	return "covered"
 }
 
 // chosen is the model optionsCtx asks under st, without picked's download;

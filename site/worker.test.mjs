@@ -2,7 +2,8 @@
 // (freecss on Discord). GitHub and the edge cache are stood in for.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import worker, { served, goTarget, sponsorTarget } from "./worker.js";
+import worker, { served, goTarget, sponsorTarget, tablesAsLines, drawsTables, notes as feedNotes } from "./worker.js";
+import { readFileSync } from "node:fs";
 import { bucket, sha } from "./r2stub.mjs";
 import { ogImage, page as cardPage, titleOf, NAMES } from "./cards.js";
 
@@ -326,6 +327,7 @@ test("download: a platform's link goes to that asset of the latest release", asy
   const res = await ask("/download/linux");
   assert.equal(res.status, 302);
   assert.equal(res.headers.get("Location"), "https://dl/x");
+  assert.equal(res.headers.get("Cache-Control"), "no-store");
   assert.equal((await ask("/download/nothing-like-it")).status, 404);
 });
 
@@ -688,6 +690,9 @@ test("contributors: each language's page gets its own table, and keeps its line 
         asked.push(p);
         const m = p.match(/^\/contributors\/(en|zh|ja)$/);
         if (m) return fragments ? new Response(renderWall(data, m[1]), { headers: { "Content-Type": "text/html" } }) : new Response("nf", { status: 404 });
+        // nothing else of the wall: a checkout the site was deployed from
+        // has the built one on disk
+        if (p.startsWith("/contributors/")) return new Response("nf", { status: 404 });
         try { return new Response(readFileSync(page(p), "utf8"), { headers: { "Content-Type": "text/html; charset=utf-8" } }); } catch { return new Response("nf", { status: 404 }); }
       },
     },
@@ -718,6 +723,40 @@ test("contributors: each language's page gets its own table, and keeps its line 
     asked.length = 0;
     await get("/docs/start");
     assert.deepEqual(asked, ["/docs/start"]);
+  } finally {
+    globalThis.HTMLRewriter = was;
+  }
+});
+
+test("contributors: prefers the lean head fragment by default, and serves the full static table on ?all=1", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { renderWall, renderWallHead } = await import("./credits.mjs");
+  const data = { people: Array.from({ length: 35 }, (_, i) => ({ name: `user${i}`, via: ["GitHub"], github: `user${i}`, releases: [{ v: "0.1.1", what: ["fix"] }] })) };
+  const page = (p) => new URL(`./public${p}.html`, import.meta.url);
+  const env = {
+    ASSETS: {
+      fetch: async (r) => {
+        const p = new URL(r.url).pathname.replace(/\.html$/, "");
+        const hm = p.match(/^\/contributors\/(en|zh|ja)-head$/);
+        if (hm) return new Response(renderWallHead(data, hm[1]), { headers: { "Content-Type": "text/html" } });
+        const fm = p.match(/^\/contributors\/(en|zh|ja)$/);
+        if (fm) return new Response(renderWall(data, fm[1]), { headers: { "Content-Type": "text/html" } });
+        try { return new Response(readFileSync(page(p), "utf8"), { headers: { "Content-Type": "text/html; charset=utf-8" } }); } catch { return new Response("nf", { status: 404 }); }
+      },
+    },
+  };
+  const was = globalThis.HTMLRewriter;
+  globalThis.HTMLRewriter = FakeRewriter;
+  try {
+    const get = async (path) => (await worker.fetch(new Request(`https://usemagpie.ai${path}`, { headers: { Cookie: "lang=en" } }), env, ctx)).text();
+    const lean = await get("/docs/zh/contributors");
+    assert.ok(lean.includes('data-wall="/contributors/wall.json"'));
+    assert.ok(lean.includes('rel="preload" href="/contributors/wall.json"'));
+    assert.ok(lean.includes('rel="preload" href="/contributors/replay.json"'));
+    assert.equal((lean.match(/<tr id="/g) || []).length, 30);
+    const full = await get("/docs/zh/contributors?all=1");
+    assert.ok(!full.includes('data-wall="/contributors/wall.json"'));
+    assert.equal((full.match(/<tr id="/g) || []).length, 35);
   } finally {
     globalThis.HTMLRewriter = was;
   }
@@ -767,6 +806,48 @@ test("seo: the sitemap lists the home pages and every docs page, each its own ca
     for (const [, alt] of html.matchAll(/<link rel="alternate" hreflang="[a-z-]+" href="([^"]+)">/g))
       assert.ok(listed.includes(alt), `${u}: ${alt}`);
   }
+});
+
+test("seo: sitemap.xml is current, and each docs page's lastmod moves only when the page changes", async () => {
+  const { readFile, writeFile, mkdtemp, cp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { pathToFileURL } = await import("node:url");
+  const { build } = await import("./sitemap.mjs");
+  const pub = new URL("./public/", import.meta.url);
+  const xml = await readFile(new URL("sitemap.xml", pub), "utf8");
+  // a stale sitemap builds with today's date on what changed, so it differs
+  assert.equal(xml, (await build("1999-01-01")).xml, "public/sitemap.xml is stale: run `node llms-full.mjs` in site/");
+  assert.equal(await readFile(new URL("./sitemap-dates.tsv", import.meta.url), "utf8"), (await build("1999-01-01")).dates);
+  for (const m of xml.matchAll(/<loc>(https:\/\/usemagpie\.ai\/docs\/[^<]+)<\/loc>(<lastmod>[^<]*<\/lastmod>)?/g))
+    assert.match(m[2] ?? "", /^<lastmod>\d{4}-\d{2}-\d{2}<\/lastmod>$/, `${m[1]} has no lastmod`);
+
+  // in a copy of site/: an edited page, and only it, takes the new day
+  const tmp = await mkdtemp(join(tmpdir(), "sitemap-"));
+  try {
+    for (const f of ["sitemap.mjs", "sitemap-dates.tsv"]) await cp(new URL(f, import.meta.url), join(tmp, f));
+    await cp(new URL("./public/docs", import.meta.url), join(tmp, "public/docs"), { recursive: true });
+    await cp(new URL("./public/index.html", import.meta.url), join(tmp, "public/index.html"));
+    const copy = await import(pathToFileURL(join(tmp, "sitemap.mjs")).href);
+    await writeFile(join(tmp, "public/docs/start.html"), (await readFile(join(tmp, "public/docs/start.html"), "utf8")) + "\n");
+    const { xml: after } = await copy.build("2099-12-31");
+    const moved = [...after.matchAll(/<loc>([^<]+)<\/loc><lastmod>2099-12-31</g)].map((m) => m[1]);
+    assert.deepEqual(moved, ["https://usemagpie.ai/docs/start"]);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("seo: indexnow.mjs sends the pages changed since a day, under the key the site serves", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const { key, urls, body } = await import("./indexnow.mjs");
+  const k = await key();
+  assert.equal((await readFile(new URL(`./public/${k}.txt`, import.meta.url), "utf8")).trim(), k);
+  const xml = "<url><loc>https://usemagpie.ai/</loc></url>\n<url><loc>https://usemagpie.ai/docs/a</loc><lastmod>2026-12-01</lastmod></url>\n<url><loc>https://usemagpie.ai/docs/b</loc><lastmod>2026-12-12</lastmod></url>";
+  assert.deepEqual(urls(xml, "2026-12-12"), ["https://usemagpie.ai/docs/b"]);
+  assert.deepEqual(urls(xml, "2026-12-01"), ["https://usemagpie.ai/docs/a", "https://usemagpie.ai/docs/b"]);
+  assert.equal(urls(xml, "all").length, 3);
+  assert.deepEqual(body(k, ["u"]), { host: "usemagpie.ai", key: k, keyLocation: `https://usemagpie.ai/${k}.txt`, urlList: ["u"] });
 });
 
 test("seo: robots.txt names the sitemap and keeps crawlers off the counted links", async () => {
@@ -892,6 +973,7 @@ test("r2: the feed and /download name the site's /files for a file R2 holds, wit
   const dl = await ask("/download/linux", env);
   assert.equal(dl.status, 302);
   assert.equal(dl.headers.get("Location"), "https://usemagpie.ai/files/v0.1.3/magpie-linux-amd64");
+  assert.equal(dl.headers.get("Cache-Control"), "no-store");
   const file = await ask("/files/v0.1.3/magpie-linux-amd64", env);
   assert.equal(file.status, 200);
   assert.equal(await file.text(), "bytes");
@@ -1078,9 +1160,13 @@ test("contributor card: the link preview shows the card itself, drawn once and k
   assert.match(res.headers.get("Cache-Control"), /max-age=86400/);
   assert.deepEqual(new Uint8Array(await res.arrayBuffer()), jpeg);
   assert.equal(shots.length, 1);
-  // another language is another picture, drawn when first asked for
+  // another language is another picture, drawn when first asked for, and
+  // the request that draws it keeps the drawing going till it is done: a
+  // drawing settled after its request ended would never leave the isolate
+  waits.length = 0;
   res = await ogImage(new Request("https://usemagpie.ai/c/ADA/og.jpg?lang=ja"), env, ctx, shoot);
   assert.equal(res.status, 200);
+  assert.equal(waits.length, 1, "the drawing is handed to waitUntil");
   assert.deepEqual(shots.slice(1), ["https://usemagpie.ai/c/ada?og=1&lang=ja"]);
   // the same again, asked twice at once, is drawn once
   await Promise.all([1, 2].map(() => ogImage(new Request("https://usemagpie.ai/c/ada/og.jpg?lang=en"), env, ctx, shoot)));
@@ -1161,7 +1247,7 @@ test("the deck: /cards serves its frame in the reader's language, with leave to 
     // with no script or no WebGL, the way to the contributors page
     assert.match(html, /class="dk-none"><a href="\/docs\/(zh\/|ja\/)?contributors"/);
     const data = JSON.parse(html.match(/id="dk-data">([^<]*)</)[1]);
-    assert.ok(data.more.includes("{n}"));
+    assert.ok(data.since);
     assert.ok(data.builds[1].includes("{n}"));
   }
   const head = await worker.fetch(new Request("https://usemagpie.ai/cards", { method: "HEAD" }), env, ctx);
@@ -1188,8 +1274,11 @@ test("contributor card: /c/<id> serves the card in the reader's language, escape
   let res = await get("/c/ada");
   assert.equal(res.status, 200);
   assert.match(res.headers.get("Content-Security-Policy"), /script-src 'self' 'nonce-[^']+'/);
+  // the card draws no one's picture, so the page may load none from outside
+  assert.match(res.headers.get("Content-Security-Policy"), /img-src 'self' data: blob:;/);
   assert.equal(res.headers.get("Vary"), "Accept-Language");
   let html = await res.text();
+  assert.ok(!html.includes("avatars.githubusercontent.com"), "the page names a picture it doesn't show");
   assert.match(html, /<html lang="en">/);
   assert.match(html, /Ada &lt;b&gt; · magpie contributor No\. 0007/);
   assert.ok(!html.includes("<b>"), "the name is escaped");
@@ -1222,4 +1311,83 @@ test("contributor card: /c/<id> serves the card in the reader's language, escape
   res = await worker.fetch(new Request("https://usemagpie.ai/c/ada", { method: "HEAD" }), env, ctx);
   assert.equal(res.status, 200);
   assert.equal(await res.text(), "");
+});
+
+// WeltAn_X on X: v0.1.6280's notes, asked from an app before 0.1.6070,
+// came as one bullet per table line, header and "| --- |" among them.
+// Such an app draws no table, so it gets each row as a bullet of its own,
+// labelled with the header; an app that says tables=1 gets the table.
+// The body is v0.1.6280's, byte for byte.
+const B6280 = readFileSync(new URL("../internal/gui/tests/fixtures/notes-v0.1.6280.md", import.meta.url), "utf8");
+
+test("notes: a table becomes one labelled bullet a row, in order, for an app that draws none", () => {
+  const zh = tablesAsLines(B6280.slice(B6280.indexOf("<!-- lang:zh -->")));
+  assert.doesNotMatch(zh, /^\|/m);
+  const rows = zh.split("\n").filter((l) => /优化前/.test(l));
+  assert.deepEqual(rows, [
+    "- 一个 424 KB Claude Code 请求的 11 次搜索（Mac，Apple M5 Pro）：优化前 1.27 ms · 优化后 0.78 ms · 变化 **−39%**",
+    "- 300 个这样的请求花在搜索上的 CPU（Mac，Apple M5 Pro）：优化前 0.60 s · 优化后 0.36 s · 变化 **−40%**",
+    "- 整条网关路径每个请求的进程 CPU（Mac，Apple M5 Pro，8 轮）：优化前 14.29 ms · 优化后 13.54 ms · 变化 **−5.2%**",
+    "- 2 MB 的 Responses 请求（Mac，Apple M5 Pro）：优化前 41.8 ms · 优化后 37.1 ms · 变化 **−11%**",
+  ]);
+  // the paragraph before it and the section after it are kept as they were
+  assert.match(zh, /真正最少见的字节上。\n\n- 一个 424 KB/);
+  assert.match(zh, /−11%\*\*\n\n### 安装/);
+  const en = tablesAsLines(B6280.slice(0, B6280.indexOf("<!-- lang:zh -->")));
+  assert.match(en, /^- 2 MB Responses request \(Mac, Apple M5 Pro\): Before 41\.8 ms · After 37\.1 ms · Change \*\*−11%\*\*$/m);
+  // notes with no table are left alone
+  assert.equal(tablesAsLines(EN), EN);
+});
+
+test("notes: tables go as tables to 0.1.6070 on, and to an app that says tables=1", () => {
+  assert.equal(drawsTables("0.1.6000", "0.1.6280", false), false);
+  assert.equal(drawsTables("0.1.6069", "", false), false);
+  assert.equal(drawsTables("", "0.1.6000", false), false);
+  assert.equal(drawsTables("0.1.6070", "0.1.6280", false), true);
+  assert.equal(drawsTables("0.1.6000", "0.1.6280", true), true);
+  assert.equal(drawsTables("", "", false), true);
+});
+
+test("notes: /api/notes sends v0.1.6280's table as rows to an old app, whole with tables=1", async () => {
+  store.clear();
+  BODIES["v0.1.6280"] = B6280;
+  try {
+    const old = (await get("/api/notes?after=0.1.6000&upto=0.1.6280&lang=zh")).body.releases[0];
+    assert.equal(old.version, "0.1.6280");
+    assert.doesNotMatch(old.notes, /^\|/m);
+    assert.match(old.notes, /^- 一个 424 KB Claude Code 请求的 11 次搜索/m);
+    for (const q of ["after=0.1.6000&upto=0.1.6280&lang=zh&tables=1", "after=0.1.6279&upto=0.1.6280&lang=zh"]) {
+      const now = (await get("/api/notes?" + q)).body.releases[0];
+      assert.match(now.notes, /^\| 指标 \| 优化前 \| 优化后 \| 变化 \|\n\| --- \| --- \| --- \| --- \|$/m, q);
+    }
+  } finally {
+    delete BODIES["v0.1.6280"];
+    store.clear();
+  }
+});
+
+// tw2k on X: a release's notes are grouped by area under each kind
+// (notes.mjs). An app from before that drew each ### heading as a section
+// of its own, so an entry would lose its kind there: it gets the notes
+// with no area heading, and an app that says areas=1 gets them as written.
+test("notes: /api/notes takes the area headings out unless the app says areas=1", async () => {
+  store.clear();
+  const en = "## Features\n### Routing\n- Groups fall back\n### Interface\n- Replays scroll\n\n## Bug Fixes\n### Other\n- A fix\n\n### Install\n\nDownload it.";
+  const zh = "## 新功能\n### 路由\n- 分组回退\n### 界面\n- 回放可滚动\n\n### 安装\n\n下载。";
+  BODIES["v0.1.7000"] = `${en}\n\n<!-- lang:zh -->\n\n${zh}\n`;
+  try {
+    const ask = async (q) => (await get("/api/notes?after=0.1.6999&upto=0.1.7000" + q)).body.releases[0].notes;
+    assert.equal(await ask(""), "## Features\n- Groups fall back\n- Replays scroll\n\n## Bug Fixes\n- A fix\n\n### Install\n\nDownload it.");
+    assert.equal(await ask("&lang=zh&tables=1"), "## 新功能\n- 分组回退\n- 回放可滚动\n\n### 安装\n\n下载。");
+    assert.equal(await ask("&areas=1&tables=1"), en);
+    assert.equal(await ask("&lang=zh&areas=1"), zh);
+  } finally {
+    delete BODIES["v0.1.7000"];
+    store.clear();
+  }
+});
+
+test("notes: the releases feed keeps a table, with its alignment", () => {
+  const html = '<h3>性能</h3>\n<p>Before.</p>\n<markdown-accessiblity-table><table>\n<thead>\n<tr>\n<th>指标</th>\n<th align="right">优化前</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>a <code>x|y</code></td>\n<td align="right"><strong>−39%</strong></td>\n</tr>\n</tbody>\n</table></markdown-accessiblity-table>\n<ul>\n<li>after</li>\n</ul>';
+  assert.equal(feedNotes(html), "### 性能\n\nBefore.\n\n| 指标 | 优化前 |\n| --- | ---: |\n| a `x\\|y` | **−39%** |\n\n- after");
 });

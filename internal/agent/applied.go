@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"maps"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/lastgood"
@@ -154,9 +157,15 @@ func (a *Agent) Apply(key, v string) error {
 		}
 	}
 	// magpie picked in by the user's own hand (magpie model, a pick in
-	// the CLI) connects it again
-	if a.Wired() {
-		forget(a.ID + disconnectedKey)
+	// the CLI) connects it again: whether it did is asked past the
+	// switch-off, which would otherwise say it didn't (setUp)
+	if a.Disconnected() {
+		a.offSeen = true
+		on := a.Wired()
+		a.offSeen = false
+		if on {
+			forget(a.ID + disconnectedKey)
+		}
 	}
 	return nil
 }
@@ -177,12 +186,17 @@ type Drift struct {
 	//              it names the gateway at doesn't answer (#1013);
 	//   "proxied"  the config is right, but the agent sends its requests
 	//              for the gateway through a proxy (Addr) that doesn't
-	//              pass them on to it (codex_proxy.go).
+	//              pass them on to it (codex_proxy.go), or one magpie
+	//              can't see answered them in the gateway's place (no
+	//              Addr; answeredElsewhere).
 	Kind   string `json:"kind"`
 	Field  string `json:"field"`         // the field it shows on
 	Now    string `json:"now,omitempty"` // what that field says now
 	Want   string `json:"want"`          // what setting it again sets
 	Detail string `json:"detail"`        // what exactly is off, for a tooltip
+	// Unserved says the gateway doesn't take the model any more, so
+	// setting it again can't help; Detail says to pick another
+	Unserved bool `json:"unserved,omitempty"`
 	// Addr is where an unreachable agent is pointed; Move, when set, the
 	// address WSL reaches Windows at now, which Reapply points it at.
 	Addr string `json:"addr,omitempty"`
@@ -215,6 +229,25 @@ func (a *Agent) DriftShown() *Drift {
 }
 
 func (a *Agent) drift(memo *valueMemo) *Drift {
+	d := a.driftRead(memo)
+	// a config that can't be read has none of what magpie wrote in it, as
+	// far as each look at it can tell: the file is what is wrong, not that
+	if d != nil && a.Native == nil && !d.Unserved && (d.Kind == "unwired" || d.Kind == "replaced") {
+		for _, p := range append([]string{a.Path}, a.files...) {
+			if p == stashPath() {
+				continue // magpie's own
+			}
+			if why := unreadable(a.Name, p); why != "" {
+				d.Kind, d.Detail = "unwired", why
+				break
+			}
+		}
+	}
+	return d
+}
+
+// driftRead is drift as the agent's files read.
+func (a *Agent) driftRead(memo *valueMemo) *Drift {
 	if a.Native != nil {
 		s := a.Native.Read()
 		if s.Provider == "invalid" {
@@ -250,7 +283,7 @@ func (a *Agent) drift(memo *valueMemo) *Drift {
 	}
 	if a.Check != nil {
 		if d := a.Check(); d != "" {
-			return &Drift{Kind: "unwired", Field: on.Key, Now: vals[on.Key], Want: vals[on.Key], Detail: d}
+			return &Drift{Kind: "unwired", Field: on.Key, Now: vals[on.Key], Want: vals[on.Key], Detail: d, Unserved: noticeUnserved.said(d)}
 		}
 	}
 	if a.Outside != nil {
@@ -279,8 +312,13 @@ func (a *Agent) drift(memo *valueMemo) *Drift {
 		if !ok || picked || now == want || !valueIn(a, f, want, vals, opts) || valueIn(a, f, now, vals, opts) || sameGroup(want, now) {
 			continue
 		}
-		return &Drift{Kind: "replaced", Field: f.Key, Now: vals[f.Key], Want: want,
-			Detail: a.Name + "'s config was changed outside magpie: " + f.Label + " is " + orDefault(vals[f.Key]) + ", not " + want + " as magpie set it"}
+		d := &Drift{Kind: "replaced", Field: f.Key, Now: vals[f.Key], Want: want}
+		if d.Now == "" {
+			d.Detail = noticeChangedDefault.say("agent", a.Name, "field", f.Label, "want", want)
+		} else {
+			d.Detail = noticeChanged.say("agent", a.Name, "field", f.Label, "now", d.Now, "want", want)
+		}
+		return d
 	}
 	if onMagpie || joined {
 		if d := a.unreachable(on, vals[on.Key]); d != nil {
@@ -298,21 +336,36 @@ func (a *Agent) drift(memo *valueMemo) *Drift {
 			// came through
 			case !sameHost(to, gateway.URL()) && !sameHost(to, a.pointedAt()) && lastSeen(a.ID).Before(at.Add(-2*time.Second)):
 				return &Drift{Kind: "bypassed", Field: on.Key, Now: vals[on.Key], Want: vals[on.Key],
-					Detail: a.Name + "'s last request (" + at.Format("15:04") + ") went to " + hostOf(to) + ", not magpie — it was started before magpie set it up and still runs on its old config: quit and reopen it"}
+					Detail: noticeWentElsewhere.say("agent", a.Name, "time", at.Format("15:04"), "host", hostOf(to))}
 			case refused:
 				return &Drift{Kind: "bypassed", Field: on.Key, Now: vals[on.Key], Want: vals[on.Key],
-					Detail: a.Name + " couldn't reach magpie at " + at.Format("15:04") + " — magpie wasn't running then, so it has none of magpie's models: quit and reopen it"}
+					Detail: noticeNotRunning.say("agent", a.Name, "time", at.Format("15:04"))}
 			}
+		}
+	}
+	if a.Answered != nil && onMagpie {
+		if d := a.answeredElsewhere(on, vals[on.Key], rec.At); d != nil {
+			return d
 		}
 	}
 	if a.LastUsed != nil && onMagpie {
 		if used := a.LastUsed(); bypassed(used, rec.At, lastSeen(a.ID)) {
 			return &Drift{Kind: "bypassed", Field: on.Key, Now: vals[on.Key], Want: vals[on.Key],
-				Detail: a.Name + " was used at " + used.Format("15:04") + " but none of its requests reached magpie — one started before magpie set it up still runs on its old config: restart it"}
+				Detail: noticeNoneReached.say("agent", a.Name, "time", used.Format("15:04"))}
 		}
 	}
 	return nil
 }
+
+// what driftRead says, with a {time} as "15:04", which the page writes its
+// own way (noticeTime in i18n.js)
+var (
+	noticeChanged        = newNotice("{agent}'s config was changed outside magpie: {field} is {now}, not {want} as magpie set it.")
+	noticeChangedDefault = newNotice("{agent}'s config was changed outside magpie: {field} is the agent's default, not {want} as magpie set it.")
+	noticeWentElsewhere  = newNotice("{agent}'s last request ({time}) went to {host}, not magpie — it was started before magpie set it up and still runs on its old config: quit and reopen it.")
+	noticeNotRunning     = newNotice("{agent} couldn't reach magpie at {time} — magpie wasn't running then, so it has none of magpie's models: quit and reopen it.")
+	noticeNoneReached    = newNotice("{agent} was used at {time} but none of its requests reached magpie — one started before magpie set it up still runs on its old config: restart it.")
+)
 
 // installedURL is the gateway of the magpie people install, on its own
 // port, the one its Settings have; a magpie MAGPIE_ADDR puts on another
@@ -463,6 +516,16 @@ func magpieValueIn(a *Agent, f Field, v string, vals map[string]string, opts fie
 	return false
 }
 
+// refIn is the model a field's value v names, without the agent's own
+// suffix or its spelling of magpie as the provider: "" for several.
+func (a *Agent) refIn(v string) string {
+	m, _, one := a.split(v)
+	if !one {
+		return ""
+	}
+	return strings.TrimPrefix(m, magpieID+"/")
+}
+
 // groupNamed is the routing group ("group/<id>") a model value reaches at
 // the gateway: a group's own id, or a model's id without a provider in it
 // that the gateway takes as a group's (provider.GroupFor: gpt-6.1-sol is
@@ -586,7 +649,16 @@ func (a *Agent) forgetSetUp() {
 // magpie set to one of its models or to itself (applied.json, which Keep
 // keeps an entry in). A field set in magpie to a model of the agent's own,
 // or its thinking level, doesn't set it up.
+//
+// The user's switch-off (Disconnected) says it isn't, whatever those
+// records still say: a Disconnect whose writes failed partway left them
+// both, and the sync and dsh's round then took a provider the user named
+// magpie themselves for magpie's route, and wrote magpie's over it at
+// every start (chen on Discord, Windows: the switch was off).
 func (a *Agent) setUp() bool {
+	if !a.offSeen && a.Disconnected() {
+		return false
+	}
 	if stashShared()[a.ID+".connect.was"] != "" {
 		return true
 	}
@@ -689,9 +761,20 @@ func (e *NoModelsError) Error() string {
 // it can't be connected sent the user looking at the agent, when its model
 // list is what emptied it. The GUI says it in the reader's language by its
 // code (all_hidden).
-type AllHiddenError struct{ Agent string }
+//
+// Kept: they are all of providers kept to other agents (OnlyAgents), which
+// no pick of the agent's brings back.
+type AllHiddenError struct {
+	Agent string
+	Kept  bool
+}
 
 func (e *AllHiddenError) Error() string {
+	if e.Kept {
+		// the same words for every agent: the window says them in the
+		// reader's language
+		return "Every provider in magpie is kept to other agents: allow this one in a provider's settings (Advanced, Allowed agents), then connect it"
+	}
 	return "None of magpie's models is left in " + e.Agent + "'s model list: pick one under Model list › Pick on the Agents page, then connect " + e.Agent
 }
 
@@ -772,7 +855,7 @@ func (a *Agent) noModelLeft() error {
 	// hand): saying the agent can't be connected sends the user looking
 	// at the agent, when its model list is what emptied it (#1989)
 	if len(shown) == 0 {
-		return &AllHiddenError{Agent: a.Name}
+		return &AllHiddenError{Agent: a.Name, Kept: len(provider.KeptEntries(a.ListsFor())) == len(hidden)}
 	}
 	return nil
 }
@@ -806,24 +889,9 @@ func (a *Agent) connect() (Connection, error) {
 	// Gemini CLI its model, its first field being how it signs in), else one
 	// whose value is magpie itself
 	vals := a.Values()
-	var f *Field
-	var opts []Option
-	for pass := 0; pass < 2 && f == nil; pass++ {
-		for i := range a.Fields {
-			if a.Fields[i].Options == nil {
-				continue
-			}
-			list := a.Fields[i].Options(vals)
-			for _, o := range list {
-				if pass == 0 && o.Ref != "" || pass == 1 && o.Value == magpieID {
-					f, opts = &a.Fields[i], list
-					break
-				}
-			}
-			if f != nil {
-				break
-			}
-		}
+	f, opts := a.pickField(vals, func(o Option) bool { return o.Ref != "" })
+	if f == nil {
+		f, opts = a.pickField(vals, func(o Option) bool { return o.Value == magpieID })
 	}
 	if f == nil {
 		if err := a.noModelLeft(); err != nil {
@@ -849,7 +917,7 @@ func (a *Agent) connect() (Connection, error) {
 	// alias): on the account it is signed in to (its vendor's) first, then
 	// on a subscription, before a key's; else its own vendor's; else a
 	// subscription's; else the first
-	var pick, same, alike, own, sub, group string
+	var same, alike string
 	sameRank, alikeRank := -1, -1
 	for _, o := range opts {
 		if o.Value == magpieID {
@@ -869,9 +937,6 @@ func (a *Agent) connect() (Connection, error) {
 			}
 			return Connection{How: "magpie", Field: f.Key, Value: magpieID}, nil
 		}
-		if o.Ref != "" && o.Group == RoutingGroups && group == "" {
-			group = o.Value
-		}
 		if o.Ref == "" || o.Group == RoutingGroups {
 			continue
 		}
@@ -881,9 +946,6 @@ func (a *Agent) connect() (Connection, error) {
 		} else if o.sub {
 			rank = 1
 		}
-		if pick == "" {
-			pick = o.Value
-		}
 		id := o.Ref[strings.LastIndex(o.Ref, "/")+1:]
 		if cur != "" && (id == cur || strings.TrimSuffix(id, "[1m]") == cur) && rank > sameRank {
 			same, sameRank = o.Value, rank
@@ -892,12 +954,6 @@ func (a *Agent) connect() (Connection, error) {
 		if cur != "" && !strings.Contains(cur, "-") && strings.Contains(id+"-", "-"+cur+"-") && rank > alikeRank {
 			alike, alikeRank = o.Value, rank
 		}
-		if own == "" && (o.own || o.Group == a.Name) {
-			own = o.Value
-		}
-		if sub == "" && o.sub {
-			sub = o.Value
-		}
 	}
 	// the model it is on, of its own, as magpie serves it on a sign-in of
 	// the user's, which its field lists as its own (Codex's on a ChatGPT
@@ -905,7 +961,7 @@ func (a *Agent) connect() (Connection, error) {
 	if same == "" && alike == "" && cur != "" && a.OwnVia != nil {
 		same = a.OwnVia(cur)
 	}
-	how := "first"
+	how, pick := "first", ""
 	switch {
 	case same != "":
 		pick, how = same, "same"
@@ -914,19 +970,63 @@ func (a *Agent) connect() (Connection, error) {
 		}
 	case alike != "":
 		pick, how = alike, "alike"
-	case own != "":
-		pick = own
-	case sub != "":
-		pick = sub
-	case pick == "" && group != "":
-		// only routing groups are shown it (its models hidden, or its own
-		// account's alone beside them): the first group (#939)
-		pick = group
+	default:
+		pick = a.firstOf(opts).Value
 	}
 	if pick == "" {
 		return Connection{}, fmt.Errorf("magpie has no models %s can use: add a subscription or a provider first", a.Name)
 	}
 	return Connection{How: how, Field: f.Key, Value: pick}, a.Apply(f.Key, pick)
+}
+
+// pickField is the first of the agent's fields with an option that is
+// one of magpie's (is), and its options: where Connect picks magpie's model
+// (Gemini CLI's model, its first field being how it signs in), else magpie
+// itself. nil when no field has one.
+func (a *Agent) pickField(vals map[string]string, is func(Option) bool) (*Field, []Option) {
+	for i := range a.Fields {
+		if a.Fields[i].Options == nil {
+			continue
+		}
+		list := a.Fields[i].Options(vals)
+		if slices.ContainsFunc(list, is) {
+			return &a.Fields[i], list
+		}
+	}
+	return nil, nil
+}
+
+// firstOf is the model of opts an agent is put on when magpie has none of
+// the one it is on (Connect's "first"): the first of its own vendor's (the
+// account it is signed in to), else a subscription's, else the first; with
+// only routing groups shown it (its models hidden, or its own account's
+// alone beside them), the first group (#939). None when opts has none
+// of magpie's models.
+func (a *Agent) firstOf(opts []Option) Option {
+	var first, own, sub, group Option
+	for _, o := range opts {
+		if o.Ref != "" && o.Group == RoutingGroups && group.Value == "" {
+			group = o
+		}
+		if o.Ref == "" || o.Group == RoutingGroups {
+			continue
+		}
+		if first.Value == "" {
+			first = o
+		}
+		if own.Value == "" && (o.own || o.Group == a.Name) {
+			own = o
+		}
+		if sub.Value == "" && o.sub {
+			sub = o
+		}
+	}
+	for _, o := range []Option{own, sub, first} {
+		if o.Value != "" {
+			return o
+		}
+	}
+	return group
 }
 
 // connectWas is the model an agent is on before it is connected, as a
@@ -945,6 +1045,80 @@ func connectWas(v string, opts []Option) string {
 		v = v[i+1:]
 	}
 	return strings.TrimSpace(v)
+}
+
+// takeOff takes magpie out of the agent's config, the part of Disconnect
+// that writes it: Unwire, the fields magpie set back to their defaults,
+// what those left empty to what it was before Connect, and Restore. rec is
+// what magpie remembers setting. It answers what the fields were on.
+func (a *Agent) takeOff(rec applied) (map[string]string, error) {
+	before := a.Values()
+	if a.Unwire != nil {
+		if err := a.Unwire(); err != nil {
+			return before, err
+		}
+	}
+	was := a.wasOn()
+	back := map[string]bool{} // put back below, in one write (Field.Back)
+	for _, f := range a.Fields {
+		vals := a.Values()
+		v := vals[f.Key]
+		if f.owns(v) {
+			continue
+		}
+		// set by magpie: as it set it, or its group by the model's name
+		set := v != "" && (rec.Fields[f.Key] == v || sameGroup(rec.Fields[f.Key], v)) && before[f.Key] == v
+		if v == "" || !set && v != magpieID && !magpieValue(a, f, v, vals) {
+			continue
+		}
+		if f.Back != nil && was[f.Key] != "" {
+			back[f.Key] = true
+			continue
+		}
+		if err := f.Set(""); err != nil {
+			return before, fmt.Errorf("%s: %w", f.Label, err)
+		}
+	}
+	// a field its own Set left empty goes back to what it was on before
+	// Connect (Goose's own provider and model)
+	after := a.Values()
+	for _, f := range a.Fields {
+		// the user's own setting is as they left it, not as it was at connect
+		if f.Own {
+			continue
+		}
+		put := f.Set
+		if back[f.Key] {
+			put = f.Back
+		} else if after[f.Key] != "" {
+			continue
+		}
+		if w := was[f.Key]; w != "" && w != magpieID && !magpieValue(a, f, w, was) {
+			if err := put(w); err != nil {
+				return before, fmt.Errorf("%s: %w", f.Label, err)
+			}
+		}
+	}
+	if a.Restore != nil {
+		if err := a.Restore(); err != nil {
+			return before, err
+		}
+	}
+	return before, nil
+}
+
+// wasOn is what each field was on before Connect, for Disconnect to put
+// back; nil when that isn't known. Connected while on a provider named
+// magpie it had by hand, what it was on then is magpie's route, its thinking
+// level read off it too (dsh's), not the agent's own to put back.
+func (a *Agent) wasOn() (was map[string]string) {
+	json.Unmarshal([]byte(unstashPeek(a.ID+".connect.was")), &was)
+	for _, f := range a.Fields {
+		if w := was[f.Key]; w == magpieID || magpieValue(a, f, w, was) {
+			return nil
+		}
+	}
+	return was
 }
 
 // Disconnect takes magpie out of the agent's config and puts back what the
@@ -967,7 +1141,16 @@ func (a *Agent) Disconnect() (err error) {
 		// nothing of magpie's in its config, but what magpie remembers
 		// setting would still show it changed outside magpie, among those
 		// connected: that goes, as at the end of a Disconnect (Alex on
-		// Discord: Disconnect said done and Nowledge Mem stayed there)
+		// Discord: Disconnect said done and Nowledge Mem stayed there).
+		// So does what it was on at Connect, which alone still read as
+		// magpie having set it up (setUp): a provider the user then
+		// named magpie in its config was taken for magpie's route and
+		// written over (chen on Discord). One magpie had set up is the
+		// user's switch-off, kept as a Disconnect keeps it.
+		if a.setUp() {
+			stash(map[string]string{a.ID + disconnectedKey: "1"})
+		}
+		unstash(a.ID + ".connect.was")
 		a.forgetSetUp()
 		return nil
 	}
@@ -979,80 +1162,75 @@ func (a *Agent) Disconnect() (err error) {
 	// the user's say, kept till they connect it again: nothing magpie does
 	// by itself (a start's Sync, Codex's account failover) puts magpie back
 	// in, this Disconnect's own writes included (paynezhuang on Discord)
+	said := a.Disconnected()
 	stash(map[string]string{a.ID + disconnectedKey: "1"})
 	// the user's own say over a harness Kiro Crew's connect put on
 	kiroCrewUserLeft(a.ID)
 	// and over one Orca runs on
 	orcaUserLeft(a.ID)
-	before, rec := a.Values(), appliedOf(a.ID)
-	if a.Unwire != nil {
-		if err := a.Unwire(); err != nil {
-			return err
-		}
+	rec := appliedOf(a.ID)
+	var before map[string]string // what it is on through magpie
+	off := func(a *Agent) (err error) {
+		before, err = a.takeOff(rec)
+		return err
 	}
-	for _, f := range a.Fields {
-		vals := a.Values()
-		v := vals[f.Key]
-		if f.owns(v) {
-			continue
-		}
-		// set by magpie: as it set it, or its group by the model's name
-		set := v != "" && (rec.Fields[f.Key] == v || sameGroup(rec.Fields[f.Key], v)) && before[f.Key] == v
-		if v == "" || !set && v != magpieID && !magpieValue(a, f, v, vals) {
-			continue
-		}
-		if err := f.Set(""); err != nil {
-			return fmt.Errorf("%s: %w", f.Label, err)
-		}
+	if a.whole != nil {
+		err = a.whole(off)
+	} else {
+		err = off(a)
 	}
-	// a field its own Set left empty goes back to what it was on before
-	// Connect (Goose's own provider and model)
-	var was map[string]string
-	json.Unmarshal([]byte(unstash(a.ID+".connect.was")), &was)
-	after := a.Values()
-	// connected while on a provider named magpie it had by hand: what it
-	// was on then is magpie's route, its thinking level read off it too
-	// (dsh's), not the agent's own to put back
-	for _, f := range a.Fields {
-		if w := was[f.Key]; w == magpieID || magpieValue(a, f, w, was) {
-			was = nil
-			break
-		}
-	}
-	for _, f := range a.Fields {
-		// the user's own setting is as they left it, not as it was at connect
-		if f.Own {
-			continue
-		}
-		if w := was[f.Key]; w != "" && after[f.Key] == "" && w != magpieID && !magpieValue(a, f, w, was) {
-			if err := f.Set(w); err != nil {
-				return fmt.Errorf("%s: %w", f.Label, err)
+	if err != nil {
+		// not done, and one made whole left the agent on magpie as it was:
+		// it is still connected, for the user to try again. Pi's row said
+		// it wasn't, and its next Disconnect took nothing out (setUp). A
+		// config that can't be read either doesn't say it is off, and one
+		// with a file left as an app wrote it meanwhile has the rest of
+		// magpie still in it.
+		if a.whole != nil && !said {
+			a.offSeen = true
+			on := a.Wired()
+			a.offSeen = false
+			var left *edit.LeftError
+			if on || errors.As(err, &left) || unreadable(a.Name, a.Path) != "" {
+				a.forgetDisconnected()
 			}
 		}
+		return err
 	}
-	if a.Restore != nil {
-		if err := a.Restore(); err != nil {
-			return err
-		}
-	}
+	forget(a.ID + ".connect.was")
 	// what it was on through magpie, for switching it on again
-	back := reconnection{Magpie: map[string]string{}, Left: a.Values()}
+	left := reconnection{Magpie: map[string]string{}, Left: a.Values()}
 	for _, f := range a.Fields {
-		if v := before[f.Key]; v != back.Left[f.Key] {
-			back.Magpie[f.Key] = v
+		if v := before[f.Key]; v != left.Left[f.Key] {
+			left.Magpie[f.Key] = v
 			if v == magpieID || magpieValue(a, f, v, before) {
-				back.Routed = append(back.Routed, f.Key)
+				left.Routed = append(left.Routed, f.Key)
 			}
 		}
 	}
-	b, _ := json.Marshal(back)
+	b, _ := json.Marshal(left)
 	stash(map[string]string{a.ID + ".reconnect": string(b)})
 	a.forgetSetUp()
 	// the file it rewrote and the model it left, for whoever traces a
 	// config that changed under them (#8392)
 	if len(a.Fields) > 0 {
 		f := a.Fields[0]
-		log.Printf("%s: disconnected from magpie, %s written: %s %s, was %s", a.Name, a.Path, f.Label, orDefault(back.Left[f.Key]), orDefault(before[f.Key]))
+		log.Printf("%s: disconnected from magpie, %s written: %s %s, was %s", a.Name, a.Path, f.Label, orDefault(left.Left[f.Key]), orDefault(before[f.Key]))
+	}
+	return nil
+}
+
+// Leave is the user's own Disconnect: the Agents page's, the CLI's and
+// magpie's uninstall. After Disconnect, what magpie made for the agent
+// outside its config goes too (Left), as it no longer runs on magpie
+// (Armitage on Discord: Claude Magpie stayed in Spotlight). A pause or a
+// quit calls Disconnect alone, as it connects the agent again after.
+func (a *Agent) Leave() error {
+	if err := a.Disconnect(); err != nil {
+		return err
+	}
+	if a.Left != nil {
+		return a.Left()
 	}
 	return nil
 }
@@ -1096,6 +1274,18 @@ func (a *Agent) reconnect(now map[string]string) (bool, error) {
 		f := a.Field(k)
 		if f == nil || rec.Magpie[k] != magpieID && !magpieValue(a, *f, rec.Magpie[k], rec.Magpie) {
 			return false, nil
+		}
+		// a main model the gateway has refused since (turned off, or left
+		// unticked in its provider's list) would connect the agent to
+		// nothing: it is connected as at first. So is one on a model whose
+		// provider is away for the moment, while magpie has another for it;
+		// with none it is put back as it was, to answer when the provider is
+		// there again
+		if k == a.Fields[0].Key {
+			ref := a.refIn(rec.Magpie[k])
+			if isMagpie(ref) && (refused(a.ListsFor(), ref) || !served(ref) && a.noModelLeft() == nil) {
+				return false, nil
+			}
 		}
 	}
 	// joined first, where the agent can be (Codex signed in with ChatGPT),
@@ -1216,28 +1406,166 @@ func wiringOff(name, file string, get func(string) (string, bool), kvs ...string
 // whatsOff is what wiringOff says of k in an agent's config, v where
 // magpie wrote want.
 func whatsOff(name, file, k, v, want string) string {
-	where := name + "'s " + k + " (" + filepath.Base(file) + ")"
 	switch {
 	case v == "":
-		return where + " is gone, so it no longer reaches magpie"
+		if why := unreadable(name, file); why != "" {
+			return why
+		}
+		return keyGone(name, file, k)
 	case strings.Contains(strings.ToLower(k), "url"):
-		return where + " is " + v + ", not magpie's gateway at " + want
+		return noticeElsewhere.say("agent", name, "key", k, "file", filepath.Base(file),
+			"value", gateway.HideLocalKey(v), "want", gateway.HideLocalKey(want))
 	default:
-		return where + " was changed, so magpie's gateway won't take its requests"
+		return noticeKeyChanged.say("agent", name, "key", k, "file", filepath.Base(file))
 	}
 }
+
+// keyGone is what an agent's Check says of k, a key or a table of its
+// config magpie wrote, that isn't there any more.
+func keyGone(name, file, k string) string {
+	return noticeKeyGone.say("agent", name, "key", k, "file", filepath.Base(file))
+}
+
+// entryGone is keyGone for a list, k, that magpie's entry is out of.
+func entryGone(name, file, k string) string {
+	return noticeEntryGone.say("agent", name, "key", k, "file", filepath.Base(file))
+}
+
+// pastMagpie is what an agent's Check says, in n's words, of a setting of
+// its own, k, that reads v and so sends it past magpie; one not set is said
+// as gone. more are the slots n has past those.
+func pastMagpie(n notice, name, file, k, v string, more ...string) string {
+	if v == "" {
+		return whatsOff(name, file, k, v, "")
+	}
+	return n.say(append([]string{"agent", name, "key", k, "file", filepath.Base(file), "value", v}, more...)...)
+}
+
+// what Check says, for any agent. The page shows a Check's text by its
+// template as it does a notice's (#2867), so every sentence of one is a
+// template: TestChecksAreTemplates.
+var (
+	noticeKeyGone       = newNotice("{agent}'s {key} ({file}) is gone, so it no longer reaches magpie.")
+	noticeEntryGone     = newNotice("{agent}'s entry for magpie in {key} ({file}) is gone, so it no longer reaches magpie.")
+	noticeElsewhere     = newNotice("{agent}'s {key} ({file}) is {value}, not magpie's gateway at {want}.")
+	noticeKeyChanged    = newNotice("{agent}'s {key} ({file}) was changed, so magpie's gateway won't take its requests.")
+	noticeNotAsked      = newNotice("{agent}'s {key} ({file}) is {value}, so it no longer asks magpie.")
+	noticeAsksGoogle    = newNotice("{agent}'s {key} ({file}) is {value}, not {want}, so it asks Google directly.")
+	noticeModelUnused   = newNotice("{agent}'s {key} ({file}) is {value}, which doesn't use its model, so it no longer asks magpie.")
+	noticeProviderLost  = newNotice("magpie's provider is gone from {agent}'s {file} — connect it again.")
+	noticeProviderOff   = newNotice("magpie's provider is turned off in {agent}, so it no longer reaches magpie.")
+	noticeMalformed     = newNotice("{agent}'s {file} is unreadable or malformed.")
+	noticeFunctionStale = newNotice("{agent}'s function {name} in {file} names magpie at an address it no longer has.")
+)
+
+// what Check says of a config file that can't be read, which says nothing
+// about what is in it (unread)
+var (
+	noticeUnread  = newNotice("magpie can't read {agent}'s {file}: {error}")
+	noticeBadJSON = newNotice("magpie can't read {agent}'s {file}: line {line} isn't valid JSON.")
+	noticeComma   = newNotice("{agent} can't read {file}: there is a comma too many on line {line}.")
+	noticeBadTOML = newNotice("{agent}'s {file} isn't TOML magpie can read; it was left as it is: {error}")
+)
+
+// unread is what an agent's Check says of its config file that can't be
+// read, for err: the line of one that isn't JSON (edit.JSONFault), else
+// what the system said, without the file's whole path.
+func unread(name, file string, err error) string {
+	base := filepath.Base(file)
+	var bad *edit.BadJSON
+	if errors.As(err, &bad) {
+		n := noticeBadJSON
+		if bad.Comma {
+			n = noticeComma
+		}
+		return n.say("agent", name, "file", base, "line", strconv.Itoa(bad.Line))
+	}
+	why := err.Error()
+	var at *fs.PathError
+	if errors.As(err, &at) {
+		why = at.Err.Error()
+	}
+	return noticeUnread.say("agent", name, "file", base, "error", why)
+}
+
+// unreadable is unread for the config file at path when it can't be read
+// now, "" when it can, isn't there, or isn't a config magpie reads whole.
+func unreadable(name, path string) string {
+	if !filepath.IsAbs(path) {
+		return ""
+	}
+	json := false
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".json", ".jsonc":
+		json = true
+	case ".toml", ".yaml", ".yml", ".conf", ".ini", ".env":
+	default:
+		return ""
+	}
+	// read itself first: what was read of it before may still answer
+	_, err := edit.Read(path)
+	if err == nil && json {
+		err = edit.JSONFault(path, false)
+	}
+	if err == nil {
+		return ""
+	}
+	return unread(name, path, err)
+}
+
+// what Check says while the config names a model of magpie's and has no
+// entry for it (modelGone)
+var (
+	noticeModelGone = newNotice("{agent}'s model {model} ({file}) is gone, so it no longer reaches magpie.")
+	noticeUnserved  = newNotice("magpie can't serve {model} any more. Pick another model for {agent}.")
+)
+
+// modelGone is what an agent's Check says while its config (file) is on
+// magpie's model ref, written there as v, and has no entry for it. Setting
+// it again writes the entry back, unless the gateway wouldn't take the
+// model (refused): then only another model helps, and it says that.
+func modelGone(id, name, v, file, ref string) string {
+	if why := unreadable(name, file); why != "" {
+		return why
+	}
+	if refused(id, ref) {
+		return noticeUnserved.say("model", ref, "agent", name)
+	}
+	return noticeModelGone.say("agent", name, "model", v, "file", filepath.Base(file))
+}
+
+// unserved is the error of an agent asked to go on magpie's model ref,
+// one the gateway wouldn't take: written, it would leave the agent with a
+// model that nothing answers for.
+func unserved(name, ref string) error {
+	return errors.New(noticeUnserved.say("model", ref, "agent", name))
+}
+
+// ownServes is provider.OwnServes; a test sets its own.
+var ownServes = provider.OwnServes
 
 // SetToGroup reports whether magpie set one of the agent's fields to the
 // routing group gid ("group/<id>"), by its id or its model's name (#750),
 // at an effort or not: the user picked that group for the agent. The
 // gateway then keeps a bare name the agent asks for by on the group,
 // rather than on the agent's own subscription. For gateway.SetToGroup.
+//
+// A bare id the agent's own subscription serves is that subscription's
+// model, not the group of the same name: magpie records Codex's own
+// gpt-6.3-astra so when a takeover ends or the sign-in goes back to
+// ChatGPT, and a found group picked for the agent is recorded by its ref
+// (auto/<model>, group/<id>). Read as the group, every bare request of
+// Codex's went past its ChatGPT account to the group's other providers
+// (#10147, JJasonSun).
 func SetToGroup(agent, gid string) bool {
 	if agent == "" || gid == "" {
 		return false
 	}
 	gid = provider.CanonicalRef(gid)
 	for _, v := range appliedOf(agent).Fields {
+		if ownServes(agent, v) {
+			continue
+		}
 		if g := groupNamed(v); g != "" && provider.CanonicalRef(g) == gid {
 			return true
 		}

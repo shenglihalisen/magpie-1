@@ -7,11 +7,14 @@
 // page's Context tab scores each agent's use of its window, tags it, and
 // lists its sessions' fill request by request.
 (() => {
-  const PARTS = ["system", "tools", "skills", "memory", "files", "results", "chat"];
+  // upstream: what the vendor counted beyond the agent's request, added on
+  // its way (gateway.PartUpstream); it has no text to open
+  const PARTS = ["system", "tools", "skills", "memory", "files", "results", "chat", "upstream"];
   const PART_NAMES = {
     system: "System prompt", tools: "Tools", skills: "Skills", memory: "Memory",
-    files: "Files", results: "Tool results", chat: "Conversation",
+    files: "Files", results: "Tool results", chat: "Conversation", upstream: "Added upstream",
   };
+  const opens = (k) => k !== "upstream";
   const PART_NOTES = {
     system: "The agent's own instructions",
     tools: "The definitions of the tools it can call",
@@ -20,9 +23,11 @@
     files: "Files it read, and images",
     results: "What the other tools it called returned",
     chat: "What you and the model said, turn by turn",
+    upstream: "Counted by the vendor beyond what your agent sent: added on the way by the provider, a plugin or magpie",
   };
   const CELLS = 400;
   const partName = (k) => t(PART_NAMES[k] || k);
+  const partOfKind = (p, k) => (p.parts || []).find((x) => x.kind === k && x.tokens > 0);
   // the Codexes here before 0.163 or of no known version (app.js too)
   const codexHeld = window.codexHeld = (held) => t("{who}: the share needs Codex 0.163 or later; until it's updated magpie writes only async_compaction = true, at 65%", { who: held.map((r) => t({ app: "Codex app", ide: "Codex editor extension", wsl: "Codex in WSL" }[r.kind] || "Codex CLI") + (r.version ? " " + r.version : "")).join(", ") });
 
@@ -42,8 +47,9 @@
     return s[s.length >> 1];
   };
   const agentMeta = (id) => (state.clients || state.agents || []).find((a) => a.id === id);
-  // "scripts": requests naming only a library (context.go's scriptsAgent)
-  const agentLabel = (id) => (id === "scripts" ? t("Scripts") : agentMeta(id)?.name || id || t("your agent"));
+  // "scripts": requests naming only a library (context.go's scriptsAgent);
+  // magpie's own requests by what they are (app.js's ownAgentName)
+  const agentLabel = (id) => (id === "scripts" ? t("Scripts") : ownAgentName(id) || agentMeta(id)?.name || id || t("your agent"));
   const agentIcon = (id) => icon(agentMeta(id)?.icon || "generic");
   // the lab a model id is from, by its name after the provider's; none when
   // it isn't known, so a wrong logo never stands for it
@@ -414,7 +420,10 @@
     bar.setAttribute("role", "img");
     bar.setAttribute("aria-label", t("{used} of {window} tokens used", { used: fmtK(p.tokens), window: fmtK(w || p.tokens) }));
     for (const k of PARTS) {
-      const i = el("i", "k-" + k), n = (p.parts || []).find((x) => x.kind === k)?.tokens || 0;
+      const n = (p.parts || []).find((x) => x.kind === k)?.tokens || 0;
+      // most prompts have nothing added upstream: no empty slot for it
+      if (k === "upstream" && n <= 0) continue;
+      const i = el("i", "k-" + k);
       i.title = partName(k);
       i.style.width = +(Math.max(0, n) / scale * 100).toFixed(2) + "%";
       bar.append(i);
@@ -434,6 +443,8 @@
     grid.setAttribute("role", "img");
     const map = el("div", "ctx-map");
     map.setAttribute("role", "img");
+    // their tip says what each cell and tile is: no browser tooltip over it
+    grid.dataset.ownTip = map.dataset.ownTip = "";
     // the map and the grid in one place, the reader's look shown
     const viz = el("div", "ctx-viz");
     viz.dataset.look = ctxLook;
@@ -551,7 +562,7 @@
     // a tile clicked opens the text of what it shows, as a cell does
     map.addEventListener("click", (e) => {
       const n = tileAt(e);
-      if (!n || n._tile.free) return;
+      if (!n || n._tile.free || !opens(n._tile.kind)) return;
       e.stopPropagation();
       tip.hidden = true;
       openCtxText(rid, n._tile.kind, n._tile.it);
@@ -605,12 +616,15 @@
         if (n.firstChild.textContent !== name) n.firstChild.textContent = name;
         roll(n.lastChild, fresh ? undefined : n.lastChild._at ?? n.lastChild._n, tl.tokens, v, quiet || enter);
         n.lastChild._n = tl.tokens;
-        // a gap of 3px between tiles: each 1.5px in from its rect
-        const pc = (a, b) => +((a / b) * 100).toFixed(3);
-        n.style.left = `calc(${pc(tl.x, W)}% + 1.5px)`;
-        n.style.top = `calc(${pc(tl.y, H)}% + 1.5px)`;
-        n.style.width = `max(0px, calc(${pc(tl.w, W)}% - 3px))`;
-        n.style.height = `max(0px, calc(${pc(tl.h, H)}% - 3px))`;
+        // a gap of 3px between tiles: each 1.5px in from its rect. In px,
+        // never calc(): WebKit keeps every transition between two calc()
+        // values for good, and a live session's tiles glide a few times a
+        // second (windy on Discord: the window's process grew by GBs)
+        const px = (v) => Math.max(0, v).toFixed(1) + "px";
+        n.style.left = px(tl.x + 1.5);
+        n.style.top = px(tl.y + 1.5);
+        n.style.width = px(tl.w - 3);
+        n.style.height = px(tl.h - 3);
         if (quiet || !n.animate || !(fresh || enter)) return;
         n.animate([{ opacity: 0, transform: "scale(.94)", filter: "blur(4px)" }, { opacity: 1, transform: "none", filter: "none" }],
           { duration: 380, easing: IOS_EASE, delay: enter ? 30 + Math.min(i, 16) * 20 : 0, fill: "backwards" });
@@ -628,7 +642,11 @@
     // out again for it, its tiles' labels shown where they fit
     const mapSizes = new ResizeObserver(() => {
       if (!map.isConnected) return;
-      if (map.dataset.size !== map.clientWidth + "x" + map.clientHeight) drawMap(false);
+      if (map.dataset.size === map.clientWidth + "x" + map.clientHeight) return;
+      // the tiles follow the map's new size at once, as they did in %
+      map.classList.add("sizing");
+      drawMap(false);
+      requestAnimationFrame(() => map.classList.remove("sizing"));
     });
     mapSizes.observe(map);
 
@@ -664,7 +682,7 @@
     grid.addEventListener("click", (e) => {
       if (!cur || e.target.parentElement !== grid) return;
       const c = cur.cells[[...grid.children].indexOf(e.target)];
-      if (!c) return;
+      if (!c || !opens(c.kind)) return;
       e.stopPropagation();
       const items = [...(cur.partOf.get(c.kind)?.items || [])].sort((a, b) => b.tokens - a.tokens);
       tip.hidden = true;
@@ -765,7 +783,8 @@
       }
       st.append(el("i"), words);
       st.title = t(live ? "The request is on its way: the prompt is estimated from what the agent sent"
-        : p.counted ? "As many tokens as the vendor counted; the parts are measured from the request and scaled to it"
+        : p.counted ? (partOfKind(p, "upstream") ? "As many tokens as the vendor counted; the parts are measured from the request, and what it counted beyond them is added upstream"
+          : "As many tokens as the vendor counted; the parts are measured from the request and scaled to it")
         : "Estimated from what the agent sent: the vendor didn't say how many tokens it read");
       head.append(title);
       if (opts.foldable) {
@@ -891,7 +910,7 @@
         const li = el("span", "ctx-leg");
         li.title = t(PART_NOTES[kind]);
         li.append(el("i", "dot k-" + kind), el("span", "n", partName(kind)), num("span", "v", part.tokens));
-        clickable(li, () => openCtxText(rid, kind));
+        if (opens(kind)) clickable(li, () => openCtxText(rid, kind));
         li.onpointerenter = () => focusOn(kind);
         li.onpointerleave = unfocus;
         legend.append(li);
@@ -921,7 +940,7 @@
       legend.append(look);
 
       // the contents' tabs, drawn again only when they change
-      const tabs = [["all", t("All")], ...PARTS.filter((k) => partOf.get(k)?.tokens > 0).map((k) => [k, partName(k)])];
+      const tabs = [["all", t("All")], ...PARTS.filter((k) => opens(k) && partOf.get(k)?.tokens > 0).map((k) => [k, partName(k)])];
       if (!tabs.some(([id]) => id === tab)) { tab = "all"; more = false; }
       const key = JSON.stringify([tabs, tab]);
       if (key !== chKey) {
@@ -932,13 +951,20 @@
       drawRows();
 
       // the foot: where it is, and the session's line
-      const foot = el("div", "ctx-foot");
+      // one of magpie's own requests says what it was for and links the
+      // setting that picks its model or turns it off (freefcw on X: a
+      // translation of the listings, and nothing said where it was set):
+      // ownFoot (usage's page.js) names it in the crumbs and gives the link
+      const cr = (opts.crumbs || [agentLabel(r.agent)]).filter(Boolean);
+      const own = globalThis.ownFoot?.(r, cr); // window is the context window here
+      const foot = el("div", "ctx-foot" + (own ? " own" : ""));
       const crumbs = el("code", "ctx-crumbs");
-      crumbs.textContent = (opts.crumbs || [agentLabel(r.agent)]).filter(Boolean).join(" › ");
+      crumbs.textContent = cr.join(" › ");
       const notes = [];
       if (p.held) notes.push(t("Earlier turns are held by the vendor"));
       if (p.turns) notes.push(count(p.turns, "1 turn", "{n} turns"));
       foot.append(crumbs, el("span", "grow"));
+      if (own?.link) foot.append(own.link);
       if (notes.length) foot.append(el("span", "ctx-note", notes.join(" · ")));
       let sp = null;
       if (opts.series && opts.series.length > 1) {
@@ -1014,7 +1040,7 @@
     "file-reader": ["Reads files", (v) => t("Files it read are {pct} of its prompts", { pct: pct(v) })],
     "memory-heavy": ["Memory-heavy", (v) => t("Instruction files and memory are {pct} of its prompts", { pct: pct(v) })],
     "fills-fast": ["Fills fast", (v) => t("A request adds {tokens} to the one before it, the median", { tokens: fmtK(v) })],
-    "near-full": ["Runs near full", (v) => t("A session reached {pct} of its window", { pct: pct(v) })],
+    "near-full": ["A session near full", (v) => t("A session reached {pct} of its model's window", { pct: pct(v) })],
     compacts: ["Compacts", (v) => t("Its context was compacted {n} times", { n: v })],
     steady: ["Steady", () => t("Fewer than 1% of its requests failed")],
     flaky: ["Flaky", (v) => t("{pct} of its requests failed", { pct: pct(v) })],
@@ -1053,6 +1079,8 @@
     const cl = a.clients || [];
     const meta = el("div", "ctx-who-sub", [...(cl.length ? [cl.slice(0, 3).join(", ") + (cl.length > 3 ? " +" + (cl.length - 3) : "")] : []), count(a.requests, "1 request", "{n} requests"), count(a.sessions, "1 session", "{n} sessions")].join(" · "));
     if (cl.length) who.title = t("Requests whose User-Agent names only an HTTP library or an SDK, not an agent: {clients}", { clients: cl.join(", ") });
+    // what magpie's own were, as the Usage page says it (ownWhy)
+    else if (ownAgentName(a.agent)) who.title = window.ownWhy?.() || "";
     const name = el("div", "ctx-who-box");
     name.append(who, meta);
     const [tone, word] = grade(a.score);
@@ -1458,6 +1486,8 @@
       verdict.after(el("span", "ctx-chip good ctx-tune-async", t("In the background at {value}", { value: fmtK(as.value) })));
       verdict.nextSibling.prepend(el("i"));
       btn(t("Undo background"), () => send("undo", "", "async_compact"));
+      // the Codex app's own experiment comes first in its threads (agent.CodexAsyncApp)
+      if (as.app) row.append(el("p", "ctx-tune-caveat ctx-tune-async-app", t("The Codex app can turn background compaction off again with an online experiment of its own; Codex CLI follows this setting.")));
     // after it, Undo for a share taken over from config.toml
     } else btn(t("Use {value} in the background", { value: fmtK(as.value) }), () => send("apply", as.percent, "async_compact"), " ctx-tune-async").dataset.tt = t("Codex compacts in the background past {pct} of the model's window, about {value} of {window}, while the turn goes on; {now} stays as the foreground limit, for when the background one isn't ready. A Codex feature still under development, 0.163 or later.", { pct: as.percent + "%", value: fmtK(as.value), window: fmtK(as.window), now: show(cur) }), aset.ours && btn(t("Undo background"), () => send("undo", "", "async_compact"));
     row.append(foot);

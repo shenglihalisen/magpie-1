@@ -32,10 +32,12 @@ var held struct {
 	fgen uint64
 	// roots is the providers' and the settings' files as last looked at
 	roots [2]rootStamp
-	// stamp is StampNow's files as a request holding the catalog last
-	// looked at them, at stampAt (stampNowFiles)
-	stamp   [3]rootStamp
-	stampAt time.Time
+	// stamp and stampEnv are StampNow's files and environment as a
+	// request holding the catalog last looked at them, at stampAt
+	// (stampNowFiles)
+	stamp    [3]rootStamp
+	stampEnv uint64
+	stampAt  time.Time
 }
 
 // rootStamp is a file's time and size, or that it wasn't there.
@@ -60,6 +62,7 @@ func stampOf(path string) rootStamp {
 func heldFreshLocked(look bool) {
 	if g := filememo.Gen(); g != held.fgen {
 		held.built, held.fgen = nil, g
+		heldSeq.Add(1)
 	}
 	if !look {
 		return
@@ -68,6 +71,7 @@ func heldFreshLocked(look bool) {
 		if st := stampOf(path); st != held.roots[i] {
 			held.roots[i] = st
 			held.built = nil
+			heldSeq.Add(1)
 			filememo.Look(path)
 		}
 	}
@@ -76,16 +80,7 @@ func heldFreshLocked(look bool) {
 var environSeed = maphash.MakeSeed()
 
 // environSum is a hash of this process's environment: the folders every
-// file and account is read from are named by it.
-func environSum() uint64 {
-	var h maphash.Hash
-	h.SetSeed(environSeed)
-	for _, kv := range os.Environ() {
-		h.WriteString(kv)
-		h.WriteByte(0)
-	}
-	return h.Sum64()
-}
+// file and account is read from are named by it (environ_*.go).
 
 type heldValue struct {
 	v  any
@@ -127,10 +122,12 @@ func Hold() (release func()) {
 		held.stampAt = time.Time{}
 	}
 	held.holds++
+	heldSeq.Add(1)
 	held.Unlock()
 	return sync.OnceFunc(func() {
 		held.Lock()
 		if held.holds--; held.holds == 0 {
+			heldSeq.Add(1)
 			// what is built stays for the next request within heldFor, as
 			// it stays for one that overlaps this one: one request after
 			// another, each built the catalog again from every provider's
@@ -159,6 +156,7 @@ func dropHeld() {
 	held.Lock()
 	held.gen++
 	held.built = nil
+	heldSeq.Add(1)
 	held.Unlock()
 }
 
@@ -181,7 +179,8 @@ func StampNow() Stamp {
 	held.Lock()
 	gen := held.gen
 	held.Unlock()
-	return Stamp{gen: gen, fgen: filememo.Gen(), env: environSum(), roots: stampNowFiles()}
+	roots, env := stampNowFiles()
+	return Stamp{gen: gen, fgen: filememo.Gen(), env: env, roots: roots}
 }
 
 // stampLooks counts StampNow's looks at its files, for a test.
@@ -193,27 +192,59 @@ var stampLooks atomic.Int64
 // provider, and its three stats a provider were most of what a
 // Providers page poll spent (~600 of them a poll with 200 providers).
 // Another process's write is seen by the next request, as Hold's look
-// sees it.
-func stampNowFiles() [3]rootStamp {
+// sees it. The environment's sum is taken with them: summing it copied
+// the whole environment each time, ~6 MB of what a minute of polls
+// allocated.
+func stampNowFiles() ([3]rootStamp, uint64) {
 	held.Lock()
-	roots, fresh := held.stamp, held.holds > 0 && !held.stampAt.IsZero() && time.Since(held.stampAt) < heldFor
+	roots, env, fresh := held.stamp, held.stampEnv, held.holds > 0 && !held.stampAt.IsZero() && time.Since(held.stampAt) < heldFor
 	held.Unlock()
 	if fresh {
-		return roots
+		return roots, env
 	}
 	stampLooks.Add(1)
+	env = environSum()
 	roots = [3]rootStamp{stampOf(Path()), stampOf(settings.Path()), stampOf(catalog.CachePath())}
 	held.Lock()
 	if held.holds > 0 {
-		held.stamp, held.stampAt = roots, time.Now()
+		held.stamp, held.stampEnv, held.stampAt = roots, env, time.Now()
 	}
 	held.Unlock()
-	return roots
+	return roots, env
 }
 
 // Held is what build gives, built once while a request holds it (Hold),
 // for what each row of a page looks up: shared by them, so read only.
 func Held[T any](key string, build func() T) T { return heldOf(key, build) }
+
+// heldKeys are the keys a provider's held reads go under, prefix+id made
+// once an id rather than on every look (~45 allocations a Providers
+// refresh). Emptied at its cap: an id no longer used isn't kept for good.
+var heldKeys struct {
+	sync.RWMutex
+	of map[[2]string]string
+}
+
+const heldKeysCap = 4096
+
+func heldKey(prefix, id string) string {
+	heldKeys.RLock()
+	s, ok := heldKeys.of[[2]string{prefix, id}]
+	heldKeys.RUnlock()
+	if ok {
+		return s
+	}
+	s = prefix + id
+	heldKeys.Lock()
+	if heldKeys.of == nil || len(heldKeys.of) >= heldKeysCap {
+		heldKeys.of = make(map[[2]string]string)
+	}
+	// keyed by s's own bytes, never the caller's id: what id was cut
+	// from isn't kept with it
+	heldKeys.of[[2]string{s[:len(prefix)], s[len(prefix):]}] = s
+	heldKeys.Unlock()
+	return s
+}
 
 // heldCall is a build in flight, for the callers that miss it together.
 type heldCall struct {
@@ -314,6 +345,66 @@ func heldOf[T any](key string, build func() T) T {
 	return v
 }
 
+// HeldAll is Held for many keys at once: build is given the indexes of
+// the keys not held, and gives their values in that order, so what
+// builds them can build them together (DetectedIn's looks, one goroutine
+// for every agent rather than one an agent). A key another caller is
+// building is waited on as Held waits on it, once build has returned.
+// The keys build is given aren't marked as being built: one asked for
+// meanwhile, by another caller or by build itself, is built by its
+// asker rather than waited on (an agent's look sees the same look out,
+// and waits on that). Outside a request every key is built, as Held
+// does.
+func HeldAll[T any](keys []string, build func(miss []int) []T) []T {
+	out := make([]T, len(keys))
+	held.Lock()
+	if held.holds == 0 {
+		held.Unlock()
+		all := make([]int, len(keys))
+		for i := range all {
+			all[i] = i
+		}
+		copy(out, build(all))
+		return out
+	}
+	heldFreshLocked(false)
+	var miss, other []int
+	for i, key := range keys {
+		if h, ok := held.built[key]; ok && time.Since(h.at) < heldFor {
+			out[i] = h.v.(T)
+		} else if heldFlight[key] != nil {
+			other = append(other, i)
+		} else {
+			miss = append(miss, i)
+		}
+	}
+	gen, fgen, env := held.gen, filememo.Gen(), held.env
+	held.Unlock()
+	if len(miss) > 0 {
+		vs := build(miss)
+		held.Lock()
+		keep := held.holds > 0 && held.gen == gen && filememo.Gen() == fgen && held.env == env
+		if keep && held.built == nil {
+			held.built = map[string]heldValue{}
+		}
+		now := time.Now()
+		for j, i := range miss {
+			out[i] = vs[j]
+			if keep {
+				held.built[keys[i]] = heldValue{vs[j], now}
+			}
+		}
+		if keep {
+			armStaleSweep()
+		}
+		held.Unlock()
+	}
+	for _, i := range other {
+		out[i] = heldOf(keys[i], func() T { return build([]int{i})[0] })
+	}
+	return out
+}
+
 // wait waits for the build to end, for d at most, and says whether it
 // ended. A waiter in a synctest bubble waits on a lock (inFlight), which is
 // never durably blocked: the bubble's clock stands still until the build
@@ -374,6 +465,12 @@ var kept struct {
 func keptOf[T any](key string, build func() T) T {
 	return keptFit(key, func(any) bool { return true }, build)
 }
+
+// Kept is keptOf for another package's list made from the catalog: kept
+// across requests while one holds the catalog, until the stamp moves or
+// keptFor goes by, and built afresh outside one. What it gives is shared,
+// only for reading.
+func Kept[T any](key string, build func() T) T { return keptOf(key, build) }
 
 // keptFit is keptOf, taking what is kept only where fits says it is
 // still the one wanted.
@@ -461,6 +558,7 @@ func sweepStale() {
 	for k, h := range held.built {
 		if left := heldFor - time.Since(h.at); left <= 0 {
 			delete(held.built, k)
+			heldSeq.Add(1)
 		} else {
 			soon(left)
 		}
@@ -555,11 +653,67 @@ func heldFrom[T any](key string, entries []Entry, build func([]Entry) T) T {
 	return v
 }
 
+func init() {
+	// While a request holds the catalog (e.g. POST /api/settings right after
+	// settings.Save writes settings.json), reuse the held settings' ModelSameAs
+	// instead of re-reading an unsettled settings.json on every catalog lookup.
+	catalog.UserSame = func(bare string) (string, bool) {
+		if s := heldSettingsRef(); s != nil {
+			return settings.SameAsBareIn(s.ModelSameAs, bare)
+		}
+		return settings.SameAsBare(bare)
+	}
+}
+
 // heldSettings is the settings, read once while a request holds the
 // catalog: a look at the agents asks them for every model of every agent.
-// Only for reading — what it gives is shared by the request's look-ups.
-func heldSettings() settings.Settings { return heldOf("settings", settings.Load) }
+// Only for reading — what it gives is shared by the request's look-ups,
+// and by everybody's outside one (settings.Ref).
+func heldSettings() *settings.Settings {
+	if s := heldSettingsRef(); s != nil {
+		return s
+	}
+	return settings.Ref()
+}
+
+// heldSettingsRef is the settings a request holds, as heldSettings gives
+// them, and nil outside one. They are read in place: a copy of their ~330
+// fields for each look was a sixth of the Providers page's CPU with 40
+// relays, a few thousand looks a poll. Read only.
+//
+// The one a request was last given is given again at once while nothing
+// it was taken under moved (heldSeq, filememo.Gen): a look went through
+// heldOf's lock, map and clock, ~18,000 times a Providers page poll with
+// 40 relays of 30 models (OwnModelID's and UserSame's for each model).
+func heldSettingsRef() *settings.Settings {
+	if c := heldRefLast.Load(); c != nil && c.seq == heldSeq.Load() && c.fgen == filememo.Gen() {
+		return c.s
+	}
+	seq, fgen := heldSeq.Load(), filememo.Gen()
+	if !holdingNow() {
+		return nil
+	}
+	s := heldOf("settings", settings.Ref)
+	if heldFor > 0 {
+		heldRefLast.Store(&heldRef{s, seq, fgen})
+	}
+	return s
+}
+
+// heldSeq moves on with each Hold, the last release and each drop of
+// what is held (a write, another process's, a value past heldFor): a
+// value taken while it stood still is the held one.
+var heldSeq atomic.Uint64
+
+// heldRef is the settings heldSettingsRef gave last and what it was
+// taken under.
+type heldRef struct {
+	s         *settings.Settings
+	seq, fgen uint64
+}
+
+var heldRefLast atomic.Pointer[heldRef]
 
 // HeldSettings is the settings as heldSettings reads them, for a look
 // outside the package made many times in one request.
-func HeldSettings() settings.Settings { return heldSettings() }
+func HeldSettings() *settings.Settings { return heldSettings() }

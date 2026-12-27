@@ -160,6 +160,7 @@
   <article>
     <p class="eyebrow" id="overview">ドキュメント · プラグイン</p>
     <h1>プラグインを書く</h1>
+    <div class="callout lead" id="own-repo"><b>プラグインは自分のリポジトリに置いたままで構いません。</b><a href="https://github.com/magpie-community/plugins">magpie-community/plugins</a> に送る必要はなく、そのリポジトリは外部からの新しいプラグインを受け付けていません。自分の GitHub リポジトリに置き、リポジトリに <code>magpie-plugin</code> トピックを付けてください。数分で magpie の<span class="ui">プラグイン</span>ページに、あなたの名前で表示されます。詳しくは<a href="#publish">公開と掲載</a>を。</div>
     <p class="lede">プラグインはサービスにサインインし、そのサービスへのリクエストを送ります。magpie はそれを、すべてのエージェントが使えるプロバイダに変えます。複数アカウント、フェイルオーバー、使用量表示なども備わります。magpie は <a href="https://opencode.ai/docs/plugins/">OpenCode のプロバイダプラグイン</a>を動かすので、OpenCode 向けに書いたプラグインはそのままここで動きます。プロバイダを登録する <a href="https://github.com/earendil-works/pi">pi</a> のパッケージも動きます（<a href="#pi">pi パッケージ</a>を参照）。このページでは、プラグイン作者に必要なこと、つまり magpie が呼び出すフック、その戻り値を magpie がどう扱うか、そしてプラグインのテスト・公開・掲載の方法を説明します。</p>
 
     <div class="callout"><b>ひとことで言うと。</b>プラグインは npm パッケージ、git リポジトリ、またはフォルダです。そのモジュールは OpenCode v1 プラグイン形式の async 関数をエクスポートします。magpie はすべてのプラグインをひとつの <a href="https://bun.sh">Bun</a> プロセス、つまり<em>プラグインホスト</em>に読み込みます。関数はフックを返します：
@@ -285,7 +286,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
         <ul>
           <li>コミュニティのパッケージ（<code>@magpie-community/*</code>）は、magpie の起動から少し後に自動で更新され、その後は 1 時間ごとに更新されます。</li>
           <li>各プラグインのページに<span class="ui">自動アップデート</span>のスイッチがあります。オフにするとコミュニティのパッケージは今のバージョンのままになり、オンにするとほかのパッケージ（や git リポジトリ）も同じように自動で更新されます。<code>magpie plugin autoupdate &lt;名前&gt; on|off|default</code> でも同じです。スイッチがオフでも、そのプラグインに移したサブスクリプションが必要とするバージョンまでは上げられます（それより先には上げません）。</li>
-          <li>そのほかのパッケージは、新しいバージョンがあると <span class="ui">プラグイン</span> にドットが表示され、サイドバーの <span class="ui">インストール済み</span> に「1 件のアップデート」と出ます。このときプラグインを開くとインストール済みが開き、新しいバージョンのあるプラグインが上部に <span class="ui">すべてアップデート</span> と並んで表示されます。ユーザーはクリックか <code>magpie plugin update</code> で更新します。</li>
+          <li>そのほかのパッケージは、新しいバージョンがあると <span class="ui">プラグイン</span> にドットが表示され、サイドバーの <span class="ui">インストール済み</span> に「1 件のアップデート」と出ます。このときプラグインを開くとインストール済みが開き、新しいバージョンのあるプラグインが上部に <span class="ui">すべてアップデート</span> と並んで表示されます。ユーザーはクリックか <code>magpie plugin update</code> で更新します。オフのプラグインはどちらの対象にもならず、もう一度オンにするまで今のバージョンのままです。</li>
           <li>バージョンを固定した指定（<code>name@1.2.3</code>）は、ユーザーが更新するまでそのバージョンのままです。<span class="ui">… にアップデート</span>、<span class="ui">すべてアップデート</span>、<code>magpie plugin update</code> は最新版をインストールし、固定を外します。</li>
           <li>git リポジトリには比べるバージョンがありません。ブランチやタグ（<code>#ref</code> がなければデフォルトブランチ）が Bun のインストールしたコミットと違うときだけ、アップデートが表示されます。GitHub のものは GitHub の API に、ほかのホストは <code>git ls-remote</code> で、最大 10 分に 1 回問い合わせ、1 時間ごとのチェックでも問い合わせます。コミットに固定した指定にはアップデートはありません。行にはインストールしたコミットが表示されます。</li>
         </ul></li>
@@ -321,7 +322,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
 <span class="c">// options: the entry's "options" in plugins.json, else undefined</span>
 <span class="c">// hooks:   { config?, auth?, provider?, "chat.headers"? }</span></pre>
     </div>
-    <p>複数の関数をエクスポートすれば、ひとつのプラグインで複数のプロバイダを返せます。それぞれのフックは独立しています。同じプロバイダに対して 2 つのプラグインが <code>auth</code> フックを持つ場合、OpenCode と同じく最後に読み込まれたものが勝ちます。</p>
+    <p>複数の関数をエクスポートすれば、ひとつのプラグインで複数のプロバイダを返せます。それぞれのフックは独立しています。同じプロバイダに対して 2 つのプラグインが <code>auth</code> フックを持つ場合、OpenCode と同じく最後に読み込まれたものが勝ちます。ただし、サードパーティのパッケージは後から追加されてもコミュニティプラグイン（<code>@magpie-community/</code>）からプロバイダを奪いません。</p>
     <h3>package.json の magpie 用フィールド</h3>
     <p>OpenCode は <code>magpie</code> オブジェクトを無視するので、OpenCode プラグインに追加しても安全です。</p>
     <div class="table-wrap"><table>
@@ -330,7 +331,8 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
       <tr><td><code>magpie.name</code></td><td>「インストール済み」の行に表示されるプラグインの名前。ページがタイトルを持たないときはサイドバーのタブ名にもなります。コミュニティのリストに載っていないプラグインだけに効きます（リストの名前が優先）。npm のパッケージ名は ASCII に限られるので、「华为云 HUAWEI」のような名前はここに書きます。1 行、最大 80 バイト。それ以外は無視されます。パッケージ自身の言葉として扱われ、レビュー済みとは表示されず、名前でプラグインを探すのにも使われません。<code>magpie-plugin</code> タグの付いたリポジトリでは、「発見 → 非公式 · GitHub」のカードでもリポジトリ名の代わりに表示されます。</td></tr>
       <tr><td><code>magpie.summary</code></td><td>「発見 → 非公式 · GitHub」のカードの説明文。言語ごとに <code>{ "en": "…", "zh": "…" }</code> と書きます。ウィンドウの言語で表示され（繁体字中国語は <code>zh</code>）、なければ英語、それもなければ GitHub の説明です。1 言語 1 行、最大 300 バイト。それ以外は無視されます。名前や説明がパッケージ自身のものであるカードには「パッケージ自身の言葉」と表示されます。誰も審査していません。</td></tr>
       <tr><td><code>magpie.maxConcurrency</code></td><td>各アカウントが同時に受けるリクエスト数。1 から 1000 の整数。ユーザーがプロバイダに設定した上限が優先されます。</td></tr>
-      <tr id="privacy-models"><td><code>magpie.privacyModels</code></td><td>ローカルのマスクモデル。設定 › プライバシーで AstrLink Guard や Privacy Filter と並んで選べます：<code>{ "command": "bin/detect", "args": ["--quiet"] }</code>。<code>command</code> は PATH 上のプログラム、絶対パス、またはパッケージ内のファイル（スラッシュを含むパス）。stdin と stdout で pf-serve のプロトコルを話し、プラグインのフォルダーから <code>args</code> と選んだモデルのパスを付けて起動されます。モデルはユーザーがプラグインのオプションに並べます：<code>{ "models": [{ "id": "v1", "name": "My detector", "path": "/abs/model", "revision": "r2", "minScore": 0.8 }] }</code>（id は a–z、0–9、<code>-</code>、<code>_</code>。パスは絶対パス。<code>revision</code> と <code>minScore</code> は省略可で、<code>minScore</code> は 0.5 以上 1 未満）。名前や minScore の変更はすぐ反映されます。パス、revision、起動するプログラムやバージョンを変えたり、モデルのファイルが変わったりすると、プログラムを止めて起動し直し、前のモデルが見つけたものは引き継ぎません。これだけのプラグインはプラグインホストを起動しません。</td></tr>
+      <tr id="local-folder"><td><code>magpie.providers.&lt;id&gt;.localFolder</code></td><td>magpie が動いているコンピューター上のフォルダーで作業するプロバイダ（そこでベンダーの CLI を実行するものなど）は <code>true</code> にします。そのプロバイダは、そのコンピューター上で magpie に直接接続しているエージェントにだけ答えます。別のコンピューターから来た、またはプロキシを経由したリクエストはルーティンググループの他のメンバーに回ります。他のメンバーがなければ、理由を伝えるエラーを返します。リクエストの内容だけで動くプロバイダでは書きません。</td></tr>
+      <tr id="privacy-models"><td><code>magpie.privacyModels</code></td><td>ローカルのマスクモデル。設定 › プライバシーと安全で AstrLink Guard や Privacy Filter と並んで選べます：<code>{ "command": "bin/detect", "args": ["--quiet"] }</code>。<code>command</code> は PATH 上のプログラム、絶対パス、またはパッケージ内のファイル（スラッシュを含むパス）。stdin と stdout で pf-serve のプロトコルを話し、プラグインのフォルダーから <code>args</code> と選んだモデルのパスを付けて起動されます。モデルはユーザーがプラグインのオプションに並べます：<code>{ "models": [{ "id": "v1", "name": "My detector", "path": "/abs/model", "revision": "r2", "minScore": 0.8 }] }</code>（id は a–z、0–9、<code>-</code>、<code>_</code>。パスは絶対パス。<code>revision</code> と <code>minScore</code> は省略可で、<code>minScore</code> は 0.5 以上 1 未満）。名前や minScore の変更はすぐ反映されます。パス、revision、起動するプログラムやバージョンを変えたり、モデルのファイルが変わったりすると、プログラムを止めて起動し直し、前のモデルが見つけたものは引き継ぎません。これだけのプラグインはプラグインホストを起動しません。</td></tr>
     </table></div>
     <p>同じフィールドは <code>auth</code> フックにも設定でき（<code>auth.icon</code>、<code>auth.maxConcurrency</code>）、そちらが <code>package.json</code> より優先されます。複数のプロバイダにサインインするプラグインは、プロバイダごとに <code>auth.icon</code> を設定し、<code>magpie.icon</code> をプラグイン自身のものにできます。</p>
 
@@ -369,9 +371,21 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
     <p>プラグインが Anthropic や OpenAI 自身の API（ホスト型のウェブ検索ツールを自分で実行する）の前に立つ場合は、<code>config</code> フックでプロバイダに <code>searches: true</code> を設定します。するとクライアントのウェブ検索（Claude Code の WebSearch、Codex の <code>web_search</code>）は、そのプロバイダの Anthropic または Responses のモデルでは送られたまま <code>fetch</code> に届き、magpie 自身の検索を通りません。Chat のモデルは変わりません。magpie が他のモデルのために自動でこれを使って検索することはありませんが、設定で検索モデルとして指定できます。</p>
     <p>一部のモデルだけがウェブ検索ツールを実行する場合は、そのモデルに印を付けます。<code>config</code> フックか <code>models</code> フックのリストで、モデルに <code>searchTool: true</code> を設定します。印の付いたモデルへのクライアントのウェブ検索は、そのモデルの Anthropic または Responses の API（<code>npm</code> か <code>also</code>）で送られたまま <code>fetch</code> に届きます。他のモデルと Chat は magpie の検索のままです。magpie は印の付いたモデルで他のモデルのために検索することもあります。</p>
 
+        <h3 id="passthrough">エージェントのリクエストをそのまま求める上流</h3>
+    <p>プラグインの転送先が、エージェントの送る内容（Claude Code のヘッダー、<code>?beta=true</code>、ボディのバイト列そのもの）を確かめるサービスなら、<code>config</code> フックでプロバイダに <code>passthrough: true</code> を設定します。</p>
+      <pre>cfg.provider[<span class="s">"acme"</span>] = { ...cfg.provider[<span class="s">"acme"</span>], passthrough: <span class="k">true</span> }</pre>
+    <p>するとエージェント自身の API でそのプロバイダに送られるリクエスト（Claude Code の Messages をあなたの Anthropic モデルへ、Codex の Responses をあなたの Responses モデルへ）は、エージェントが送ったまま <code>fetch</code> に届きます。</p>
+    <ul>
+      <li>ボディは元のバイト列のままで、<code>model</code> だけがあなたのモデル名に変わります。キーの並べ替えも、追加も削除もありません。</li>
+      <li>エージェントのクエリは <code>?beta=true</code> も含めてそのままです。</li>
+      <li>エージェントのヘッダー（<code>User-Agent</code>、<code>anthropic-beta</code>、<code>x-app</code>、<code>x-stainless-*</code> など）も届きます。ただし magpie へのキー、Cookie、<code>X-Forwarded-*</code> は送りません。</li>
+      <li><a href="#caller">誰が頼んだかを示すヘッダー</a>はこれまでどおりです。</li>
+    </ul>
+    <p>応答は <code>fetch</code> が返したままエージェントに戻り、magpie は使用量を読むだけです。magpie が変えざるを得ないリクエストはいつもどおり送られます。マスキングで変わったもの、gateway フックやミドルウェアが変えたもの、エージェントと別の API のもの、そして Gemini のものです。</p>
+
         <h3 id="decide">判定 API（System One）</h3>
     <p>プラグインは自分のプロバイダ向けに TypeSafe の System One API を提供でき、そのモデルを<a href="/docs/ja/intent">ルーティンググループの分類器</a>にできます。<code>config</code> フックでプロバイダに <code>decide: true</code> を、会話ではなく質問に答えるモデルごとに <code>decides: true</code> を設定します（<code>config</code> フックでも <code>models</code> フックのリストでも構いません）。すると magpie は各質問を <code>POST {baseURL}/systemone</code> としてローダーの <code>fetch</code> に送ります。アカウントのサインイン情報は他のリクエストと同じく付きます。本文は <code>{"model", "questions", "state"}</code>、返答は <code>{"model", "answers": {"&lt;質問&gt;": {"choice", "score", "confidence"}}}</code> です。</p>
-    <p><code>decides</code> を付けたモデルと <code>jev-*</code> という名前のモデルは分類器として提示され、エージェントには見せません。それらへのチャットリクエストは拒否されます。プロバイダに <code>decide: true</code> がなければ <code>decides</code> は無視され、どのモデルも普通にチャットに使えます。</p>
+    <p><code>decides</code> を付けたモデルと <code>jev-*</code> という名前のモデルは分類器として提示され、エージェントには見せません。それらへのチャットリクエストは拒否されます。プロバイダに <code>decide: true</code> がなければ <code>decides</code> は無視され、どのモデルも普通にチャットに使えます。<code>/v1/systemone</code> と <code>/v1/decisions</code> は <code>decides</code> を付けたモデルに、<code>decide: true</code> がないと伝える 400 を返します。決定モデルはテキストを出さないと書いても（<code>output: {text: false}</code>）、<code>decide</code> があれば決定モデルのままです。</p>
 
     <h3 id="apis">モデルが話す API</h3>
     <p>モデルまたはプロバイダの <code>npm</code> で指定した AI SDK パッケージが API を決めます。それによって、あなたの <code>fetch</code> が受け取るリクエストの形が決まります。エージェントが何を送ってきても、magpie のゲートウェイがすでに変換済みです：</p>
@@ -435,10 +449,11 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
       <li>例外を投げる；</li>
       <li><code>list[Symbol.for("magpie.fellBack")] = true</code> を付けた独自の一覧を返す。</li>
     </ul>
+    <p>エディターはアカウントのモデルの下に理由を表示します：投げたエラーのメッセージ、または目印の隣に置いた <code>list[Symbol.for("magpie.fellBackWhy")]</code>（ユーザーが対処できる一文、たとえば <code>"agy isn't signed in, so it can't list this account's models. Sign in again."</code>）。どちらもなければ、最後の fetch の結果か、プラグインがベンダーの一覧を取得できなかったことを表示します。目印は引き続き <code>true</code> にしてください：古い magpie は目印だけを読みます。</p>
     <p>失敗の原因がサインインなら、<code>signIn: "expired"</code> を付けたエラーを投げてください。するとアカウントは再サインインが必要と記録されます（<a href="#signin-state">サインイン状態</a>を参照）。</p>
 
     <h2 id="signin"><a class="anchor" href="#signin">サインイン</a></h2>
-    <p><code>auth</code> フックは <code>{ provider, methods, loader, usage?, refresh?, refreshLead?, checkin?, action?, icon?, maxConcurrency? }</code> です。各メソッドはユーザーが選べるサインイン方法です。アプリではメソッドがボタンになり、ターミナルでは <code>magpie plugin login &lt;id&gt; [&lt;method&gt;]</code> がどれを使うか尋ねます。</p>
+    <p><code>auth</code> フックは <code>{ provider, methods, loader, usage?, refresh?, refreshLead?, checkin?, action?, icon?, keysUrl?, maxConcurrency? }</code> です。各メソッドはユーザーが選べるサインイン方法です。アプリではメソッドがボタンになり、ターミナルでは <code>magpie plugin login &lt;id&gt; [&lt;method&gt;]</code> がどれを使うか尋ねます。</p>
     <h3>API キー</h3>
     <div class="code">
       <span class="lang">api メソッド</span>
@@ -447,6 +462,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
     <ul>
       <li><code>label</code> はキー入力欄の見出しです。「API key」とだけ書いたラベルは「Acme API key」と表示されます。</li>
       <li><code>placeholder</code> は magpie 独自のフィールドで、入力欄の中のヒントです。</li>
+      <li><code>auth.keysUrl</code>（magpie 独自のフィールド。<code>config</code> フックのプロバイダの <code>keysUrl</code> でも可）は、ベンダーの API キーを作成するページの http または https URL です。キーの入力欄の横に「キーを取得 ↗」として表示されます。開く前に magpie が確認し、URL の実際の行き先のホストと URL 全体をユーザーに示します。ユーザー名を含む URL（<code>https://vendor.com@elsewhere.net</code>）やその他のスキームは表示されません。</li>
       <li><code>authorize</code> 関数がなければ、キーはそのまま <code>{type: "api", key, metadata?}</code> として保存されます。<code>prompts</code> への回答は <code>metadata</code> に入ります。</li>
       <li><code>authorize(inputs)</code> があれば、プラグイン自身がキーを検証または交換します。戻り値は <code>{type: "success", key, metadata?}</code> または <code>{type: "failed", error?}</code> です。</li>
     </ul>
@@ -505,7 +521,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
           <li><code>client.auth.set({ path: { id: "acme" }, body })</code> はそのアカウントに保存します。</li>
         </ul>
         ですから、アカウントごとの状態は渡された auth に紐づけて保持し、プロバイダをキーにしたモジュール変数には置かないでください。</li>
-      <li><b>リフレッシュ。</b><code>auth.refresh</code> を提供すれば、magpie がトークンを更新します（<a href="#renew">サインインの更新</a>を参照）。そうでなければ、トークンが切れたときに <code>fetch</code> の中でリフレッシュし、<code>client.auth.set</code> でオブジェクト全体を保存してください。渡したものが保存内容を置き換え、マージはされません。</li>
+      <li><b>リフレッシュ。</b><code>auth.refresh</code> を提供すれば、magpie がトークンを更新します（<a href="#renew">サインインの更新</a>を参照）。そうでなければ、トークンが切れたときに <code>fetch</code> の中でリフレッシュし、<code>client.auth.set</code> でオブジェクト全体を保存してください。渡したものが保存内容を置き換え、マージはされません。リフレッシュトークンが一度しか使えないベンダーでは、この更新を <code>client.auth.lock</code> の中で行ってください（<a href="#input">プラグインに渡されるもの</a>を参照）。magpie はプラグインのホストを同時に二つ動かすことがあり、両方が同じトークンを使うとアカウントはサインアウトされます。</li>
     </ul>
     <h3 id="renew">サインインの更新</h3>
     <p>magpie 0.1.684 以降、プラグインは magpie 独自のフック <code>auth.refresh</code> でトークンの更新を magpie に任せられます（OpenCode はこれを無視します）：</p>
@@ -578,7 +594,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
       <span class="lang">input.caller</span>
       <pre>{ agent: <span class="s">"claude"</span>, name: <span class="s">"Claude Code"</span>, via: [<span class="s">"MacBook-Pro"</span>] }</pre>
     </div>
-    <p><code>fetch</code> は同じ内容を <code>init.headers</code> の <code>x-magpie-caller-agent</code>、<code>x-magpie-caller-name</code>、<code>x-magpie-caller-via</code>（カンマ区切り）で受け取ります。どの値もパーセントエンコードされています（<code>decodeURIComponent</code> で戻せます）。magpie はプラグインが送るリクエストからこれらのヘッダーを外すので、ベンダーには届かず、誰がリクエストしてもベンダーが受け取るリクエストは同じです。</p>
+    <p><code>fetch</code> は同じ内容を <code>init.headers</code> の <code>x-magpie-caller-agent</code>、<code>x-magpie-caller-name</code>、<code>x-magpie-caller-via</code>（カンマ区切り）で受け取ります。どの値もパーセントエンコードされています（<code>decodeURIComponent</code> で戻せます）。エージェントがこのコンピューター上で magpie に直接接続していないときは <code>x-magpie-caller-elsewhere: 1</code> も付きます。その場合、プラグインがここで読むフォルダーやシステムはエージェントのものではありません。<code>x-magpie-caller-api</code> はエージェント自身が使う API（<code>chat</code>、<code>responses</code>、<code>anthropic</code>、<code>gemini</code>）です。プラグインが受け取る Chat リクエストは、magpie が別の API から変換したものかもしれません。ベンダーが返答を途中で切ったときは、これが <code>chat</code> でなければエラーを返してください。Claude Code と Codex はエラーを受け取ると自分で再試行します。magpie はプラグインが送るリクエストからこれらのヘッダーを外すので、ベンダーには届かず、誰がリクエストしてもベンダーが受け取るリクエストは同じです。</p>
 
     <h3 id="pin"><a class="anchor" href="#pin">id で一つのアカウントを指定する</a></h3>
     <p>アカウントや API キーが使えるか試すには、まず一覧を取り、そのうち一つに固定したリクエストを送ります。<code>GET /v1/magpie/accounts</code> は、ベンダーが枠を返すかどうかに関係なく、すべてのプロバイダのすべてのアカウントと API キーを返します。プロバイダ、<code>id</code>（キーの id はフィンガープリントで、キーそのものではありません）、<code>kind</code>（<code>account</code> または <code>key</code>）、<code>label</code>、<code>on</code>、<code>pin</code> です。キーやトークンは含まれません。<code>?provider=&lt;id&gt;</code> で一つのプロバイダに絞れます。<code>pin</code> を <code>X-Magpie-Account</code> に入れて送ると、そのアカウントだけが試されます。ルーティングもフェイルオーバーもせず、失敗はベンダーの返したとおりに返ります。オフにしたアカウントやキー（<code>on: false</code>）も指定でき、オンにする前に試せます。送られるのはそのリクエストだけで、ルーティングは引き続き使わず、失敗しても休ませません。モデル、アカウント、上限が決められたゲートウェイキーでオフのものを指定すると 403 になります。</p>
@@ -633,6 +649,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
     used: 37,                   <span class="c">// percent; past 100 when overspent</span>
     resetsAt: <span class="s">"2026-10-03T18:00:00Z"</span>, <span class="c">// or resetSecs: 3600</span>
     span: 18000,                <span class="c">// seconds the window runs</span>
+    startsAt: <span class="s">"2026-10-03T13:00:00Z"</span>, <span class="c">// when the window began, if the vendor says; its meter marks the time gone by from it</span>
     display: <span class="s">"370 / 1000 credits"</span>,
     amount: 370, limit: 1000, unit: <span class="s">"credits"</span>, <span class="c">// its own count, when it counts amounts</span>
     model: <span class="s">"opus"</span>,              <span class="c">// counts only models whose ids hold this word</span>
@@ -641,7 +658,10 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
     aside: false,               <span class="c">// true: using it up doesn't stop the account</span>
     runsOutAt: <span class="s">"2026-10-05T00:00:00Z"</span>, runsOut: 120, <span class="c">// when the soonest credits left are lost, and how many</span>
     outlasts: 80,               <span class="c">// how much of what is left, in unit, outlasts the reset (extra credits in a total that renews with the plan's)</span>
+    free: false,                <span class="c">// true: what is left was given for nothing (check-in or monthly free credits); a group spending free quota first counts the account free</span>
     balance: 6291,              <span class="c">// a prepaid wallet: what is left, in unit; no used or limit</span>
+    balanceText: <span class="s">"6,291"</span>,        <span class="c">// with balance: the words shown in place of “6,291 points left”</span>
+    marker: 28.2,               <span class="c">// メーター上に線を引く使用率（0–100）：ベンダーが示す枠内の位置</span>
   }],
   resets: { count: 2, until: <span class="s">"…"</span>, byWindow: false, fiveHour: 1, weekly: 1 }, <span class="c">// resets the account may spend</span>
   signIn: <span class="s">"kept"</span>,               <span class="c">// as X-Magpie-Sign-In</span>
@@ -650,6 +670,8 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
     </div>
     <p>時刻は ISO 文字列か、秒またはミリ秒のエポック数値です。<code>signIn</code> がない場合、再サインインを求める <code>error</code> はアカウントに記録を付け、問題なく読み取れれば記録は消えます。</p>
     <p>ベンダーが <code>used</code> を示さないときは省略し、「不明」の意味で 0 を送らないでください。<code>used</code> を省略して <code>amount</code> と <code>limit</code> を送ると、使用率はそこから計算されます（1000 のうち 370 なら 37）。数値もない場合、ウィンドウは <code>display</code> の表示だけになり、ルーティングは読みません。すべてのウィンドウが何も示さないアカウントは、残りが最も多いものではなく、まだ読み取っていないものとして扱われます。<code>aside: true</code> のウィンドウは、使用率と数値とともにアカウントのカードと <code>GET /v1/magpie/quotas</code> に表示されますが、ルーティングは読みません。<code>amount</code> や <code>limit</code> が何であっても、使い切ってもアカウントは止まらず、ほかのアカウントとの比較で不利にもなりません。アカウントが実際に止まるウィンドウには <code>aside</code> を付けないでください。</p>
+    <p><code>balance</code> のあるウィンドウはプリペイドの残高です。magpie は「残り 6,291 ポイント」と表示し、ルーティングはその数値で決まります。残りの多いアカウントが先に使われ、0 のものは使い切りとして扱われます。ウィンドウ名がすでに残りを示している場合（「积分」など）は、表示したい形の数値を <code>balanceText</code> で一緒に送ってください（「6,291」）。magpie は自分の表記の代わりにそれを表示し、ルーティングは引き続き <code>balance</code> で決まります。このために数値を <code>display</code> だけに入れないでください。<code>used</code>、数値、<code>balance</code> のどれもないウィンドウは文字だけになり、ルーティングは読みません。</p>
+    <p>ウィンドウは <code>marker</code>（0〜100 の使用率）を送れます。メーターのその位置に細い線が引かれ、経過時間の目盛りとは別に表示されます。プランの超過前に付与されるクレジットなど、ベンダーが枠内で示す位置に使います。表示だけで、ルーティングは読みません。比率のないウィンドウ（<code>display</code> だけ）が送った場合は、空のメーターにその線が引かれます。</p>
 
     <h2 id="checkin"><a class="anchor" href="#checkin">チェックイン</a></h2>
     <p>毎日のチェックインでクレジットをくれるベンダーなら、プラグインが <code>auth.checkin</code> で押せます。magpie 独自の hook です（OpenCode は無視します）。ユーザーがそのプロバイダーのチェックインをオンにしている間、magpie はサインイン済みの各アカウントについて北京時間の 1 日に 1 回呼び、結果をアカウントの使用量カードと設定に表示します。</p>
@@ -672,10 +694,11 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
       <tr><td><code>done</code></td><td>今日はチェックイン済み。受け取るものがなく 2xx を返すベンダーは <code>failed</code> ではなく <code>done</code> です。</td></tr>
       <tr><td><code>ineligible</code></td><td>このアカウントは参加できない。</td></tr>
       <tr><td><code>inactive</code></td><td>チェックインが実施されていない。</td></tr>
-      <tr><td><code>captcha</code></td><td>ベンダーが CAPTCHA を求めている。解かないでください：ユーザーがベンダー自身のアプリでチェックインします。</td></tr>
+      <tr><td><code>captcha</code></td><td>ベンダーが CAPTCHA を求めている。解かないでください：ユーザーが自分で答えます。どこで答えるか（アプリやページ、期限）を <code>message</code> に書くと、magpie は「公式アプリでチェックインしてください」の代わりにそれを表示します。</td></tr>
+      <tr><td><code>action_required</code></td><td>受け取れるものがあるが、ベンダーのページでユーザーにしか完了できない（支払いアカウントを選んで規約に同意するなど）。ユーザーの代わりに行わないでください。何をどこで行うかを <code>message</code> に書くと、magpie は「ユーザーの操作が必要です」とともに表示し、チェックイン済みとも失敗とも数えず、ユーザーが<em>今すぐチェックイン</em>を押したときにもう一度問い合わせます。<code>magpie?.checkinActionRequired</code> が <code>true</code> のときだけ返してください。古い magpie はこれを <code>failed</code> として扱うので、その場合は同じ <code>message</code> で <code>inactive</code> を返します。</td></tr>
       <tr><td><code>failed</code></td><td>うまくいかなかった。magpie はその日のうちにもう一度試します。</td></tr>
     </table></div>
-    <p><code>streak</code> は連続日数、<code>message</code> はそのまま表示されます。例外を投げた hook や、上の表にない outcome を返したものは <code>failed</code> です。アカウントのスコープで実行されるので、<code>client.auth.set</code> で更新したトークンはそのアカウントに保存されます。</p>
+    <p><code>streak</code> は連続日数、<code>message</code> はプレーンテキストとして 300 文字までそのまま表示されます。例外を投げた hook や、上の表にない outcome を返したものは <code>failed</code> です。アカウントのスコープで実行されるので、<code>client.auth.set</code> で更新したトークンはそのアカウントに保存されます。</p>
 
     <h2 id="card-actions"><a class="anchor" href="#card-actions">カードのアクション</a></h2>
     <p>アカウントの使用量カードには、プラグイン独自のボタンを付けられます。たとえばベンダーの貯めたリセットを 1 回使う、ベンダーのチャージページを開く、などです。<code>auth.usage</code> が <code>actions</code> でそれを示し、magpie 独自の hook である <code>auth.action</code>（OpenCode は無視します）が、ユーザーのクリックでひとつを実行します。magpie はそれを自分のカードのボタンと同じ場所に表示します：使用量ページ、メニューバーのパネル、ターミナルの使用量ページ（<kbd>a</kbd>）、そして <code>magpie quota action &lt;provider&gt;[/&lt;account&gt;] [&lt;id&gt;]</code>。アクションはユーザーのクリックでだけ実行され、タイマーや使用量の読み取り、リクエストで実行されることはありません。</p>
@@ -707,10 +730,12 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
     <div class="table-wrap"><table>
       <tr><th>フィールド</th><th>意味</th></tr>
       <tr><td><code>id</code></td><td><code>auth.action</code> に渡される値：英小文字、数字、<code>_</code>、<code>-</code> で 40 文字まで。</td></tr>
-      <tr><td><code>label</code></td><td>ボタンの文字。どの言語でも書かれたまま表示されます。40 文字まで。</td></tr>
+      <tr><td><code>label</code></td><td>ボタンの文字。書かれたまま表示されます。40 文字まで。<code>labels</code> にない言語ではこれが表示されます。</td></tr>
+      <tr><td><code>labels</code></td><td>省略可：ほかの言語でのボタンの文字。アプリの言語コード（<code>zh</code>、<code>zh-TW</code>、<code>ja</code>、<code>de</code>）ごとに 40 文字まで。<code>zh-TW</code> のウィンドウで <code>zh-TW</code> がなければ <code>zh</code> を使います。</td></tr>
       <tr><td><code>confirm</code></td><td>何かを消費するアクションのために、実行前に magpie が自分のシートで尋ねる質問。300 文字まで。省くとクリックですぐ実行されます。</td></tr>
+      <tr><td><code>confirms</code></td><td>省略可：ほかの言語での <code>confirm</code>。<code>labels</code> と同じです。</td></tr>
     </table></div>
-    <p><code>auth.action(getAuth, provider, { id, signal })</code> は <code>usage</code> と同じくアカウントのスコープで実行され、<code>{ message?, url? }</code> を返します。magpie は <code>message</code>（300 文字まで）を表示し、なければ「完了」と表示します。<code>https://</code> の <code>url</code> はクリックのあとユーザーのブラウザーで開かれ、それ以外は捨てられます。throw した hook は失敗で、そのメッセージが表示されます。そのあとカードを読み直すので、変わったことは <code>usage</code> が伝えます。</p>
+    <p><code>auth.action(getAuth, provider, { id, signal })</code> は <code>usage</code> と同じくアカウントのスコープで実行され、<code>{ message?, messages?, url? }</code> を返します。magpie は <code>messages</code> にウィンドウの言語の文字があればそれを（選び方は <code>labels</code> と同じ）、なければ <code>message</code>（300 文字まで）を表示し、どちらもなければ「完了」と表示します。<code>https://</code> の <code>url</code> はクリックのあとユーザーのブラウザーで開かれ、それ以外は捨てられます。throw した hook は失敗で、そのメッセージが表示されます。そのあとカードを読み直すので、変わったことは <code>usage</code> が伝えます。</p>
     <p>magpie は正しい <code>id</code> と <code>label</code> を持つ最初の 4 つを残し、重複した <code>id</code> は捨てます。プラグインに <code>auth.action</code> があるときだけ残し、アカウントの直近の読み取りが示した <code>id</code> だけを実行します。別のコンピューターの magpie から読んだカードや、直近の読み取りが失敗して前の読み取りを使っているカードには表示されません。magpie は支払いを扱いません。チャージはベンダー自身のページで、<code>url</code> で開きます。</p>
     <p>v0.1.5169 より古い magpie はアクションを表示せず、<code>auth.action</code> も呼びません。アクションを示す前に、プラグインの入力の <code>magpie?.cardActions</code> を確かめてください。<code>true</code> でなければ <code>actions</code> を省きます。カードは <code>resets</code> をそのまま表示し、<code>magpie</code> 入力のない OpenCode も今まで通りプラグインを動かします。</p>
 
@@ -753,6 +778,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
     <div class="table-wrap"><table>
       <tr><th>フィールド</th><th>magpie では</th></tr>
       <tr><td><code>client.auth.set</code> / <code>.remove</code></td><td>スコープ内のアカウントのサインインを保存または削除します。</td></tr>
+      <tr><td><code>client.auth.lock({ path: { id } }, fn)</code></td><td>アカウントの更新ロックを持ったまま <code>fn(stored)</code> を実行し、その結果を返します。magpie 自身の更新とほかの magpie プロセスも同じロックを使います。<code>stored</code> は今保存されているサインインです。そのリフレッシュトークンがこれから使うものと違えば、ほかのプロセスがすでに更新したので、それを使ってください。保存は <code>fn</code> の中で行います。ほかのプロセスがまだそのアカウントを更新しているか、サインインを読めないときは、<code>fn</code> を実行せずにエラーになります。そのときは更新せず、手元のアクセストークンを使い続けてください。古い magpie は <code>fn</code> を実行せずに <code>{ data: undefined }</code> を返すので、実行されたかを確かめてください。</td></tr>
       <tr><td><code>client.app.log</code></td><td>magpie のログに <code>plugin [level]: [service] message</code> として書き込みます。</td></tr>
       <tr><td><code>client.tui.showToast</code></td><td>magpie のログに書き込まれます。</td></tr>
       <tr><td><code>client.config.get</code></td><td>すべてのプラグインの <code>config</code> フックを経た後の設定。</td></tr>
@@ -763,6 +789,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
       <tr><td><code>serverUrl</code></td><td>プレースホルダーです。背後に OpenCode サーバーはありません。</td></tr>
       <tr><td><code>magpie.option</code>、<code>.options</code>、<code>.load</code>、<code>.tag</code></td><td>magpie 独自：ユーザーが設定したプラグインのオプションと、<a href="#load">モデルの負荷と tag</a>。</td></tr>
       <tr><td><code>magpie.cardActions</code></td><td>magpie がカードの<a href="#card-actions">アクション</a>を表示するとき <code>true</code>。</td></tr>
+      <tr><td><code>magpie.checkinActionRequired</code></td><td>magpie が <a href="#checkin">チェックイン</a>の結果 <code>action_required</code> を受け付けるとき <code>true</code>。</td></tr>
     </table></div>
     <p>magpie が呼び出すフックは <code>config</code>、<code>auth</code>（そのメソッド、<code>loader</code>、<code>usage</code>、<code>refresh</code>、<code>checkin</code>、<code>action</code>）、<code>provider.models</code>、<code>chat.headers</code> です。プラグインのほかのフック（<code>tool</code>、<code>event</code>、<code>chat.params</code>、…）は呼び出されません。ツールはエージェント自身が実行します。</p>
 
@@ -771,7 +798,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
       <li>エージェントはプラグインのモデルを <code>&lt;id&gt;/&lt;model&gt;</code> と呼びます。id はプラグインの <code>auth.provider</code> です。</li>
       <li>その id が magpie ですでに使われている場合（組み込みサブスクリプション、プリセット（<code>google</code>、<code>openai</code>、<code>anthropic</code>、…）、<code>magpie</code> 自身）、プラグインのプロバイダは <code>&lt;id&gt;-plugin</code> という名前になります。自分だけの id を選んでください。</li>
       <li>例外は、magpie の非推奨の組み込みサブスクリプション向けのコミュニティプラグインです。これらは組み込みの id（<code>cursor</code>、<code>zed</code>、…）を使い、ユーザーがプラグインに移行するとそれを引き継ぐので、エージェントは変更なしで動き続けます。</li>
-      <li>インストール済みの 2 つのプラグインが同じ id にサインインする場合（公開プラグインと自分のコピーなど）、提供するのは 1 つだけです。選んだ方、選んでいなければ後から追加した方です。どちらも <span class="ui">プラグイン → インストール済み</span> に残り、各行にどちらが提供しているかが表示されます。もう一方の行の <span class="ui">… に使う</span>、または <code>magpie plugin use &lt;名前&gt; &lt;id&gt;</code> で切り替えられます。</li>
+      <li>インストール済みの 2 つのプラグインが同じ id にサインインする場合（公開プラグインと自分のコピーなど）、提供するのは 1 つだけです。選んだ方、選んでいなければ後から追加した方です。ただし、コミュニティプラグインの後に追加したサードパーティのパッケージは、その id を奪いません。どちらも <span class="ui">プラグイン → インストール済み</span> に残り、各行にどちらが提供しているかが表示されます。もう一方の行の <span class="ui">… に使う</span>、または <code>magpie plugin use &lt;名前&gt; &lt;id&gt;</code> で切り替えられます。</li>
     </ul>
 
     <h2 id="test"><a class="anchor" href="#test">テスト</a></h2>
@@ -803,21 +830,22 @@ m plugin logout acme</pre>
     <h2 id="publish"><a class="anchor" href="#publish">公開と掲載</a></h2>
     <ul>
       <li><b>npm。</b>パッケージを通常どおり公開します。ユーザーは名前（<code>magpie plugin add opencode-acme-auth</code>）、バージョン（<code>…@0.2.0</code>）、git、フォルダから追加できます。</li>
-      <li><b>リンク。</b><code>magpie://plugin?name=opencode-acme-auth</code>（scope 付きの名前はエンコードしてもしなくても構いません：<code>?name=@acme/opencode-auth</code>）は magpie の<span class="ui">プラグイン</span>をそのパッケージの詳細で開きます。README、公開者、<span class="ui">インストール</span>があり、押すのは読む人です。リンク自体は何もインストールしません。受け付けるのは npm パッケージ名だけで、バージョン、パス、git、URL は受け付けません。一覧にないパッケージには、magpie の誰もレビューしていないと表示されます。</li>
+      <li><b>リンク。</b><code>https://usemagpie.ai/p/opencode-acme-auth</code>、<code>https://usemagpie.ai/p/@acme/opencode-auth</code>、<code>https://usemagpie.ai/p/github/owner/repo</code>（プラグイン詳細の<span class="ui">共有</span>からコピー可能）、または直接 <code>magpie://plugin?name=…</code> をブラウザで開くと、magpie の<span class="ui">プラグイン</span>がそのプラグインの詳細ダイアログで自動的に開きます。README、公開者、<span class="ui">インストール</span>があり、押すのは読む人です。リンク自体は何もインストールしません。受け付けるのは npm パッケージ名か <code>github:owner/repo</code> だけで、バージョン、ref、パス、他の git ホストや URL は受け付けません。一覧にないプラグインには、magpie はレビューを行わないと表示されます。</li>
       <li><b>検索。</b><span class="ui">プラグイン</span> の検索は npm に <code>&lt;query&gt; opencode</code> を問い合わせます。名前かキーワードに <code>opencode</code> と、<code>auth</code>、<code>plugin</code>、<code>provider</code> のいずれかを含むパッケージが表示されます。<code>["opencode", "opencode-plugin", "&lt;vendor&gt;"]</code> のようなキーワードで条件を満たせます。あわせて <code>keywords:pi-package &lt;query&gt;</code> も問い合わせ、名前かキーワードに <code>auth</code> か <code>provider</code> を含む pi パッケージを表示します。</li>
       <li><b>README。</b>magpie のプラグインページには npm の README が表示されます。何にサインインするのか、どうやって、サインイン情報をどこに保存するのか、どのモデルがあるのかを書いてください。</li>
-      <li><b>一覧。</b><span class="ui">プラグイン</span> は、コミュニティリポジトリの <a href="https://github.com/magpie-community/plugins/blob/main/registry.json"><code>registry.json</code></a> にあるプラグインをおすすめします。magpie は最大で 6 時間ごとにこれを取得し、取得できないときのためのコピーを内蔵しています。掲載してほしい場合は、項目を追加するプルリクエストを送ってください：
+      <li><b>一覧。</b><span class="ui">プラグイン</span> は、コミュニティリポジトリの <a href="https://github.com/magpie-community/plugins/blob/main/registry.json"><code>registry.json</code></a> から、magpie コミュニティ自身のプラグインをおすすめします。magpie は最大で 6 時間ごとにこれを取得し、取得できないときのためのコピーを内蔵しています。この一覧に載るのはそのリポジトリの <code>packages/</code> にあるパッケージだけで、自分のリポジトリにあるプラグインは追加されません。自分のプラグインは、下の GitHub のトピックで自分で掲載してください。エントリは次のような形です：
         <div class="code">
           <span class="lang">registry.json</span>
           <pre>{ <span class="s">"package"</span>: <span class="s">"opencode-acme-auth"</span>, <span class="s">"name"</span>: <span class="s">"Acme"</span>, <span class="s">"icon"</span>: <span class="s">"https://acme.example/icon.svg"</span>,
   <span class="s">"providers"</span>: [<span class="s">"acme"</span>],
   <span class="s">"summary"</span>: { <span class="s">"en"</span>: <span class="s">"Your Acme Coding Plan."</span>, <span class="s">"zh"</span>: <span class="s">"使用你的 Acme Coding Plan。"</span> } }</pre>
         </div>
-        ミドルウェアのエントリには <code>"kind": "middleware"</code> を書き、<code>providers</code> は書きません。<span class="ui">ゲートウェイミドルウェア</span> の下に表示されます。ほかの種類も同じで、<code>"kind": "tools"</code> は <span class="ui">エージェント向けツール</span>、<code>"kind": "page"</code> は <span class="ui">ページ</span>、<code>"kind": "agent"</code> は <span class="ui">エージェント</span> の下に表示されます。これらのセクションに並ぶのはコミュニティ自身のパッケージで、エントリに <code>"community": true</code> があります。自分のリポジトリから公開したパッケージはこれを書きません。セクションには出ませんが、<span class="ui">プラグイン</span> の検索で名前・説明・公開者から見つかり、カードには magpie コミュニティのバッジではなく npm の公開者が表示されます。<code>MAGPIE_PLUGIN_MARKET=&lt;url&gt;</code> は magpie に別の一覧を参照させます（自分の一覧の確認に便利です）。<code>off</code> にすると内蔵のコピーだけを使います。</li>
-      <li><b>GitHub のトピック。</b>GitHub で <code>magpie-plugin</code> トピックを付けたリポジトリは、<span class="ui">プラグイン → 発見 → 非公式 · GitHub</span> に、スターの多い順に、誰もレビューしていないものとして表示されます。<code>package.json</code> はリポジトリのルートに置いてください。<code>repository</code> がそのリポジトリを指す形で npm に公開されていれば npm からインストールされ、そうでなければリポジトリの現在のコードがインストールされます。そのため読み込むファイルはコミットしておく必要があり、<code>dist</code> を公開時にしかビルドしないリポジトリは表示されません。フォーク、アーカイブ済みのリポジトリ、magpie-community 自身のものも表示されません。magpie が GitHub に問い合わせるのは最大で 10 分に 1 回なので、トピックを付けたリポジトリは数分で表示されます。カードには <code>package.json</code> の <code>"magpie": { "icon": "…" }</code> で指定したアイコンが表示され、ない場合はパズルのアイコンになります。ライセンスは GitHub がリポジトリの <code>LICENSE</code> ファイルから読み取ったものです。GitHub がどのライセンスか判定できない場合（<code>NOASSERTION</code>。MIT の本文に 1 行加えた場合など）やファイルがない場合は、<code>package.json</code> の <code>license</code> を表示します。npm からインストールされるプラグインは <code>package.json</code> のものを表示します。</li>
-      <li><b>コミュニティのパッケージ。</b><a href="https://github.com/magpie-community/plugins">magpie-community/plugins</a> に貢献するには：
+        ミドルウェアのエントリには <code>"kind": "middleware"</code> を書き、<code>providers</code> は書きません。<span class="ui">ゲートウェイミドルウェア</span> の下に表示されます。ほかの種類も同じで、<code>"kind": "tools"</code> は <span class="ui">エージェント向けツール</span>、<code>"kind": "page"</code> は <span class="ui">ページ</span>、<code>"kind": "agent"</code> は <span class="ui">エージェント</span> の下に表示されます。これらのセクションに並ぶのはコミュニティ自身のパッケージで、エントリに <code>"community": true</code> があります。<code>MAGPIE_PLUGIN_MARKET=&lt;url&gt;</code> は magpie に別の一覧を参照させます（自分の一覧の確認に便利です）。<code>off</code> にすると内蔵のコピーだけを使います。</li>
+      <li><b>GitHub のトピック。</b>GitHub で <code>magpie-plugin</code> トピックを付けたリポジトリは、<span class="ui">プラグイン → 発見 → 非公式 · GitHub</span> に、スターの多い順に、magpie がレビューを行わないものとして表示されます。<code>package.json</code> はリポジトリのルートに置いてください。大きなリポジトリのフォルダにプラグインを置く場合は、ルートに <code>magpie-plugin.json</code> を置いてフォルダを指定します（例：<code>{"path": "extensions/magpie"}</code>）。magpie はそのフォルダの <code>package.json</code>、エントリファイル、README を読みます。フォルダ内のプラグインは、<code>repository</code> がそのリポジトリを指す形で npm に公開されている場合にだけ表示されます。GitHub からフォルダだけをインストールすることはできないためです。<code>repository</code> がそのリポジトリを指す形で npm に公開されていれば npm からインストールされ、そうでなければリポジトリの現在のコードがインストールされます。そのため読み込むファイルはコミットしておく必要があり、<code>dist</code> を公開時にしかビルドしないリポジトリは表示されません。フォーク、アーカイブ済みのリポジトリ、magpie-community 自身のものも表示されません。magpie が GitHub に問い合わせるのは最大で 10 分に 1 回なので、トピックを付けたリポジトリは数分で表示されます。カードには <code>package.json</code> の <code>"magpie": { "icon": "…" }</code> で指定したアイコンが表示され、ない場合はパズルのアイコンになります。ライセンスは GitHub がリポジトリの <code>LICENSE</code> ファイルから読み取ったものです。GitHub がどのライセンスか判定できない場合（<code>NOASSERTION</code>。MIT の本文に 1 行加えた場合など）やファイルがない場合は、<code>package.json</code> の <code>license</code> を表示します。npm からインストールされるプラグインは <code>package.json</code> のものを表示します。</li>
+      <li><b>npm。</b>プラグインページで検索すると、名前か <code>keywords</code> に <code>magpie</code> を含む npm のパッケージが、GitHub のトピックの有無にかかわらず <span class="ui">npm 上</span> に表示されます。<code>keywords</code> に <code>magpie</code> か <code>magpie-plugin</code> を入れ、<code>description</code> に何をするものかを書いてください。検索はパッケージ名、keywords、description の語で探します。</li>
+      <li><b>コミュニティのパッケージ。</b><a href="https://github.com/magpie-community/plugins">magpie-community/plugins</a> には magpie のメンテナーが面倒を見るプラグインが入っていて、外部からの新しいパッケージは受け付けません。そこに入っているものは、そのリポジトリが自分の名前で配布しているものだからです。自分のプラグインは自分のリポジトリから公開し、上のとおりトピックを付けてください。パッケージは次のとおりです：
         <ul>
-          <li><code>packages/&lt;name&gt;</code> に置き、名前はプロバイダなら <code>@magpie-community/opencode-&lt;name&gt;-auth</code>、ミドルウェアやルーティング戦略なら <code>@magpie-community/middleware-&lt;name&gt;</code>、ツールなら <code>@magpie-community/tools-&lt;name&gt;</code>、ページなら <code>@magpie-community/page-&lt;name&gt;</code>、エージェントなら <code>@magpie-community/agent-&lt;name&gt;</code> とします。本当に必要でない限り、ランタイムの依存は持たせないでください。</li>
+          <li>それぞれ <code>packages/&lt;name&gt;</code> にあり、名前はプロバイダなら <code>@magpie-community/opencode-&lt;name&gt;-auth</code>、ミドルウェアやルーティング戦略なら <code>@magpie-community/middleware-&lt;name&gt;</code>、ツールなら <code>@magpie-community/tools-&lt;name&gt;</code>、ページなら <code>@magpie-community/page-&lt;name&gt;</code>、エージェントなら <code>@magpie-community/agent-&lt;name&gt;</code> です。本当に必要でない限り、ランタイムの依存はありません。</li>
           <li>バージョンを上げて <code>main</code> にプッシュすると公開されます。</li>
           <li>これらのパッケージは、どの magpie でも自動で更新されます（ユーザーがそのプラグインの自動アップデートをオフにした場合を除きます）。</li>
         </ul></li>
@@ -826,9 +854,9 @@ m plugin logout acme</pre>
     <h2 id="gateway-request"><a class="anchor" href="#gateway-request">非同期ゲートウェイリクエストフック</a></h2>
     <p>プラグインはエージェントのリクエストをルーティングする前に I/O を待てます。package.json に <code>"magpie": { "hooks": "./hooks.js" }</code> を宣言するか、<code>*.hooks.js</code> / <code>.mjs</code> / <code>.ts</code> / <code>.mts</code> を追加し（Bun は TypeScript をビルドなしで実行します）、名前付きの非同期 <code>onRequest(body, ctx)</code> をエクスポートします。専用パッケージに OpenCode main/exports は不要です。</p>
     <p>任意の非同期 <code>onResponse(reply, ctx)</code> は出力完了後にベストエフォートの通知を受け取ります。応答やライブストリームは変更せず、ツール宣言と実行ループはクライアントが担当します。</p>
-    <p>任意の非同期 <code>onSignIn(event, ctx)</code> は、サブスクリプションのアカウントにサインインし直す必要があるときに呼ばれます。<code>event</code> は <code>{provider, providerName, account, state, endsAt?}</code> で、<code>state</code> は <code>signed-out</code>、または Claude のサインインが 3 日以内に切れるときの <code>ending</code> です。アカウントが使えるようになるまで一度だけ通知され、トークンは含みません。フックファイルは <code>onSignIn</code> だけを書き出しても構いません。</p>
+    <p>任意の非同期 <code>onSignIn(event, ctx)</code> は、サブスクリプションのアカウントにサインインし直す必要があるときに呼ばれます。<code>event</code> は <code>{provider, providerName, account, state, endsAt?}</code> で、<code>state</code> は <code>signed-out</code>、または Claude のサインインが 7 日以内に切れるときの <code>ending</code> です。アカウントが使えるようになるまで一度だけ通知され、トークンは含みません。フックファイルは <code>onSignIn</code> だけを書き出しても構いません。</p>
 <p>Bun でリクエストごとに一度、JS ゲートウェイミドルウェアの前に実行し、Codex 自身の ChatGPT サインインを含むすべてのプロバイダーに適用します。body はエージェント API のオブジェクトです。ctx は <code>protocol</code>、<code>model</code>、<code>stream</code>、<code>path</code>、<code>agent</code>、<code>caller</code>、<code>key</code>、<code>session</code>、<code>cwd</code>、<code>query</code>、<code>options</code>、<code>signal</code> を持ちます。<code>caller</code> は <code>{agent, name, via}</code> で、<a href="#middleware">ミドルウェア</a>の <code>ctx.caller</code> と同じく <code>onRequest</code> と <code>onResponse</code> の両方にあります。<code>key</code> は <code>{id, name}</code> で、リクエストが使ったゲートウェイキーを Gateway keys の表示どおりに示します。キーがなければ存在せず、シークレットは決して含みません。リクエストフックはリクエストを断れません。ミドルウェアの <code>ctx.reject</code> なら、どのプロバイダーにも問い合わせる前に断れます。query は最後のユーザーテキストで、ツール結果と画像を除きます。ない識別情報は空で、Authorization は渡しません。</p>
-<p>オブジェクトを返すと置き換え、undefined は元を保ちます。モデル、ストリーミング、クライアントのツールやツール選択を変えたフックは取り消され、失敗として扱われ、そのリクエストでは <code>onResponse</code> が呼ばれません。コピーを渡すので失敗や undefined の直接変更は破棄します。成功した変更は有効な順に渡ります。各フックは既定で 1 秒です。<code>gatewayTimeoutMs</code> は 100〜30000 ミリ秒の整数で、範囲外の値は近い方の境界に丸めます。全体は合計予算を 2〜10 秒に制限し、最も長いフック自身のタイムアウトがそれより長ければそれを使います。ホストの起動は 11 秒まで、起動と RPC を合わせてチェーンの予算に 1 秒を足した時間（最低 11 秒）です。設定 → プラグインでオプションと呼び出し回数、時間、失敗、最新の結果を確認できます。<code>ctx.report(code, bytes)</code> は ready/empty/unbound/unauthorized/unavailable/invalid/skipped とバイト数のみを受け付けます。私的なテキストは保存せず、再読み込みで統計をリセットします。fetch に <code>ctx.signal</code> を使ってください。例外、不正な戻り値、タイムアウト、起動中のホストは元を保ちます。Bun はホスト権限で動くので信頼できるコードを使ってください。</p>
+<p>オブジェクトを返すと置き換え、undefined は元を保ちます。モデル、ストリーミング、クライアントのツールやツール選択を変えたフックは取り消され、失敗として扱われ、そのリクエストでは <code>onResponse</code> が呼ばれません。コピーを渡すので失敗や undefined の直接変更は破棄します。成功した変更は有効な順に渡ります。各フックは既定で 1 秒です。<code>gatewayTimeoutMs</code> は 100〜30000 ミリ秒の整数で、範囲外の値は近い方の境界に丸めます。ユーザーが保存していない間は、パッケージが <code>magpie.options</code> で宣言した値を使います。全体は合計予算を 2〜10 秒に制限し、最も長いフック自身のタイムアウトがそれより長ければそれを使います。ホストの起動は 11 秒まで、起動後の RPC はチェーンの予算に 1 秒を足した時間（最低 11 秒）です。起動が遅くてもフックの時間は減りません。設定 → プラグインでオプションと呼び出し回数、時間、失敗、最新の結果を確認できます。<code>ctx.report(code, bytes)</code> は ready/empty/unbound/unauthorized/unavailable/invalid/skipped とバイト数のみを受け付けます。私的なテキストは保存せず、再読み込みで統計をリセットします。fetch に <code>ctx.signal</code> を使ってください。例外、不正な戻り値、タイムアウト、起動中のホストは元を保ちます。Bun はホスト権限で動くので信頼できるコードを使ってください。</p>
 <p><code>magpie plugin add ./my-plugin</code> で追加し、<code>magpie plugin options my-plugin '&lbrace;"serverUrl":"http://127.0.0.1:8000"&rbrace;'</code> で設定します。on/off と設定変更は再読み込みします。ソースだけの変更は設定の再読み込みが必要です。内部のタイトルや分類リクエストは対象外です。</p>
 
     <h2 id="middleware"><a class="anchor" href="#middleware">ゲートウェイミドルウェア</a></h2>
@@ -904,13 +932,13 @@ magpie plugin options model-map '{"mapping": {"fast": "deepseek/deepseek-chat"}}
 }</pre>
     </div>
     <h3>フックが失敗したとき</h3>
-    <p>フックの持ち時間は、リクエスト、プロバイダへの 1 回の試行、または応答全体で 250 ms、1 イベントで 50 ms、読み込みで 1 秒です。例外を投げたフック、時間切れになったフック、想定外の値を返したフックは、なかったものとして扱われます。つまりリクエストやイベントは元のまま送られます。設定 → プラグインには、ミドルウェアごとのフック、呼び出し回数、1 回あたりの平均時間、失敗回数と直近のエラーが表示されます。フックが見るのは、エージェントが送ったものと受け取るものそのものです。送信時は magpie のマスキングより前、受信時はマスク解除の後です。magpie 自身のリクエスト（スレッドのタイトル、ルーターの分類器、エージェントのリクエストのために行うウェブ検索と画像の説明）はミドルウェアを通りません。</p>
+    <p>フックの持ち時間は、リクエスト、アカウント、またはプロバイダへの 1 回の試行で 15 秒、応答全体で 5 秒、1 イベントで 1 秒、読み込みで 15 秒です。フックが実際に必要とする時間よりずっと長いので、コンピュータが忙しくても途中で打ち切られません。リクエストは元のまま送られてプロバイダのプロンプトキャッシュを外すより、少し待つほうを選びます。例外を投げたフック、時間切れになったフック、想定外の値を返したフックは、なかったものとして扱われます。つまりリクエストやイベントは元のまま送られます。時間切れになったミドルウェアは、そのリクエストの残りでは呼ばれません。設定 → プラグインには、ミドルウェアごとのフック、呼び出し回数、1 回あたりの平均時間、失敗回数と直近のエラーが表示されます。フックが見るのは、エージェントが送ったものと受け取るものそのものです。送信時は magpie のマスキングより前、受信時はマスク解除の後です。magpie 自身のリクエスト（スレッドのタイトル、ルーターの分類器、エージェントのリクエストのために行うウェブ検索と画像の説明）はミドルウェアを通りません。</p>
 
     <h3 id="gateway-points"><a class="anchor" href="#gateway-points">ルーティングと使用量の行</a></h3>
     <p>同じモジュールは <code>strategies</code> と <code>onUsage</code> もエクスポートできます。そのファイルは <code>*.gateway.js</code> と名付けてもよく、パッケージなら <code>"magpie": { "gateway": "./gw.js" }</code> と書けます。</p>
     <ul>
-      <li><b>ルーティング。</b><code>strategies[name]</code> はそれぞれ <code>&lt;プラグイン&gt;/&lt;name&gt;</code> という名前のルーティングになり（パッケージの短い名前、または <code>.gateway.js</code> を除いたファイル名）、プラグインがオンの間、プロバイダ・プール・グループのルーティング選択に並びます。関数 <code>(pool, seats, options)</code> か <code>order</code> を持つオブジェクトで、席を試す順番をインデックスで返します。各席には <code>key</code>、<code>account</code>、<code>known</code>、<code>learns</code>、<code>used</code>、<code>soon</code>（枠が更新される時刻、ms）、<code>pace</code>、<code>weight</code>、<code>resting</code>、<code>tokens</code>（最近送った量）があります。持ち時間は 20 ms で、例外・時間切れ・それ以外の値のときは一覧の順に試します。オフにすると、それでルーティングするプロバイダやグループも一覧の順になります。</li>
-      <li><b>使用量。</b><code>onUsage(row, options)</code> は各リクエストの終了後に使用量の行を受け取ります：プロバイダ、アカウントとキー、モデル、トークン、<code>ms</code>、<code>ttftMs</code>、ステータス、エラーの種類、コスト。本文・プロンプト・エラーの文面は含みません。別に動くのでリクエストが待つことはなく、処理中にキューがあふれた行は破棄して数えます。持ち時間は 250 ms です。</li>
+      <li><b>ルーティング。</b><code>strategies[name]</code> はそれぞれ <code>&lt;プラグイン&gt;/&lt;name&gt;</code> という名前のルーティングになり（パッケージの短い名前、または <code>.gateway.js</code> を除いたファイル名）、プラグインがオンの間、プロバイダ・プール・グループのルーティング選択に並びます。関数 <code>(pool, seats, options)</code> か <code>order</code> を持つオブジェクトで、席を試す順番をインデックスで返します。各席には <code>key</code>、<code>account</code>、<code>known</code>、<code>learns</code>、<code>used</code>、<code>soon</code>（枠が更新される時刻、ms）、<code>pace</code>、<code>weight</code>、<code>resting</code>、<code>tokens</code>（最近送った量）があります。持ち時間は 5 秒で、例外・時間切れ・それ以外の値のときは一覧の順に試します。オフにすると、それでルーティングするプロバイダやグループも一覧の順になります。</li>
+      <li><b>使用量。</b><code>onUsage(row, options)</code> は各リクエストの終了後に使用量の行を受け取ります：プロバイダ、アカウントとキー、モデル、トークン、<code>ms</code>、<code>ttftMs</code>、ステータス、エラーの種類、コスト。本文・プロンプト・エラーの文面は含みません。別に動くのでリクエストが待つことはなく、処理中にキューがあふれた行は破棄して数えます。持ち時間は 1 秒です。</li>
     </ul>
     <div class="code">
       <span class="lang">spread.gateway.js</span>
@@ -964,7 +992,8 @@ magpie group set fast routing=spread/fewest-tokens</pre>
       <pre id="tools-cli">magpie plugin add ./weather-tools
 claude mcp add --transport http magpie-tools http://127.0.0.1:3425/mcp/magpie/tools   <span class="c"># Claude Code。ほかのエージェントも同じアドレスを使います</span></pre>
     </div>
-    <p>設定 → プラグインには各プラグインのツールがこの名前で表示され、サーバーのアドレスをコピーできます。<code>args</code> は zod のフィールド定義（<code>tool.schema</code> は zod）、zod オブジェクト、または JSON Schema オブジェクトです。エージェントにはこれが示され、magpie は <code>execute</code> の前に呼び出しの引数をこれで検証します。引数が正しくなければ、その引数を示すエラーを返します。<code>ctx</code> は OpenCode と同じで、<code>agent</code> は呼び出したエージェントです。ツールの実行時間は 55 秒までで、時間切れになると <code>ctx.abort</code> が発火します。</p>
+    <p>設定 → プラグインには各プラグインのツールがこの名前で表示され、サーバーのアドレスをコピーできます。<code>args</code> は zod のフィールド定義（<code>tool.schema</code> は zod）、zod オブジェクト、または JSON Schema オブジェクトです。エージェントにはこれが示され、magpie は <code>execute</code> の前に呼び出しの引数をこれで検証します。引数が正しくなければ、その引数を示すエラーを返します。<code>ctx</code> は OpenCode と同じで、<code>agent</code> は呼び出したエージェントです。ツールの実行時間は 10 分までで、時間切れになるか、エージェントが待つのをやめると <code>ctx.abort</code> が発火します。エージェントに画像（スクリーンショットなど）を渡すには <code>{output, content: [{type: "image", data, mimeType}]}</code> を返します。MCP のコンテンツパーツで、<code>data</code> は base64 です。OpenCode の <code>attachments</code> に <code>data:</code> URL を入れても渡せます。</p>
+    <p>ツールは、呼び出したエージェントのライブラリのスキルを読めます。package.json の <code>magpie.permissions</code> に <code>"skills:read"</code> を書くと、<code>ctx.skills</code> はそのエージェントに割り当てられたスキル（プロジェクトではプロジェクトの割り当て）の <code>[{name, description, source, manual}]</code> になり、<code>await ctx.readSkill(name)</code> はそのうち一つの SKILL.md を返します。どちらも何も書き込みません。ライブラリが読めないときは <code>ctx.skills</code> が <code>null</code> で、<code>ctx.skillsError</code> が理由を示します。宣言していないプラグインにはどちらもありません。<a href="https://www.npmjs.com/package/@magpie-community/tools-skills">@magpie-community/tools-skills</a> はこれを使い、ライブラリと skills.sh からスキルを検索して読みます。</p>
     <p>このサーバーは組み込みプラグイン <span class="ui">プラグインのツール</span> が提供します。オンのプラグインがツールを提供している間はオンのままで、オフのときはツールが一覧に出ず、呼び出しにはオフであることが返ります。ゲートウェイキーでの呼び出しはそのキーの上限に数えられます。ツールはプロバイダープラグインと同じくあなたの権限でプラグインホスト内で動き、結果は呼び出したエージェントにだけ返ります。</p>
     <p>ツールを提供するプラグインは、ライブラリの MCP タブにもそれぞれ独立したサーバーとして現れ、プラグインの短い名前（<code>search1api</code>）が付きます。アドレスを手で追加する必要はありません。<a href="mcp-router.html">MCP ルーター</a>がオンなら、そのツールはルーターを使うすべてのエージェントに <code>search1api__search</code> として出ます。ほかのライブラリのサーバーと同じく、エージェントごとにオン・オフでき、ツールを一つずつ止めることもできます。削除すると、プラグインを外して追加し直すまで戻りません。</p>
     <p>プロバイダーのためにプラグインは残し、ツールはどのエージェントにも渡したくないときは、<span class="ui">プラグイン</span> › <span class="ui">インストール済み</span>でそのツールの行の<span class="ui">エージェントに隠す</span>を押します。サーバーはどのエージェントにも、ルーターのアドレスにつなぐアプリにも渡されず、更新、オフとオン、再起動のあとも変わりません。<span class="ui">エージェントに渡す</span>で、元のエージェントに戻ります。</p>
@@ -1088,7 +1117,7 @@ document.getElementById(<span class="s">"calls"</span>).textContent = `${s.calls
     </ul>
 
     <h3 id="panels"><a class="anchor" href="#panels">magpie 自身のページに入るパネル</a></h3>
-    <p>プラグインは、magpie 自身が描くページにパネルを加えることもできます。パネルはそれぞれプラグインのフォルダーにある小さなページで、ブリッジ、読み取り、オプション、サンドボックスはページと同じです。タイトルの見出しの下のカードに収まり、高さは描いた内容に合わせて決まります。</p>
+    <p>プラグインは、magpie 自身が描くページにパネルを加えることもできます。パネルはそれぞれプラグインのフォルダーにある小さなページで、ブリッジ、読み取り、オプション、サンドボックスはページと同じです。タイトルの見出しの下のカードに収まり、高さは描いた内容に合わせて決まります。パネルが自分で背景を設定しないかぎり、カードの色がそのまま見えます。</p>
     <div class="code">
       <span class="lang">package.json</span>
       <button class="copy" data-copy="pn-pkg">コピー</button>
@@ -1175,7 +1204,7 @@ document.getElementById(<span class="s">"calls"</span>).textContent = `${s.calls
     <h3>npm の依存を使えますか？</h3>
     <p>はい。プラグインと一緒にインストールされますが、インストールスクリプトは実行されません。Bun の <code>fetch</code>、<code>crypto</code>、<code>fs</code>、<code>$</code> でたいていは足ります。</p>
     <h3>プラグインからベンダーの CLI を実行できますか？</h3>
-    <p>はい。Bun の <code>$</code> か <code>child_process</code> を使います。いくつかのコミュニティプラグインはベンダー自身の CLI でサインインします。CLI が入っていないマシンもあると想定し、エラーでインストール方法を伝えてください。</p>
+    <p>はい。Bun の <code>$</code> か <code>child_process</code> を使います。いくつかのコミュニティプラグインはベンダー自身の CLI でサインインします。CLI が入っていないマシンもあると想定し、エラーでインストール方法を伝えてください。プロバイダの回答が、このコンピューター上のフォルダーで作業する CLI から来る場合は、<a href="#local-folder">package.json に書いてください</a>。</p>
     <h3>プラグインにはユーザーの作業のどこまでが見えますか？</h3>
     <p>プラグインが送るリクエストに含まれるものすべて、つまり会話、ツールとその結果です。ユーザーが指定した送り先にだけ送り、ログには残さないでください。</p>
     <h3>編集内容を magpie に反映させるには？</h3>

@@ -69,14 +69,16 @@ func (s *Server) keyInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limits := budget.All(access.Key{ID: who.KeyID, Name: who.KeyName, Limit: who.Limit, More: who.More}, limitClock())
+	if who.Issuer != nil && len(who.Issuer.Limits()) > 0 {
+		for _, st := range budget.All(access.Key{ID: who.Issuer.KeyID, Name: who.Issuer.KeyName, Limit: who.Issuer.Limit, More: who.Issuer.More}, limitClock()) {
+			st.Issuer = true
+			limits = append(limits, st)
+		}
+	}
 	if limits == nil {
 		limits = []budget.Status{}
 	}
-	// an "account" limit says its window ("5h", "Weekly") and not whose:
-	// the account is the admin's subscription, often an email (#8362)
-	for i := range limits {
-		limits[i].Account = ""
-	}
+	limits = forHolder(limits)
 	sums := map[string]keyPageTotals{}
 	// the models it called most, as their vendors name them
 	top := []keyPageModel{}
@@ -101,7 +103,7 @@ func (s *Server) keyInfo(w http.ResponseWriter, r *http.Request) {
 	if !who.ReadOnly {
 		// as /v1/models tells this key, for no agent in particular
 		shown, _ := provider.CatalogFor("")
-		shown = keyListed(r, shown, provider.ModelOff(""))
+		shown = keyListed(r, "", shown, provider.ModelOff(""))
 		labels := provider.Labels(shown)
 		for i, e := range shown {
 			models = append(models, map[string]string{"id": e.ID, "label": labels[i]})
@@ -109,6 +111,9 @@ func (s *Server) keyInfo(w http.ResponseWriter, r *http.Request) {
 		tiers = keyPageTiers(shown)
 	}
 	writeJSON(w, 200, map[string]any{
+		// the usage log couldn't be read to its end: the usage says less than
+		// was used, or nothing (which file it is, is the admin's to know)
+		"unread":    usage.LogUnread() != nil,
 		"name":      who.KeyName,
 		"readOnly":  who.ReadOnly,
 		"limits":    limits,

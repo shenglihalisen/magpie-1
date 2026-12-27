@@ -17,7 +17,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
-const { provPrefsProviders } = require("./reader.cjs");
+const { provPrefsProviders, recordNavigationErrors } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const models = [
@@ -33,7 +33,9 @@ function server(lang, posts, web) {
   return async (route) => {
     const req = route.request(), url = new URL(req.url());
     const json = (data) => route.fulfill({ json: data });
-    if (req.method() !== "GET" && url.pathname !== "/api/update/using" && url.pathname !== "/api/page-away" && url.pathname !== "/api/egress/check") posts.push(url.pathname);
+    // a group editor's plan preview is a dry plan that writes nothing
+    // (groups/plan, d2648efa65): the editor opened here asks for it (#9376)
+    if (req.method() !== "GET" && !["/api/update/using", "/api/page-away", "/api/egress/check", "/api/groups/plan"].includes(url.pathname)) posts.push(url.pathname);
     if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:${web},textSize:100};` });
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return json(state);
@@ -93,8 +95,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000);
       page.errors = [];
-      page.on("pageerror", (e) => {
-        if (engine === "webkit" && /due to access control checks/.test(e.message)) return; // a goto in WebKit can cut off a fetch (#1350)
+      recordNavigationErrors(page, engine, page.errors, (e) => {
         if (/^ResizeObserver loop completed with undelivered notifications/.test(e.message)) return;
         page.errors.push(e.message);
       });
@@ -177,6 +178,27 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await type(page, "sol");
         assert.deepEqual(await found(page), [[await tr("Routing groups"), [["Sol", ""]]]]);
         await page.setViewportSize({ width: 560, height: 420 });
+
+        // a provider by its name: its editor opens as Providers opens it,
+        // nothing of the sheet lit green (enocxzlw on X)
+        await page.evaluate(() => {
+          window.litSheets = [];
+          new MutationObserver((ms) => {
+            for (const m of ms) if (m.target.matches?.("#modal, #modal .editor, #modal > *") && /\b(find-lit|flash)\b/.test(m.target.className)) window.litSheets.push(m.target.className);
+          }).observe(document, { subtree: true, attributes: true, attributeFilter: ["class"] });
+        });
+        await type(page, "ChatGPT");
+        const named = page.locator('#setElse .find-page[data-page="providers"] .find-row').filter({ has: page.locator(".name", { hasText: /^ChatGPT$/ }) });
+        assert.equal(await named.count(), 1);
+        await named.locator("button").click();
+        await viewIs(page, "providers");
+        await page.locator("#modal .editor .ehead").waitFor();
+        await page.waitForTimeout(600); // the editor drawn again as the list comes in (finder.js looks every 150ms)
+        assert.deepEqual(await page.evaluate(() => window.litSheets), [], "the provider's sheet was lit");
+        assert.equal(await page.locator("#modal .find-lit").count(), 0);
+        await page.keyboard.press(mac ? "Meta+k" : "Control+k");
+        await viewIs(page, "settings");
+        await page.waitForFunction(() => document.querySelector("#modal").hidden, null, { timeout: 3000 });
 
         // a provider's Proxy, under Providers; Open lights it in the editor
         await type(page, await tr("Proxy"));

@@ -59,19 +59,7 @@ func openCursorEditorDB(path string) *sql.DB {
 // live -wal there is no Cursor running to share it with, and it is opened
 // as a chat's store is (openCursorStore).
 func openCursorEditorStore(path string) (*sql.DB, func(), error) {
-	// copies an older magpie left, which no copy made here would sweep
-	cursorSnaps.sweep.Do(sweepCursorSnaps)
-	wal, werr := os.Stat(path + "-wal")
-	_, serr := os.Stat(path + "-shm")
-	if !cursorReadInPlace || werr != nil || wal.Size() == 0 || serr != nil {
-		return openCursorStore(path)
-	}
-	db, err := openSQLite(path, "mode=ro&_pragma=busy_timeout(3000)")
-	if err != nil {
-		return openCursorStore(path)
-	}
-	cursorInPlace.Add(1)
-	return db, func() { db.Close() }, nil
+	return OpenLiveReadOnly(path)
 }
 
 // cursorComposersQuery lists the editor's chats by a range on the key's
@@ -220,33 +208,66 @@ func editorMessages(db *sql.DB, id string, add func(string, string, time.Time) b
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		return err
 	}
-	for _, h := range meta.Headers {
-		if err := db.QueryRow("SELECT value FROM cursorDiskKV WHERE key = ?", "bubbleId:"+id+":"+h.ID).Scan(&raw); err != nil {
-			if err == sql.ErrNoRows {
-				continue
+	const chunkSz = 200
+	prefix := "bubbleId:" + id + ":"
+	fallbackAt := ms(max(meta.Created, meta.Updated))
+	for start := 0; start < len(meta.Headers); start += chunkSz {
+		chunk := meta.Headers[start:min(start+chunkSz, len(meta.Headers))]
+		args := make([]any, 0, len(chunk))
+		seen := make(map[string]struct{}, len(chunk))
+		for _, h := range chunk {
+			k := prefix + h.ID
+			if _, dup := seen[k]; !dup {
+				seen[k] = struct{}{}
+				args = append(args, k)
 			}
+		}
+		q := "SELECT key, value FROM cursorDiskKV WHERE key IN (?" + strings.Repeat(",?", len(args)-1) + ")"
+		rows, err := db.Query(q, args...)
+		if err != nil {
 			return err
 		}
-		var b struct {
-			Type    int    `json:"type"`
-			Text    string `json:"text"`
-			Created string `json:"createdAt"`
+		vals := make(map[string][]byte, len(args))
+		for rows.Next() {
+			var k string
+			var v []byte
+			if err := rows.Scan(&k, &v); err != nil {
+				rows.Close()
+				return err
+			}
+			vals[k] = append([]byte(nil), v...)
 		}
-		if json.Unmarshal(raw, &b) != nil {
-			continue
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
 		}
-		role := ""
-		if b.Type == 1 {
-			role = "user"
-		} else if b.Type == 2 {
-			role = "assistant"
-		}
-		at, _ := time.Parse(time.RFC3339Nano, b.Created)
-		if at.IsZero() {
-			at = ms(max(meta.Created, meta.Updated))
-		}
-		if role != "" && !add(role, b.Text, at) {
-			break
+		rows.Close()
+		for _, h := range chunk {
+			v, ok := vals[prefix+h.ID]
+			if !ok {
+				continue
+			}
+			var b struct {
+				Type    int    `json:"type"`
+				Text    string `json:"text"`
+				Created string `json:"createdAt"`
+			}
+			if json.Unmarshal(v, &b) != nil {
+				continue
+			}
+			role := ""
+			if b.Type == 1 {
+				role = "user"
+			} else if b.Type == 2 {
+				role = "assistant"
+			}
+			at, _ := time.Parse(time.RFC3339Nano, b.Created)
+			if at.IsZero() {
+				at = fallbackAt
+			}
+			if role != "" && !add(role, b.Text, at) {
+				return nil
+			}
 		}
 	}
 	return nil

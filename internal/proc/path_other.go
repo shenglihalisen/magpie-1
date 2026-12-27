@@ -4,6 +4,8 @@ package proc
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -37,8 +39,17 @@ import (
 // as magpie starts (the library is synced into the agents at once), so the
 // answer is waited for, but no more than shellWait: a slow profile mustn't
 // hold the window up, and what it says later is still taken.
+//
+// The home folders those tools install into (~/.local/bin, ~/.bun/bin, …)
+// go on PATH even when they aren't there yet, in their place before
+// Homebrew's: a CLI installed after magpie started, whose installer made
+// the folder (agy's, Claude Code's), is then found where a terminal finds
+// it. Added only once the folder was there, it came after Homebrew's, or
+// not at all, until magpie was restarted: an older agy in /usr/local/bin
+// kept being run and its version shown after the user installed the new
+// one in ~/.local/bin (AnderLu29 on X).
 func UserPath() {
-	addPath(userDirs(false))
+	addPath(userDirs(false, true))
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -51,8 +62,7 @@ func UserPath() {
 		if p != "" {
 			addPath(filepath.SplitList(p))
 			login.Lock()
-			login.dirs, login.vars, login.at = filepath.SplitList(p), vars, time.Now()
-			loginSaid.Store(&vars)
+			loginSays(p, vars)
 			login.Unlock()
 		}
 	}()
@@ -81,6 +91,7 @@ var login struct {
 	dirs []string
 	vars map[string]string
 	at   time.Time
+	of   string // loginOf
 }
 
 // LoginPath is the PATH a terminal opened now has — the login shell's — for
@@ -90,16 +101,63 @@ var login struct {
 func LoginPath() []string {
 	login.Lock()
 	defer login.Unlock()
-	if login.dirs != nil && time.Since(login.at) < time.Minute {
+	if login.dirs != nil && time.Since(login.at) < time.Minute && login.of == loginOf() {
 		return login.dirs
 	}
 	p, vars := shellEnv()
 	if p == "" {
 		return nil
 	}
-	login.dirs, login.vars, login.at = filepath.SplitList(p), vars, time.Now()
-	loginSaid.Store(&vars)
+	loginSays(p, vars)
 	return login.dirs
+}
+
+// loginSays keeps the login shell's answer; login is held.
+func loginSays(path string, vars map[string]string) {
+	login.dirs, login.vars, login.at, login.of = filepath.SplitList(path), vars, time.Now(), loginOf()
+	loginSaid.Store(&vars)
+	loginDirsSaid.Store(&loginDirs{login.of, login.dirs})
+}
+
+// loginOf is whose answer the login shell's is: the shell and the home it
+// reads its profile from. A test has its own of both.
+func loginOf() string { return os.Getenv("SHELL") + "\x00" + os.Getenv("HOME") }
+
+type loginDirs struct {
+	of   string
+	dirs []string
+}
+
+// loginDirsSaid is login.dirs as last stored, for loginPathSaid.
+var loginDirsSaid atomic.Pointer[loginDirs]
+
+// loginPathSaid is LoginPath as the login shell last said it, however long
+// ago, without asking it or waiting for one who does; nil when it hasn't.
+func loginPathSaid() []string {
+	if d := loginDirsSaid.Load(); d != nil && d.of == loginOf() {
+		return d.dirs
+	}
+	return nil
+}
+
+// HookPath is the PATH a command gets that a program started in a terminal
+// hands to the login shell ($SHELL -lc, as Codex runs its hooks): the
+// profile is read again, without .zshrc, over the terminal's PATH. macOS's
+// /etc/zprofile (path_helper) then puts /usr/local/bin before what .zshrc
+// added, so `node` there can be another one than the terminal's. nil when
+// the shell doesn't say.
+func HookPath() []string {
+	dirs := LoginPath()
+	if dirs == nil {
+		return nil
+	}
+	sh := loginShell()
+	path := "PATH=" + strings.Join(dirs, string(os.PathListSeparator))
+	p, _ := parseShellEnv(askShellRaw(sh, "-lc", shellProbe(sh), path), shellMark)
+	if p == "" {
+		return nil
+	}
+	return filepath.SplitList(p)
 }
 
 // ProxyVars are the proxy variables the login shell is asked for beside
@@ -131,11 +189,11 @@ var GeminiKeyVars = []string{"GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"}
 // shellVars are the variables shellProbe asks for, in its order. Claude
 // Code's provider switches (agentenv.ClaudeProviders) are only read, as the
 // proxy variables are.
-var shellVars = slices.Concat(agentenv.Vars, ProxyVars, agentenv.ClaudeProviders, RegistryVars, GeminiKeyVars)
+var shellVars = slices.Concat(agentenv.Vars, ProxyVars, agentenv.ClaudeProviders, RegistryVars, GeminiKeyVars, []string{CursorConfigVar})
 
 // LoginEnv is the value a terminal opened now has for k, one of
-// agentenv.Vars, ProxyVars, agentenv.ClaudeProviders, RegistryVars or
-// GeminiKeyVars: the login shell's, asked as LoginPath asks and with it;
+// agentenv.Vars, ProxyVars, agentenv.ClaudeProviders, RegistryVars,
+// GeminiKeyVars or CursorConfigVar: the login shell's, asked as LoginPath asks and with it;
 // "" when the shell has none for it or doesn't say.
 func LoginEnv(k string) string {
 	LoginPath()
@@ -169,19 +227,26 @@ func LoginEnvSaid(k string) string {
 // UserBinDirs are the folders a user's command-line tools are installed in
 // that exist here — npm's prefixes, each Node version of nvm, fnm and mise,
 // bun, volta, pnpm, asdf, the standalone installers' ~/.local/bin,
-// Homebrew — for finding one PATH doesn't reach. A manager's Node versions
-// come in the order a terminal would reach them: its default first, then
-// the highest version (v22 before v9).
-func UserBinDirs() []string { return userDirs(true) }
+// Homebrew, Tern's own omp — for finding one PATH doesn't reach. A
+// manager's Node versions come in the order a terminal would reach them:
+// its default first, then the highest version (v22 before v9).
+func UserBinDirs() []string { return userDirs(true, false) }
 
-func userDirs(everyNode bool) []string {
+// userDirs are those folders; with unmade the home's own ones too while
+// they don't exist yet (UserPath).
+func userDirs(everyNode, unmade bool) []string {
 	home, _ := os.UserHomeDir()
 	var known []string
 	if d := bunBin(); d != "" {
 		known = append(known, d)
 	}
-	for _, d := range []string{".local/bin", ".npm-global/bin", ".npm/bin", ".bun/bin", ".volta/bin", ".asdf/shims", ".local/share/mise/shims", ".cargo/bin", ".deno/bin", "Library/pnpm"} {
+	if d := pnpmBin(); d != "" {
+		known = append(known, d, filepath.Join(d, "bin"))
+	}
+	own := map[string]bool{}
+	for _, d := range []string{".local/bin", ".npm-global/bin", ".npm/bin", ".bun/bin", ".volta/bin", ".asdf/shims", ".local/share/mise/shims", ".cargo/bin", ".deno/bin", "Library/pnpm", "Library/pnpm/bin", ".local/share/pnpm", ".local/share/pnpm/bin"} {
 		known = append(known, filepath.Join(home, d))
+		own[filepath.Join(home, d)] = unmade && filepath.IsAbs(home)
 	}
 	// nvm's Node a terminal gets: its default, or with none usable the
 	// highest installed; none when the default is the system's Node
@@ -197,7 +262,7 @@ func userDirs(everyNode bool) []string {
 		}
 	}
 	if everyNode {
-		known = append(known, filepath.Join(home, ".local/share/pnpm"), npmPrefix(home))
+		known = append(known, npmPrefix(home))
 		known = append(known, nodeBins(filepath.Join(home, ".local/share/mise/installs/node"))...)
 		fnm := []string{filepath.Join(home, ".local/share/fnm"), filepath.Join(home, "Library/Application Support/fnm")}
 		if d := os.Getenv("FNM_DIR"); filepath.IsAbs(d) {
@@ -208,9 +273,17 @@ func userDirs(everyNode bool) []string {
 		}
 	}
 	known = append(known, SystemDirs("/opt/homebrew/bin", "/usr/local/bin")...)
+	if everyNode {
+		// last: an omp the user installed is the one a terminal runs
+		known = append(known, ternBin(home))
+	}
 	var have []string
 	for _, d := range known {
-		if st, err := os.Stat(d); d != "" && err == nil && st.IsDir() {
+		if d == "" || slices.Contains(have, d) {
+			continue
+		}
+		st, err := os.Stat(d)
+		if err == nil && st.IsDir() || own[d] && errors.Is(err, fs.ErrNotExist) {
 			have = append(have, d)
 		}
 	}
@@ -416,15 +489,15 @@ func askShellAs(sh, flags string) (string, map[string]string) {
 }
 
 // askShellRaw is what sh run with flags and the command probe prints, as
-// askShell runs it: a probe of its own, MAGPIE_SHELL_PROBE=1, shellAsk
-// at most.
-func askShellRaw(sh, flags, probe string) string {
+// askShell runs it: a probe of its own, MAGPIE_SHELL_PROBE=1 and env added
+// to magpie's environment, shellAsk at most.
+func askShellRaw(sh, flags, probe string, env ...string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), shellAsk)
 	defer cancel()
 	cmd := ProbeContext(ctx, sh, flags, probe)
 	cmd.Stdin = nil
-	cmd.Env = append(os.Environ(), "MAGPIE_SHELL_PROBE=1")
-	out, _ := cmd.Output()
+	cmd.Env = append(append(os.Environ(), "MAGPIE_SHELL_PROBE=1"), env...)
+	out, _ := OutputOf(cmd)
 	return string(out)
 }
 

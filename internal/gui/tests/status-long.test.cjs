@@ -85,7 +85,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
   for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) {
     test(`${engine} ${lang}: a model failure scrolls over an editor whose other background stays inert`, async (t) => {
       const { page, errors } = await open(t, lang, "dark", 390, "model-scroll", false, capped);
-      await page.locator(".row.provider").first().click();
+      await page.locator(".row.provider[data-id]").first().click();
       await page.locator(".editor .mchips .mchip").first().waitFor();
       const name = await page.evaluate(() => t("Test models"));
       await page.locator(".editor .mfoot").getByRole("button", { name, exact: true }).click();
@@ -146,6 +146,40 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.deepEqual(errors, []);
       });
     }
+  }
+
+  // #8294: an error said on the page was still up when a dialog opened, over
+  // its controls, and took their clicks until it went. It lets them through
+  // now, short or long; one said while the dialog is open is still scrolled
+  // and copied there (above), and on the page an error is selected as before.
+  for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) {
+    test(`${engine} ${lang}: an error said before a dialog opened takes no clicks from it`, async (t) => {
+      const { page, errors } = await open(t, lang, "light", 390, "past");
+      const row = page.locator(".row.provider", { hasText: "OfficeAce" }).first();
+      await row.waitFor();
+      const say = (s) => page.evaluate((s) => status(s, "err", 60000), s);
+      const opened = async () => { await row.click(); await page.locator(".editor .mchips .mchip").first().waitFor(); };
+      const closed = async () => { await page.keyboard.press("Escape"); await page.locator("#modal").waitFor({ state: "hidden" }); };
+      // what a press in the middle of the pill lands on
+      const hit = () => page.locator("#status").evaluate((e) => {
+        const r = e.getBoundingClientRect(), at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return at === e ? "status" : at?.closest("#modal") ? "dialog" : "page";
+      });
+      for (const line of ["Codex kann web nicht aus einer Projektdatei lesen", said]) {
+        await say(line);
+        assert.equal(await hit(), "status", "on the page an error takes the pointer, to be selected");
+        await opened();
+        assert.equal(await page.locator("#status").textContent(), line, "still up, to be read");
+        assert.equal(await hit(), "dialog", "a press lands on the dialog under it");
+        await closed();
+        assert.equal(await hit(), "status", "with the dialog closed it is selected again");
+        await opened();
+        await say(line);
+        assert.equal(await hit(), "status", "one said while the dialog is open is the dialog's own");
+        await closed();
+      }
+      assert.deepEqual(errors, []);
+    });
   }
 
   for (const lang of ["en", "zh"]) {

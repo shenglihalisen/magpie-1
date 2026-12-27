@@ -6,8 +6,9 @@
 // Folded cards are one width and one height, in rows that line up: a
 // provider's accounts folded under "All N accounts" are a row too, and
 // accounts each in brief (no All N accounts: their plans differ) take
-// whole rows. A card left open is as tall as what it holds, never cut and
-// never stretched (jen_celeus on X). Unfolding gives the card back as it was.
+// whole rows; in one column, with nothing beside it to line up with, each is
+// as tall as what it holds. So is a card left open, never cut and never
+// stretched (jen_celeus on X). Unfolding gives the card back as it was.
 // Chromium and WebKit, at 1400, 900 and 400px, in every language; no
 // backend, the API is faked here.
 const assert = require("node:assert/strict");
@@ -131,12 +132,36 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(await codex.locator(".quota-windows.brief").count(), 1, "folded: the windows in brief");
       assert.ok(await codex.locator(".quota-windows .quota-track").count() > 0, "folded: the bars are there");
 
+      // #10797 (cdwc233): a multi-account card whose All N accounts strip is
+      // still open is not folded even when all of its accounts are in brief,
+      // and a different-plan card in brief is not stretched while other cards
+      // are open — folding Codex leaves both at their natural heights
+      await page.locator('#subscriptionUsage > [data-key="zai"] .subscription-account:not(.brief) .quota-acct-fold').click();
+      await page.locator('#subscriptionUsage > [data-key="minimax"] .subscription-account:not(.brief) .quota-acct-fold').click();
+      await page.waitForSelector('#subscriptionUsage > [data-key="minimax"][data-folded="n"]');
+      await settle(page);
+      const partial = await boxes(page);
+      apart(partial, "Codex folded, Z.ai All open, MiniMax brief");
+      const zaiOpenAll = partial.find((c) => c.key === "zai");
+      const mmMixed = partial.find((c) => c.key === "minimax");
+      assert.equal(zaiOpenAll.folded, "", `Z.ai with All 2 accounts open is not folded: ${JSON.stringify(zaiOpenAll)}`);
+      assert.ok(zaiOpenAll.bottom - zaiOpenAll.inner < 16, `Z.ai stays tight with Codex folded: ${JSON.stringify(zaiOpenAll)}`);
+      assert.ok(mmMixed.bottom - mmMixed.inner < 16, `MiniMax stays tight in a mixed grid: ${JSON.stringify(mmMixed)}`);
+      // unfolding Codex leaves Z.ai and MiniMax the same height
+      await fold(page, "codex").click();
+      await page.waitForSelector('#subscriptionUsage > [data-key="codex"]:not([data-folded])');
+      await settle(page);
+      const afterUnfold = await boxes(page);
+      assert.ok(Math.abs(afterUnfold.find((c) => c.key === "zai").h - zaiOpenAll.h) <= 1, "Z.ai height unchanged when Codex unfolds");
+      assert.ok(Math.abs(afterUnfold.find((c) => c.key === "minimax").h - mmMixed.h) <= 1, "MiniMax height unchanged when Codex unfolds");
+      await fold(page, "codex").click();
+      await page.waitForSelector('#subscriptionUsage > [data-key="codex"][data-folded]');
+
       // every card folded: the provider of several folds its accounts under
       // All N accounts, the rest from their heads
       for (const key of ["claude", "antigravity", "kimi", "deepseek"]) await fold(page, key).click();
       await page.locator('#subscriptionUsage > [data-key="zai"] .quota-all-fold').click();
-      await page.locator('#subscriptionUsage > [data-key="minimax"] .subscription-account:not(.brief) .quota-acct-fold').click();
-      await page.waitForSelector('#subscriptionUsage > [data-key="minimax"][data-folded="n"]');
+      await page.waitForSelector('#subscriptionUsage > [data-key="zai"][data-folded="1"]');
       await settle(page);
 
       const sameSize = async (what) => {
@@ -177,8 +202,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       for (const width of [900, 400]) {
         await page.setViewportSize({ width, height: 900 });
         await settle(page);
-        const cards = await sameSize(`${width}px`);
-        if (width === 400) assert.ok(cards.every((c) => c.x === cards[0].x), `400px: one column: ${JSON.stringify(cards)}`);
+        if (width === 900) await sameSize("900px");
+        else {
+          const cards = await boxes(page);
+          apart(cards, "400px");
+          assert.ok(cards.every((c) => c.folded && c.x === cards[0].x && c.w === cards[0].w), `400px: folded, in one column: ${JSON.stringify(cards)}`);
+          for (const c of cards) assert.ok(c.bottom - c.inner <= 16, `400px: ${c.key} ends where what it holds does: ${JSON.stringify(c)}`);
+        }
         const sideways = await page.evaluate(() => document.scrollingElement.scrollWidth - innerWidth);
         assert.ok(sideways <= 0, `${width}px: no sideways scroll (${sideways})`);
       }

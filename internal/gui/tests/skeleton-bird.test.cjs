@@ -7,7 +7,7 @@
 // 10-30), and a read of something else never sends it off early.
 // Settings' Loading bird (Yayoi_no_yume on X, a 1-core server) turns it
 // off: no bird comes and nothing looks for skeletons. With it on, the look
-// every 250ms runs only while a skeleton is in the page.
+// every 250ms runs only while a skeleton is in sight.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -62,7 +62,11 @@ async function open(browser, reduced, market, prefs, posted, view = "plugins") {
       return id;
     };
     window.clearInterval = function (id) { looks.live.delete(id); return ci.call(window, id); };
-    new MutationObserver((ms) => { for (const m of ms) for (const n of m.addedNodes) if (n.classList?.contains("sk-bird")) seen.birds++; })
+    // Stamp the first roaming bird in the page's clock, before a late poll
+    new MutationObserver((ms) => { for (const m of ms) for (const n of m.addedNodes) if (n.classList?.contains("sk-bird")) {
+      seen.birds++;
+      if (n.matches(".sk-bird.roam") && seen.birdAt === undefined) seen.birdAt = performance.now();
+    } })
       .observe(document, { childList: true, subtree: true });
     const step = () => {
       const b = document.querySelector(".sk-bird.roam");
@@ -114,14 +118,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       seen.dipsAtGone = seen.dips; seen.goneAt = performance.now(); o.disconnect();
     }).observe(document.body, { childList: true, subtree: true }));
     await page.locator(".sk-bird.roam").waitFor({ state: "attached", timeout: 3000 });
-    const at = await page.evaluate(() => performance.now());
     release();
     await page.waitForFunction(() => seen.goneAt, null, { timeout: 3000 });
-    const { dipsAtGone, goneAt } = await page.evaluate(() => seen);
+    const { dipsAtGone, birdAt, goneAt } = await page.evaluate(() => seen);
+    const elapsed = goneAt - birdAt;
     assert.ok(dipsAtGone > 0, "the bird landed on a bar before the skeletons went");
     // drop 300ms, three landings 220ms each, two hops 340ms each: ~1.64s
-    assert.ok(goneAt - at > 1300, `the load waited for three landings (${Math.round(goneAt - at)}ms)`);
-    assert.ok(goneAt - at < 3500, `and no longer (${Math.round(goneAt - at)}ms)`);
+    assert.ok(elapsed > 1300, `the load waited for three landings (${Math.round(elapsed)}ms)`);
+    assert.ok(elapsed < 3500, `and no longer (${Math.round(elapsed)}ms)`);
     await page.waitForFunction(() => !document.querySelector(".sk-bird"), null, { timeout: 2000 });
     assert.deepEqual(errors, []);
   });
@@ -189,6 +193,22 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     await page.waitForFunction((n) => looks.made === n + 1 && looks.live.size === 1, made);
     await page.evaluate(() => document.getElementById("late-sk").remove());
     await page.waitForFunction(() => looks.live.size === 0);
+    assert.deepEqual(errors, []);
+  });
+
+  test(engine + ": skeletons left on a page that isn't up are not looked for, and are again once it is", async (t) => {
+    const browser = await launch();
+    t.after(() => browser.close());
+    const { page, errors } = await open(browser, false, () => new Promise(() => {}));
+    await page.locator("#view-plugins .pm-card.ghost").first().waitFor();
+    await page.waitForFunction(() => looks.live.size === 1);
+    const go = (v) => page.evaluate((v) => document.querySelector(`button[data-view=${v}]`).click(), v);
+    await go("masking");
+    await page.waitForFunction(() => !document.querySelector(".sk-bird") && looks.live.size === 0);
+    assert(await page.locator("#view-plugins .pm-card.ghost").count() > 0, "no skeleton was left");
+    const was = await page.evaluate(() => ({ birds: seen.birds, made: looks.made }));
+    await go("plugins");
+    await page.waitForFunction(({ birds, made }) => looks.made > made && seen.birds > birds, was);
     assert.deepEqual(errors, []);
   });
 

@@ -4,7 +4,7 @@
 // this computer's agents' files (ownSessionsOff). The server says so with
 // reads.gateway, so the page never asks which agents' history to read
 // (there is none to read), its empty state speaks of the gateway's
-// sessions, and Settings › Privacy leaves out the rows for agents' session
+// sessions, and Settings › Privacy & Security leaves out the rows for agents' session
 // history. Every language, Chromium and WebKit, a narrow window; the API
 // is faked.
 const assert = require("node:assert/strict");
@@ -46,8 +46,8 @@ function serve(lang, { sessions }) {
 
 const words = {
   en: { empty: "The sessions of agents on other computers that use this gateway show up here, by the folder they ran in.", head: "Agents' session history", share: "Sharing" },
-  zh: { empty: "其他电脑上通过此网关的智能体会话按运行目录列在这里。", head: "智能体的会话历史" },
-  "zh-TW": { empty: "其他電腦上透過此閘道的智慧體會話按執行目錄列在這裡。", head: "智慧體的會話歷史" },
+  zh: { empty: "其他电脑上通过此网关的 Agent 会话按运行目录列在这里。", head: "Agent 的会话历史" },
+  "zh-TW": { empty: "其他電腦上透過此閘道的 Agent 會話按執行目錄列在這裡。", head: "Agent 的會話歷史" },
   ja: { empty: "このゲートウェイを使う他のコンピュータのエージェントのセッションが、実行されたフォルダごとにここに表示されます。", head: "エージェントのセッション履歴" },
   de: { empty: "Sitzungen der Agenten auf anderen Computern, die diesen Zugangspunkt nutzen, erscheinen hier, gruppiert nach dem Ordner, in dem sie liefen.", head: "Sitzungsverlauf der Agenten" },
 };
@@ -104,7 +104,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await fits(page, "#view-sessions");
       assert.deepEqual(errors, []);
     });
-    test(`${engine} ${lang} ${width}px: Settings › Privacy has no rows for this computer's session history in gateway mode`, async (t) => {
+    test(`${engine} ${lang} ${width}px: Settings › Privacy & Security has no rows for this computer's session history in gateway mode`, async (t) => {
       const { page, errors } = await open(engine, width, t);
       const asked = [];
       page.on("request", (r) => { if (new URL(r.url()).pathname === "/api/sessions/reads") asked.push(r.method()); });

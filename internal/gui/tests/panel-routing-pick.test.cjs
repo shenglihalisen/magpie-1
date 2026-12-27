@@ -58,6 +58,7 @@ function serve(lang, picks) {
       pick = body.pick;
       return json(groupsOf(pick));
     }
+    if (url.pathname === "/api/groups/saved") return json({}); // what every group saved, at the top of the panel (saved.js)
     if (url.pathname.startsWith("/api/groups/")) { picks.push({ wrong: url.pathname }); return json(groupsOf(pick)); }
     if (url.pathname === "/api/groups") return json(groupsOf(pick));
     if (url.pathname === "/api/providers") return json({ providers: [], gateway: { running: true, window: true } });
@@ -73,7 +74,7 @@ function serve(lang, picks) {
 
 const want = {
   en: { head: "Model every request goes to", note: "no provider serves it now" },
-  zh: { head: "所有请求发往的模型", note: "当前没有提供商可用" },
+  zh: { head: "所有请求发往的模型", note: "当前没有供应商可用" },
   "zh-TW": { head: "所有請求發往的模型", note: "目前沒有供應商可用" },
   ja: { head: "すべてのリクエストの送信先モデル", note: "現在使えるプロバイダーなし" },
   de: { head: "Modell, an das jede Anfrage geht", note: "derzeit von keinem Anbieter bedient" },

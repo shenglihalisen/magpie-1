@@ -209,12 +209,24 @@ var relayCheckTools = json.RawMessage(`[{"type":"function","function":{"name":"g
 // gateway and reads its reply: the text, or the tool calls as
 // name(arguments), and the last answered try's usage record.
 func (s *Server) relayCall(ctx context.Context, ref, prompt string, tools bool) RelayPart {
+	p, _ := s.relayCallRec(ctx, ref, prompt, "", tools, "", nil)
+	return p
+}
+
+// relayCallRec is relayCall pinned to the account pin names
+// (AccountHeader), none for "", with the answered try's record, nil for
+// none. effort is the level it asks for, "" for the model's own default.
+// hear, nil for none, hears the top_p its reply names.
+func (s *Server) relayCallRec(ctx context.Context, ref, prompt, effort string, tools bool, pin string, hear *topPHearing) (RelayPart, *usage.Record) {
 	var p RelayPart
 	body := map[string]any{
 		"model":      ref,
 		"stream":     true,
-		"max_tokens": 400,
+		"max_tokens": replyRoom(400, effort),
 		"messages":   []map[string]string{{"role": "user", "content": prompt}},
+	}
+	if effort != "" {
+		body["reasoning_effort"] = effort
 	}
 	if tools {
 		body["tools"] = relayCheckTools
@@ -226,6 +238,13 @@ func (s *Server) relayCall(ctx context.Context, ref, prompt string, tools bool) 
 	req.RemoteAddr = "127.0.0.1:0"
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+TokenFor(CheckAgent))
+	if pin != "" {
+		req.Header.Set(AccountHeader, pin)
+	}
+	if hear != nil {
+		l := &headerLog{in: req.Header.Clone(), hear: hear.answered}
+		req = req.WithContext(context.WithValue(ctx, headerLogKey{}, l))
+	}
 	start := time.Now()
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
@@ -252,10 +271,12 @@ func (s *Server) relayCall(ctx context.Context, ref, prompt string, tools bool) 
 	recs := tap.recs
 	tap.mu.Unlock()
 	p.Tries = len(recs)
+	var answered *usage.Record
 	for _, r := range recs {
 		if r.Failed() || r.Status >= 400 {
 			continue
 		}
+		answered = &r
 		p.By = r.Provider
 		if r.Served != "" {
 			p.Served = r.Served
@@ -269,7 +290,7 @@ func (s *Server) relayCall(ctx context.Context, ref, prompt string, tools bool) 
 	if len(p.Got) > 400 {
 		p.Got = p.Got[:400] + "…"
 	}
-	return p
+	return p, answered
 }
 
 // readChatStream reads a Chat Completions stream: its text, its tool calls

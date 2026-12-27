@@ -4,7 +4,7 @@ package provider
 // sub2api tells each key the rate its group bills at against the official
 // price, at GET /v1/sub2api/billing, and relays sell their credit at
 // different prices (¥1 for $1 at one, ¥7 for $100 at another). The user
-// says once, on the provider, what a relay dollar cost them (TopUpRate),
+// says once, on the provider, what a relay dollar cost them in US dollars (TopUpRate),
 // and each key bills at its group's rate times that, read again every few
 // hours, so a relay changing its prices needs nothing typed again.
 //
@@ -32,6 +32,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/yetone/magpie/internal/appdir"
 )
 
 // sub2APIKeyBilling is sub2api's query for the rate a key's group bills at
@@ -49,7 +51,7 @@ var (
 )
 
 // TopUpRateOK says what is wrong with a provider's top-up rate, "" when
-// nothing: above 0 up to 1000, at most four decimals (¥5 for $70 is
+// nothing: above 0 up to 1000, at most four decimals ($5 for $70 is
 // 0.0714). None (0) is no rate: no key's group rate is read.
 func TopUpRateOK(r float64) string {
 	if math.IsNaN(r) || r < 0 || r > 1000 {
@@ -89,6 +91,60 @@ type keyRateRead struct {
 	At     time.Time `json:"at"`
 	Err    string    `json:"err,omitempty"`
 	Origin string    `json:"origin,omitempty"`
+	// Peak is the group's peak hours as the last good read gave them,
+	// nil for none: a reading kept before they were read has none
+	Peak *keyRatePeak `json:"peak,omitempty"`
+	// Kind is what Rate is: "" a sub2api group's rate on the official
+	// price, keyKindNewAPI a new-api group's ratio on the relay's own
+	// prices (relay_price_read.go)
+	Kind string `json:"kind,omitempty"`
+}
+
+// keyRatePeak is a sub2api group's peak hours (#7286): from Start up to
+// End, "HH:MM" on the relay's clock (Zone, a time zone name), its calls
+// bill at Rate times the group's rate. sub2api judges a window within
+// one day (backend/internal/service/group.go, PeakMultiplierAt), so one
+// whose start isn't before its end bills no peak, as it does there.
+type keyRatePeak struct {
+	Start string  `json:"start"`
+	End   string  `json:"end"`
+	Rate  float64 `json:"rate"`
+	Zone  string  `json:"zone"`
+	loc   *time.Location
+}
+
+// resolve says whether k is a peak magpie can place, and loads its zone.
+// A zone that names no place ("", or "Local", which sub2api sends when
+// it was given none and LoadLocation would read as this computer's), one
+// this computer doesn't know, a window across midnight and a multiplier
+// of 0 or less are none: the key bills at its group rate at every hour,
+// as it did before peaks were read. A multiplier of 0 is a free peak in
+// sub2api, which a window's rate can't say (RateAt's 0 is no window).
+func (k *keyRatePeak) resolve() bool {
+	start, ok1 := ParseClock(k.Start)
+	end, ok2 := ParseClock(k.End)
+	if !ok1 || !ok2 || start >= end || end >= 1440 {
+		return false
+	}
+	if math.IsNaN(k.Rate) || math.IsInf(k.Rate, 0) || k.Rate <= 0 {
+		return false
+	}
+	name := strings.TrimSpace(k.Zone)
+	if name == "" || name == "Local" {
+		return false
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return false
+	}
+	k.loc = loc
+	return true
+}
+
+// window is k as a window on its key's price: RateAt multiplies the
+// rate of the provider's own window that holds a call by it.
+func (k *keyRatePeak) window() RateWindow {
+	return RateWindow{Start: k.Start, End: k.End, Rate: k.Rate, zone: k.loc}
 }
 
 var keyRates struct {
@@ -97,7 +153,7 @@ var keyRates struct {
 	path string                 // the file m was read from
 }
 
-func keyRatesPath() string { return filepath.Join(filepath.Dir(Path()), "key-rates.json") }
+func keyRatesPath() string { return appdir.Join(filepath.Dir(Path()), "key-rates.json") }
 
 func keyRateKey(providerID, keyID string) string {
 	return providerID + " " + strings.ToLower(keyID)
@@ -116,6 +172,9 @@ func keyRatesLocked() map[string]keyRateRead {
 		var saved map[string]keyRateRead
 		if json.Unmarshal(b, &saved) == nil {
 			for k, v := range saved {
+				if v.Peak != nil && !v.Peak.resolve() {
+					v.Peak = nil
+				}
 				keyRates.m[k] = v
 			}
 		}
@@ -141,13 +200,30 @@ func readKeyRate(providerID, keyID string) (float64, bool) {
 	keyRates.Lock()
 	defer keyRates.Unlock()
 	r, ok := keyRatesLocked()[keyRateKey(providerID, keyID)]
-	return r.Rate, ok && r.Known
+	return r.Rate, ok && r.Known && r.Kind == ""
+}
+
+// readKeyPeak is the peak hours last read for the key keyID of the
+// provider id, nil for none.
+func readKeyPeak(providerID, keyID string) *keyRatePeak {
+	if providerID == "" || keyID == "" {
+		return nil
+	}
+	keyRates.Lock()
+	defer keyRates.Unlock()
+	if r, ok := keyRatesLocked()[keyRateKey(providerID, keyID)]; ok && r.Known && r.Kind == "" {
+		return r.Peak
+	}
+	return nil
 }
 
 // KeyRatesKey names the group rates read so far by what they are, for a
 // cache of costs to be built again when one changes: a read that found
-// the same rates leaves it as it was.
-func KeyRatesKey() string {
+// the same rates leaves it as it was. The models a model is priced like
+// are in it too (priceLinksKey), as they price calls the same way.
+func KeyRatesKey() string { return groupRatesKey() + priceLinksKey() + relayPricesKey() }
+
+func groupRatesKey() string {
 	keyRates.Lock()
 	defer keyRates.Unlock()
 	m := keyRatesLocked()
@@ -157,7 +233,16 @@ func KeyRatesKey() string {
 	ks := make([]string, 0, len(m))
 	for k, r := range m {
 		if r.Known {
-			ks = append(ks, k+"="+strconv.FormatFloat(r.Rate, 'g', -1, 64))
+			v := k + "=" + strconv.FormatFloat(r.Rate, 'g', -1, 64)
+			if r.Kind != "" {
+				v += " " + r.Kind
+			}
+			if pk := r.Peak; pk != nil {
+				// only a reading with a peak adds to it, so the key of
+				// one without stays what it was
+				v += "@" + pk.Start + "-" + pk.End + "x" + strconv.FormatFloat(pk.Rate, 'g', -1, 64) + " " + pk.Zone
+			}
+			ks = append(ks, v)
 		}
 	}
 	if len(ks) == 0 {
@@ -197,13 +282,18 @@ func keyRateOrigin(p Provider) string {
 	return ""
 }
 
-// sub2APIBilling is the part of sub2api's reply read: schema 1's object
-// and the rate it resolved for the key (its group's, or the user's own on
-// that group).
+// sub2APIBilling is the part of sub2api's reply read: schema 1's object,
+// the rate it resolved for the key (its group's, or the user's own on
+// that group), and its group's peak hours, given while they are on.
 type sub2APIBilling struct {
 	Object                 string   `json:"object"`
 	ResolvedRateMultiplier *float64 `json:"resolved_rate_multiplier"`
 	GroupRateMultiplier    *float64 `json:"group_rate_multiplier"`
+	PeakRateEnabled        bool     `json:"peak_rate_enabled"`
+	PeakStart              *string  `json:"peak_start"`
+	PeakEnd                *string  `json:"peak_end"`
+	PeakRateMultiplier     *float64 `json:"peak_rate_multiplier"`
+	Timezone               *string  `json:"timezone"`
 }
 
 // parseKeyBilling is the rate in a reply of sub2api's billing query; an
@@ -226,13 +316,27 @@ func parseKeyBilling(b []byte) (float64, error) {
 	return *rate, nil
 }
 
+// keyPeakOf is the group's peak hours in a reply parseKeyBilling read,
+// nil when it bills by none.
+func keyPeakOf(b []byte) *keyRatePeak {
+	var r sub2APIBilling
+	if json.Unmarshal(b, &r) != nil || !r.PeakRateEnabled || r.PeakStart == nil || r.PeakEnd == nil || r.PeakRateMultiplier == nil || r.Timezone == nil {
+		return nil
+	}
+	k := &keyRatePeak{Start: *r.PeakStart, End: *r.PeakEnd, Rate: *r.PeakRateMultiplier, Zone: *r.Timezone}
+	if !k.resolve() {
+		return nil
+	}
+	return k
+}
+
 // askKeyRate asks origin's billing query with p's key.
-func askKeyRate(ctx context.Context, p Provider, origin string) (float64, error) {
+func askKeyRate(ctx context.Context, p Provider, origin string) (float64, *keyRatePeak, error) {
 	ctx, cancel := context.WithTimeout(p.Via(ctx), 20*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+sub2APIKeyBilling, nil)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	for k, v := range AuthHeaders(p, Chat) {
 		req.Header.Set(k, v)
@@ -243,14 +347,15 @@ func askKeyRate(ctx context.Context, p Provider, origin string) (float64, error)
 	req.Header.Set("Accept", "application/json")
 	res, err := Keyed(http.DefaultClient).Do(req)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	defer res.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
 	if res.StatusCode >= 300 {
-		return 0, fmt.Errorf("%s", res.Status)
+		return 0, nil, fmt.Errorf("%s", res.Status)
 	}
-	return parseKeyBilling(b)
+	rate, err := parseKeyBilling(b)
+	return rate, keyPeakOf(b), err
 }
 
 // keyRateJob is one key to read.
@@ -304,11 +409,27 @@ func keyRatesDue(now time.Time) []keyRateJob {
 // keeps what each answered. A failed read keeps the rate read before, if
 // any, and is tried again sooner.
 func readKeyRatesDue(ctx context.Context) {
+	priced := map[string]bool{} // providers whose relay's prices were asked this pass
 	for _, j := range keyRatesDue(time.Now()) {
 		if ctx.Err() != nil {
 			return
 		}
-		rate, err := askKeyRate(ctx, j.p, j.origin)
+		rate, peak, err := askKeyRate(ctx, j.p, j.origin)
+		kind := ""
+		if err != nil && !sub2APIKeyLimits(j.p) {
+			// not sub2api: a new-api relay's group ratio, on its own
+			// prices (relay_price_read.go)
+			if !priced[j.p.ID] {
+				priced[j.p.ID] = true
+				readRelayPrices(ctx, j.p, j.origin)
+			}
+			g, nerr := askNewAPIGroup(ctx, j.p, j.origin)
+			if nerr == nil {
+				rate, peak, err, kind = g, nil, nil, keyKindNewAPI
+			} else {
+				err = fmt.Errorf("%v; as new-api: %v", err, nerr)
+			}
+		}
 		keyRates.Lock()
 		m := keyRatesLocked()
 		r := m[j.key]
@@ -319,7 +440,7 @@ func readKeyRatesDue(ctx context.Context) {
 		if err != nil {
 			r.Err = Mask(j.p.Key) + ": " + strings.ReplaceAll(err.Error(), j.p.Key, Mask(j.p.Key))
 		} else {
-			r.Rate, r.Known, r.Err = rate, true, ""
+			r.Rate, r.Known, r.Err, r.Peak, r.Kind = rate, true, "", peak, kind
 		}
 		m[j.key] = r
 		saveKeyRatesLocked()

@@ -2,9 +2,13 @@ package cli
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -146,12 +150,12 @@ func TestArtifactsShareCommand(t *testing.T) {
 	artifactsSandbox(t)
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/owner") {
-			w.Write([]byte(`{"code":"c0de","url":"https://usemagpie.ai/a/abcdefghijklmnop#owner=c0de"}`))
+			w.Write([]byte(`{"code":"c0de","url":"https://magpieusercontent.com/a/abcdefghijklmnop#owner=c0de"}`))
 			return
 		}
 		if r.Method == http.MethodPost {
 			w.WriteHeader(http.StatusCreated)
-			w.Write([]byte(`{"id":"abcdefghijklmnop","url":"https://usemagpie.ai/a/abcdefghijklmnop","token":"tok","version":1}`))
+			w.Write([]byte(`{"id":"abcdefghijklmnop","url":"https://magpieusercontent.com/a/abcdefghijklmnop","token":"tok","version":1}`))
 			return
 		}
 		w.Write([]byte(`{"deleted":true}`))
@@ -164,7 +168,7 @@ func TestArtifactsShareCommand(t *testing.T) {
 		return b.String(), err
 	}
 	a, _ := artifact.PublishPage(artifact.Publish{Page: []byte("<title>Plan</title>")})
-	const link = "https://usemagpie.ai/a/abcdefghijklmnop"
+	const link = "https://magpieusercontent.com/a/abcdefghijklmnop"
 	if _, err := run("unshare", a.ID); err == nil {
 		t.Fatal("unshared one never shared")
 	}
@@ -195,5 +199,99 @@ func TestArtifactsShareCommand(t *testing.T) {
 	}
 	if out, _ := run(); strings.Contains(out, "shared:") {
 		t.Fatalf("still listed as shared:\n%s", out)
+	}
+}
+
+// share --lan and unshare --lan are the window's share on the local
+// network, apart from the link on usemagpie.ai.
+func TestArtifactsLANCommand(t *testing.T) {
+	artifactsSandbox(t)
+	run := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		err := artifactsTo(&out, args, time.Now())
+		return out.String(), err
+	}
+	a, err := artifact.PublishPage(artifact.Publish{Title: "Plan", Page: []byte("<!doctype html><p>one")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run("unshare", a.ID, "--lan"); err == nil {
+		t.Fatalf("stopped one that isn't shared: %q", out)
+	}
+	for _, args := range [][]string{{"share", "--lan"}, {"share", a.ID + "@1", "--lan"}, {"delete", a.ID, "--lan"}, {"share", a.ID, "--lna"}} {
+		if out, err := run(args...); err == nil {
+			t.Fatalf("%v: %q", args, out)
+		}
+	}
+	if l, err := artifact.LANShared(a.ID); err != nil || l != nil {
+		t.Fatal("shared by a command that was refused", l, err)
+	}
+	if why := artifact.LANCant(); why != "" {
+		if out, err := run("share", a.ID, "--lan"); err == nil {
+			t.Fatalf("shared where it can't be (%s): %q", why, out)
+		}
+		return
+	}
+	// no gateway serves in this test, and it says so
+	if out, err := run("share", a.ID, "--lan"); err != nil || !strings.Contains(out, "on the local network") || !strings.Contains(out, "gateway is running") {
+		t.Fatalf("share --lan: %q %v", out, err)
+	}
+	if sh, err := artifact.Shared(a.ID); err != nil || sh != nil {
+		t.Fatalf("share --lan shared it on usemagpie.ai: %+v %v", sh, err)
+	}
+	// shared on another network than the one it is on now, it has a new link
+	lan := filepath.Join(artifact.Dir(), a.ID, "lan.json")
+	b, err := os.ReadFile(lan)
+	there := regexp.MustCompile(`"nets": ?\[[^\]]*\]`).ReplaceAll(b, []byte(`"nets":["192.0.2.0/24"]`))
+	if err != nil || bytes.Equal(there, b) {
+		t.Fatalf("lan.json: %s %v", b, err)
+	}
+	if err := os.WriteFile(lan, there, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run("share", a.ID, "--lan"); err != nil || !strings.Contains(out, "it was shared on another network") {
+		t.Fatalf("share --lan on another network: %q %v", out, err)
+	}
+	if out, err := run("share", a.ID, "--lan"); err != nil || strings.Contains(out, "another network") {
+		t.Fatalf("share --lan again: %q %v", out, err)
+	}
+	if out, _ := run(); !strings.Contains(out, "shared on the local network") {
+		t.Fatalf("list:\n%s", out)
+	}
+	if out, _ := run("--json"); !strings.Contains(out, `"lan": true`) {
+		t.Fatalf("--json:\n%s", out)
+	}
+	if out, err := run("unshare", a.ID); err == nil || !strings.Contains(err.Error(), "--lan") {
+		t.Fatalf("unshare of one on the local network only: %q %v", out, err)
+	}
+	if out, err := run("unshare", "--lan", a.ID); err != nil || !strings.Contains(out, "isn't shared on the local network any more") {
+		t.Fatalf("unshare --lan: %q %v", out, err)
+	}
+	if out, _ := run(); strings.Contains(out, "local network") {
+		t.Fatalf("still listed as shared:\n%s", out)
+	}
+}
+
+// An import says when the page's server code stayed with its author, and
+// only then.
+func TestArtifactsImportCommand(t *testing.T) {
+	artifactsSandbox(t)
+	caps := map[string]any{"db": map[string]any{}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"title": "Plan", "version": 1, "capabilities": caps,
+			"files": []map[string]string{{"path": artifact.Page, "contentBase64": base64.StdEncoding.EncodeToString([]byte("<!doctype html><p>one"))}}})
+	}))
+	defer srv.Close()
+	for _, stayed := range []bool{false, true} {
+		if stayed {
+			caps["server"] = map[string]any{"entry": "_server.js"}
+		}
+		var out bytes.Buffer
+		if err := artifactsTo(&out, []string{"import", srv.URL + "/a/abcdefghijklmnop"}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if got := out.String(); !strings.Contains(got, "✓ imported Plan") || strings.Contains(got, artifact.CodeStays+"\n") != stayed {
+			t.Errorf("its code stayed %v: %q", stayed, got)
+		}
 	}
 }

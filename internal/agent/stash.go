@@ -8,9 +8,9 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"sync"
 
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/lastgood"
 	"github.com/yetone/magpie/internal/provider"
@@ -26,7 +26,23 @@ import (
 // file that doesn't parse (edited by hand, or half written by an older
 // magpie) is copied aside before it is written over, so what it held can
 // still be got back.
-var stashMu sync.Mutex
+//
+// stashMu holds stash.json's file lock too (filelock.Mutex): the gateway
+// that runs all day and a magpie run from a terminal, a script or the
+// GUI's own process each change the stash, and a process-local lock let
+// the later whole-file write go out with what it had read before the
+// other's change. The record of what magpie wrote went with it while the
+// value stayed in the agent's config, which then read as the user's
+// ever after: Claude Code's modelSettings rows held a 1M model at
+// 272000 with claude.model_budgets gone (#4574).
+//
+// A look that writes nothing (peek, unstashPeek, avibeStashed) reads
+// without it: stash.json is only ever replaced whole (edit.WriteAtomic),
+// so a read sees one whole file, and the lock would make stash.json.lock
+// where a generation for another computer must leave this one as it was
+// (TestGenerateIsTheAdapters, #7002), and wait on another magpie for
+// nothing.
+var stashMu = filelock.Mutex{Path: func() string { return stashPath() + ".lock" }}
 
 func stashPath() string { return filepath.Join(filepath.Dir(provider.Path()), "stash.json") }
 
@@ -86,8 +102,10 @@ func stashReadChecked(read func(kind, path string, parse func([]byte) (map[strin
 // aside first. The caller holds stashMu.
 func stashWrite(m map[string]string) error {
 	// a generation's values (gen.go) are never written: they live in
-	// memory for the run, and stash.json is left as it was
-	if m = withoutGen(m); maps.Equal(m, stashRead(filememo.ReadNow[map[string]string])) && genStashHeld() {
+	// memory for the run, and stash.json is left as it was. Skip rewriting
+	// whenever valid stash.json on disk already matches m (#10459).
+	m = withoutGen(m)
+	if cur, err := stashReadChecked(filememo.ReadNow[map[string]string]); (err == nil || (errors.Is(err, fs.ErrNotExist) && genStashHeld())) && maps.Equal(m, cur) {
 		return nil
 	}
 	b, err := json.MarshalIndent(m, "", "  ")
@@ -116,8 +134,13 @@ func stashWrite(m map[string]string) error {
 }
 
 func stash(kv map[string]string) {
+	_ = stashSave(kv)
+}
+
+// stashSave lets callers abort before overwriting the original config.
+func stashSave(kv map[string]string) error {
 	if kv = genStash(kv); len(kv) == 0 {
-		return
+		return nil
 	}
 	stashMu.Lock()
 	defer stashMu.Unlock()
@@ -129,7 +152,23 @@ func stash(kv map[string]string) {
 			m[k] = v
 		}
 	}
-	stashWrite(m)
+	return stashWrite(m)
+}
+
+// onceThen is edit.Once for a change magpie records in the stash: what fn
+// hands to then runs once the file is written, so a write that fails leaves
+// no record of what isn't in the file.
+func onceThen(path string, fn func(file string, then func(func())) error) error {
+	var after []func()
+	if err := edit.Once(path, func(file string) error {
+		return fn(file, func(f func()) { after = append(after, f) })
+	}); err != nil {
+		return err
+	}
+	for _, f := range after {
+		f()
+	}
+	return nil
 }
 
 // forget drops stashed values without restoring them.
@@ -164,10 +203,9 @@ func unstash(key string) string {
 // peek reads stashed values without taking them out, for a change that
 // writes the config first and only then takes the originals out of the
 // stash (#4258): a write that fails leaves them stashed for the next try.
-func peek(keys ...string) map[string]string {
-	stashMu.Lock()
-	defer stashMu.Unlock()
-	m := stashLoad()
+func peek(keys ...string) map[string]string { return peekIn(stashLoad(), keys) }
+
+func peekIn(m map[string]string, keys []string) map[string]string {
 	out := make(map[string]string, len(keys))
 	for _, k := range keys {
 		if v := m[k]; v != "" {

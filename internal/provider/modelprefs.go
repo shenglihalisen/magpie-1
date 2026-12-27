@@ -2,6 +2,8 @@ package provider
 
 import (
 	"cmp"
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -236,8 +238,8 @@ var Levels = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"
 // SetModelEfforts keeps only these of a provider's model's reasoning
 // levels in the lists magpie hands out; none, or all it has, offers them
 // all again. They must be levels the model has — or, for a model whose
-// levels aren't known, any of Levels, which it is given; none takes them
-// away.
+// levels aren't known, any of Levels, which it is given, and Persistent
+// where p can say it (HandLevels); none takes them away.
 func SetModelEfforts(ref string, efforts []string) error {
 	_, err := ChangeModelEfforts(ref, efforts)
 	return err
@@ -301,8 +303,8 @@ func keptEfforts(p *Provider, model string, efforts []string) ([]string, error) 
 		if e == "" {
 			continue
 		}
-		if len(all) == 0 && !slices.Contains(Levels, e) {
-			return nil, fmt.Errorf("%q is not a reasoning level (they are %s)", e, strings.Join(Levels, ", "))
+		if len(all) == 0 && !slices.Contains(p.HandLevels(model), e) {
+			return nil, p.notHandLevel(model, e)
 		}
 		if len(all) > 0 && !slices.Contains(all, e) {
 			return nil, fmt.Errorf("%s/%s has no reasoning level %q (it has %s)", p.ID, model, e, strings.Join(all, ", "))
@@ -359,6 +361,9 @@ func setModelReasonless(ref string, on bool) (bool, error) {
 // Reasonless reports whether the user said pid's model takes no reasoning
 // ask (SetModelReasonless).
 func Reasonless(pid, model string) bool {
+	if s := heldSettingsRef(); s != nil {
+		return s.ModelReasonless[pid+"/"+model]
+	}
 	return heldSettings().ModelReasonless[pid+"/"+model]
 }
 
@@ -383,7 +388,7 @@ func effortsKept(all, kept []string) []string {
 		return all
 	}
 	if len(all) == 0 {
-		return slices.DeleteFunc(slices.Clone(Levels), func(e string) bool { return !slices.Contains(kept, e) })
+		return slices.DeleteFunc(slices.Clone(anyLevels), func(e string) bool { return !slices.Contains(kept, e) })
 	}
 	out := slices.DeleteFunc(slices.Clone(all), func(e string) bool { return !slices.Contains(kept, e) })
 	if len(out) == 0 {
@@ -462,6 +467,15 @@ func setModelAPI(ref, api string) (bool, error) {
 	} else if proto != "" {
 		if !modelAPI(proto) {
 			return false, fmt.Errorf("a model's API is chat, responses, anthropic, gemini or decide (System One), not %q", api)
+		}
+		// a Mistral key's kind decides whether it has Responses: asked
+		// here when not known yet, as after a restart, and said plainly
+		// when it isn't a Studio key's (mistral_responses.go); whoami's
+		// wait (mistralKindWait) bounds it
+		if proto == Responses {
+			if err := p.MistralResponsesRefused(context.Background()); err != nil {
+				return false, err
+			}
 		}
 		if p.Base(proto) == "" {
 			return false, fmt.Errorf("%s has no %s URL to ask %s on: add it under More endpoints first", p.ID, proto, model)
@@ -559,10 +573,30 @@ func (p Provider) decideSetModels() []catalog.Model {
 	return out
 }
 
+// WithModelAPIs returns a copy of p whose per-model API overrides take
+// precedence over saved settings for in-memory probes (testing a model in the
+// editor after changing its API and before clicking Save). An empty protocol
+// clears a saved override back to Auto.
+func (p Provider) WithModelAPIs(apis map[string]Protocol) Provider {
+	if len(apis) == 0 {
+		return p
+	}
+	p.modelAPIs = maps.Clone(apis)
+	return p
+}
+
 // apiSet is the API the user set model to be asked on, false with
 // none.
 func (p Provider) apiSet(model string) (Protocol, bool) {
-	proto := Protocol(heldSettings().ModelAPIs[p.ID+"/"+model])
+	if proto, ok := p.modelAPIs[model]; ok {
+		return proto, proto != ""
+	}
+	var proto Protocol
+	if s := heldSettingsRef(); s != nil {
+		proto = Protocol(s.ModelAPIs[p.ID+"/"+model])
+	} else {
+		proto = Protocol(heldSettings().ModelAPIs[p.ID+"/"+model])
+	}
 	return proto, proto != ""
 }
 
@@ -608,7 +642,8 @@ type ModelPref struct {
 	Price      *catalog.Price `json:"price,omitempty"`
 	OwnPrice   bool           `json:"ownPrice,omitempty"`
 	// Kind is what the model makes, as SetModelKind takes it: "image",
-	// "video", or "" for what its vendor's list and name say (#1399)
+	// "video", "speech", "transcription", or "" for what its vendor's
+	// list and name say (#1399)
 	Kind *string `json:"kind,omitempty"`
 	// ID is the id the model is listed by at its provider, as SetModelID
 	// takes it: "" for the provider's own. It is applied after every
@@ -623,6 +658,9 @@ type ModelPref struct {
 	// Tier is the model's own speed, as SetModelTier: "" usual, "priority"
 	// or "ultrafast".
 	Tier *string `json:"tier,omitempty"`
+	// Note is the model's own one-line note, as SetModelNote: shown in
+	// Claude Desktop's model menu only.
+	Note *string `json:"note,omitempty"`
 	// Override is the reasoning levels the model takes, in place of its
 	// vendor's list's (#8107), as `magpie model spec --reasoning-override`
 	// takes them: none gives the vendor's back
@@ -655,7 +693,25 @@ func SetModelPrefs(pid string, prefs map[string]ModelPref) error {
 	err := func() error {
 		for _, model := range slices.Sorted(maps.Keys(prefs)) {
 			m, ref := prefs[model], pid+"/"+model
-			// the levels it takes first: those it keeps are of them
+			// the API it is asked on first, which says whether it can be
+			// given Persistent (CanSayPersistent)
+			if m.API != nil {
+				if err := set(setModelAPI(ref, *m.API)); err != nil {
+					return err
+				}
+			}
+			// a tick of Persistent beside an API with no word for it goes
+			// without saying, as a level kept from before does: the page
+			// greys it once that API is picked
+			for _, l := range []**[]string{&m.Override, &m.Efforts} {
+				if *l == nil || !slices.Contains(**l, PersistentEffort) {
+					continue
+				}
+				if p, id, err := splitRef(ref); err == nil {
+					*l = new(p.Sayable(id, **l))
+				}
+			}
+			// then the levels it takes: those it keeps are of them
 			if m.Override != nil {
 				if err := set(setModelEffortOverride(ref, *m.Override)); err != nil {
 					return err
@@ -690,11 +746,6 @@ func SetModelPrefs(pid string, prefs map[string]ModelPref) error {
 					return err
 				}
 			}
-			if m.API != nil {
-				if err := set(setModelAPI(ref, *m.API)); err != nil {
-					return err
-				}
-			}
 			if m.Same != nil {
 				if err := set(setModelSame(ref, *m.Same)); err != nil {
 					return err
@@ -710,6 +761,12 @@ func SetModelPrefs(pid string, prefs map[string]ModelPref) error {
 			// its requests
 			if m.System != nil {
 				if _, err := setModelSystemPrompt(ref, *m.System); err != nil {
+					return err
+				}
+			}
+			// nor is its note, which only the gateway's model list reads
+			if m.Note != nil {
+				if _, err := setModelNote(ref, *m.Note); err != nil {
 					return err
 				}
 			}
@@ -842,9 +899,66 @@ func setModelSame(ref, same string) (bool, error) {
 	return true, nil
 }
 
+// priceLinksKey names the models the user said a model is the same as or
+// priced like (settings' ModelSameAs: the provider editor's Same as and
+// Usage's Set price…), "" with none. A model no list prices is counted at
+// that one's whole price, cache read and write included (SamePriceIn), so
+// a cache of costs keyed on it prices past calls again when a link is
+// made, changed or taken away: Usage → Requests kept such calls unpriced
+// (StudyingPython on X). It is in KeyRatesKey, as the request index's own
+// files are what its disk cache is named by (rowSource).
+func priceLinksKey() string {
+	same := heldSettings().ModelSameAs
+	if len(same) == 0 {
+		return ""
+	}
+	b, _ := json.Marshal(same)
+	return "|same:" + string(b)
+}
+
+// SetPriceLike says a model from any provider costs what another model's
+// maker sells it at: the Usage page's Set price… for a model a relay
+// renamed, which no list prices (Kelen_Yc on X: gemini-4-neon-cc-format,
+// claude-opus-5-5-medium-thinking). It is kept as the model's "same as"
+// at its "*/" key (settings' ModelSameAs, PriceLikeIn) and read last, after
+// a price the user set and every list price (SamePriceIn), so it never
+// stands over one; the price follows the maker's when that changes. ""
+// takes it away. like must be a model whose maker's price magpie knows.
+func SetPriceLike(model, like string) error {
+	model, like = strings.TrimSpace(model), strings.TrimSpace(like)
+	if model == "" || strings.HasPrefix(model, settings.AnyProvider) {
+		return errors.New("name one model")
+	}
+	if len([]rune(like)) > 80 {
+		return errors.New("the model a model is priced like is at most 80 characters")
+	}
+	if like != "" {
+		if sameModel(like) == sameModel(model) {
+			return fmt.Errorf("%s can't be priced like itself", model)
+		}
+		if _, ok := MakerPrice(like); !ok {
+			return fmt.Errorf("no maker's price is known for %q", like)
+		}
+	}
+	s := settings.Load()
+	key := AnyPriceKey(model)
+	if s.ModelSameAs[key] == like {
+		return nil
+	}
+	if like == "" {
+		delete(s.ModelSameAs, key)
+	} else {
+		if s.ModelSameAs == nil {
+			s.ModelSameAs = map[string]string{}
+		}
+		s.ModelSameAs[key] = like
+	}
+	return settings.Save(s)
+}
+
 // ImageOverride is the user's answer for whether pid's model takes images.
 func ImageOverride(pid, model string) (bool, bool) {
-	return ImageOverrideIn(settings.Shared(), pid, model)
+	return ImageOverrideIn(*heldSettings(), pid, model)
 }
 
 // ImageOverrideIn is ImageOverride from settings s already read: a list of
@@ -961,16 +1075,27 @@ func (e Entry) firstLabel() string {
 // "routing group"), and whether the name, one the user gave, carries the
 // provider's already, so it is said alone.
 func (e Entry) labelParts() (name, by string, said bool) {
-	by, name = e.Provider.Name, e.Name
+	by, name = e.Provider.Shown(), cmp.Or(e.Listed, e.Name)
 	if e.Group != "" {
 		by = "routing group"
 	} else if up := e.upstream(); up != "" {
-		by = e.Provider.Name + " › " + up
+		by = e.Provider.Shown() + " › " + up
 		if e.Default == "" {
 			name = e.PlainName()
 		}
 	}
 	return name, by, e.Default != "" && strings.Contains(strings.ToLower(name), strings.ToLower(by))
+}
+
+// ProviderLabel is the provider's name as Label writes it after the
+// model's, for a list that shows the two apart (the chat page's picker):
+// "" for a routing group, and for a name of the user's own that carries it
+// already.
+func (e Entry) ProviderLabel() string {
+	if _, by, said := e.labelParts(); !said && e.Group == "" {
+		return by
+	}
+	return ""
 }
 
 // upstream is the provider a Remote magpie's model is served by there,
@@ -980,7 +1105,7 @@ func (e Entry) upstream() string {
 	if e.Group != "" || !e.Provider.UpstreamProviders || !e.Provider.IsRemoteMagpie() {
 		return ""
 	}
-	return e.By
+	return cmp.Or(e.ByShown, e.By)
 }
 
 // ServedBy is the provider this magpie's list tells another magpie serves
@@ -995,6 +1120,18 @@ func (e Entry) ServedBy() string {
 		return e.By
 	}
 	return e.Provider.Name
+}
+
+// ServedByShown is ServedBy as this magpie's own lists say it
+// (magpie_by_shown): the name the user gave a subscription (Provider.Shown).
+func (e Entry) ServedByShown() string {
+	switch {
+	case e.Group != "":
+		return catalog.ByGroup
+	case e.Provider.IsRemoteMagpie() && e.By != "":
+		return cmp.Or(e.ByShown, e.By)
+	}
+	return e.Provider.Shown()
 }
 
 // RemoteGroup reports whether the entry is one of a Remote magpie's
@@ -1048,7 +1185,7 @@ func Labels(es []Entry) []string { return LabelsFor("", es) }
 // agent's narrow menu wants names plain while another's wants the
 // provider), else by the one for every agent. "" is every agent's.
 func LabelsFor(agent string, es []Entry) []string {
-	mode := suffixModeOf(heldSettings(), agent)
+	mode := suffixModeOf(*heldSettings(), agent)
 	switch mode {
 	case SuffixID:
 		return idLabels(es)
@@ -1089,6 +1226,40 @@ func LabelsFor(agent string, es []Entry) []string {
 	return out
 }
 
+// VendorLabels are labels, what LabelsFor(agent, es) gave, with no name in
+// them that the user gave a subscription (Provider.Shown): its vendor's
+// stands there. For where a model's label goes into what a model reads
+// (Codex writes its description into spawn_agent's), and for another
+// magpie, which is told both.
+func VendorLabels(agent string, es []Entry, labels []string) []string {
+	var named []Entry
+	of := map[*Provider]*Provider{} // one copy a provider, not one a model
+	for i, e := range es {
+		shown := e.Provider != nil && e.Provider.ShownAs != ""
+		if !shown && e.Listed == "" && e.ByShown == "" {
+			continue
+		}
+		if named == nil {
+			named = slices.Clone(es)
+		}
+		if shown {
+			p := of[e.Provider]
+			if p == nil {
+				q := *e.Provider
+				q.ShownAs = ""
+				p, of[e.Provider] = &q, &q
+			}
+			e.Provider = p
+		}
+		e.Listed, e.ByShown = "", ""
+		named[i] = e
+	}
+	if named == nil {
+		return labels
+	}
+	return LabelsFor(agent, named)
+}
+
 // NameCount is how many of the models, and how many of the routing
 // groups, an agent's list shows by one name (Entry.PlainName, in lower
 // case). Under Off and Not on names I set, a model's name stands alone
@@ -1119,9 +1290,13 @@ func countNames(es []Entry) map[string]NameCount {
 // shows ("" every agent's), for magpie's window to say what a group or a
 // model is called there: the Routing page said a group named as a model
 // was listed as its name alone, under Off, while the agents' lists said
-// "GPT 6.1 Sol · routing group" (an X user).
+// "GPT 6.1 Sol · routing group" (an X user). Kept with the catalog it
+// counts (keptOf), shared and only for reading: counted again for every
+// Providers poll, it was ~6% of what the page allocated.
 func NamesListed(agent string) map[string]NameCount {
-	return countNames(catalogKept(agent).shown)
+	return keptOf("names-listed\x00"+agent, func() map[string]NameCount {
+		return countNames(catalogKept(agent).shown)
+	})
 }
 
 // idLabels are Labels by the ids models are asked for by (SuffixID,
@@ -1171,7 +1346,7 @@ func ShownName(s settings.Settings, ref, name string) string {
 // its ID, unless the user named it or it is a routing group.
 func (e Entry) Shown(s settings.Settings) string {
 	if !s.IDNames || e.Default != "" || e.Group != "" {
-		return e.Name
+		return cmp.Or(e.Listed, e.Name)
 	}
 	return e.ID
 }
@@ -1180,8 +1355,10 @@ func (e Entry) Shown(s settings.Settings) string {
 // list names name (LabelsFor), for an agent that asks for a model by the
 // name its list shows: WorkBuddy shows a model's id after its name
 // ("GLM-5.3:workbuddy/glm-5.3", elis_pina on X), so with the provider left
-// out of the names it is given the name as the id too. false when no model
-// shown, or more than one, is named so.
+// out of the names it is given the name as the id too. A name of now goes
+// before one it was given before (NoteNamesGiven), which a conversation
+// started then still asks for, and a model's own id before that. false
+// when no model shown, or more than one, is named so and none was.
 func AgentNamed(agent, name string) (string, bool) {
 	if name == "" {
 		return "", false
@@ -1193,7 +1370,15 @@ func AgentNamed(agent, name string) (string, bool) {
 			id, n = shown[i].ID, n+1
 		}
 	}
-	return id, n == 1
+	if n == 1 {
+		return id, true
+	}
+	id = NameGiven(agent, name)
+	if id == "" || slices.ContainsFunc(shown, func(e Entry) bool { return e.ID == name }) ||
+		!slices.ContainsFunc(shown, func(e Entry) bool { return e.ID == id }) {
+		return "", false
+	}
+	return id, true
 }
 
 // PlainName is the entry's name alone: a remote magpie's model's without
@@ -1365,6 +1550,18 @@ func SetCodexAutoReview(id string) error {
 	return nil
 }
 
+// SetCodexImages sets settings.CodexImages, where Codex's own image tool
+// draws: "" on the ChatGPT accounts, settings.CodexImagesSession on the
+// conversation's provider, or an image model's id.
+func SetCodexImages(id string) error {
+	s := settings.Load()
+	if s.CodexImages == id {
+		return nil
+	}
+	s.CodexImages = id
+	return settings.Save(s)
+}
+
 // SetCodexAsyncCompact sets Codex's background compaction
 // (settings.CodexAsyncCompact) and the share of a model's window it starts
 // at, 1–100 or 0 for Codex's own, and has Codex's config written again.
@@ -1385,13 +1582,26 @@ func SetCodexAsyncCompact(on bool, percent int) error {
 }
 
 // SetFullContext turns settings.FullContext on or off: Codex and Claude
-// Code are told a model's whole window, or the working one, again.
+// Code are told a model's whole window, or the working one, again. Either
+// way Default window (settings.DefaultWindow) is off.
 func SetFullContext(on bool) error {
+	return setWholeWindow(on, false)
+}
+
+// SetDefaultWindow has Codex, Claude Code and Grok Build told each model
+// the window its list gives by default, with no working window over it and
+// not the most it takes (settings.DefaultWindow): Long conversations'
+// Default window.
+func SetDefaultWindow() error {
+	return setWholeWindow(true, true)
+}
+
+func setWholeWindow(on, listed bool) error {
 	s := settings.Load()
-	if s.FullContext == on {
+	if s.FullContext == on && s.DefaultWindow == listed {
 		return nil
 	}
-	s.FullContext = on
+	s.FullContext, s.DefaultWindow = on, listed
 	if err := settings.Save(s); err != nil {
 		return err
 	}
@@ -1426,8 +1636,12 @@ func EffortsOf(m catalog.Model) []string { return effortsOf(m) }
 // serves reports whether model is one of the provider's, listed or exposed:
 // a name given to a model it doesn't have would never be shown.
 func (p Provider) serves(model string) bool {
-	has := func(m catalog.Model) bool { return m.ID == model }
-	return slices.ContainsFunc(p.Available(), has) || slices.ContainsFunc(p.Exposed(), has)
+	avail := p.Available() // read once: Exposed would read it again
+	if _, ok := modelOf(avail, model); ok {
+		return true
+	}
+	_, ok := modelOf(p.ExposedOf(avail), model)
+	return ok
 }
 
 // ServesModel is whether the provider really serves model, listed or

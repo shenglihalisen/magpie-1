@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/testenv"
@@ -34,6 +35,9 @@ func TestMain(m *testing.M) {
 	// their own wait
 	codexThreadsAgain = func() {}
 	codexThreadsFor.Store(0)
+	// Claude Code's own auto mode check ends at a date: every test is before
+	// it, whatever today is; claude_localcheck_test.go stands on both sides
+	claudeNow = func() time.Time { return claudeLocalCheckEnds.AddDate(0, 0, -1) }
 	// Sandboxed config writes must never write into the real OS keychain.
 	zedCredential = func(string) error { return nil }
 	// Pi's and omp's model registries are read from their installs; never
@@ -72,6 +76,7 @@ func TestMain(m *testing.M) {
 	// nor which OpenCode this machine has: an OpenCode 2 on PATH turned
 	// every OpenCode test's file into OpenCode 2's words; the tests about
 	// it say their own (opencode_v2_test.go)
+	realOpenCodeVersion = openCodeVersion
 	openCodeVersion = func() string { return "" }
 	// a desktop app's Restart never quits or opens one of this machine's
 	// (the Codex app, Claude Desktop, WorkBuddy the developer runs); the
@@ -79,6 +84,9 @@ func TestMain(m *testing.M) {
 	appQuit = func(context.Context, string) error { return errors.New("no app is quit in a test") }
 	appOpen = func(context.Context, string) error { return errors.New("no app is opened in a test") }
 	winProcs = func(string) []winProc { return nil }
+	// nor read the machine's list of installed programs; the tests that
+	// find an app there say what it holds
+	windowsPrograms = func() []winProgram { return nil }
 	winClose = func([]int) error { return errors.New("no app is closed in a test") }
 	winEnd = func(int) error { return errors.New("no app is ended in a test") }
 	winLaunch = func(winProc) error { return errors.New("no app is opened in a test") }
@@ -104,6 +112,10 @@ func TestMain(m *testing.M) {
 	// there (a reverse proxy, #1985): known, and not magpie, as for a
 	// relay; the proxy-kept tests answer it
 	magpieAt = func(string) (bool, bool) { return false, true }
+	// nor the network, which testenv.Run holds: a plugin's https icon (Yi
+	// Agent's) was fetched through the real icon proxy on a goroutine of its
+	// own, and its plugin-icons.json landed in a test's HOME after the test
+	// (#9318)
 	testenv.NoTestLog() // #8401
 	os.Exit(testenv.Run(m))
 }

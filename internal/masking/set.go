@@ -18,7 +18,7 @@ import (
 const SetKind = "magpie-masking"
 
 // Set is every setting Fingerprint covers, and nothing else: what
-// Settings › Privacy's Copy writes and its Import takes (eachg0 on X:
+// Settings › Privacy & Security's Copy writes and its Import takes (eachg0 on X:
 // magpies on a LAN that forward through one magpie mask once only when
 // their fingerprints match, and only the words could be copied over; a
 // whole Sync & Backup import brought every other setting with it). Keys,
@@ -26,8 +26,13 @@ const SetKind = "magpie-masking"
 // models' folder or where masked requests are sent instead, which are
 // this computer's.
 type Set struct {
-	Kind     string            `json:"kind"`
-	Version  int               `json:"version"`
+	Kind    string `json:"kind"`
+	Version int    `json:"version"`
+	// Off is masking turned off as a whole (settings.MaskingOff), the
+	// rest what applies once it is on. Written only when it is: a copy
+	// without it, one from a magpie before the switch too, turns the
+	// switch on, so what it says to mask is masked (#11144)
+	Off      bool              `json:"off,omitempty"`
 	Secrets  bool              `json:"redact"`
 	Shape    bool              `json:"shape"`
 	Personal bool              `json:"personal"`
@@ -39,6 +44,16 @@ type Set struct {
 	Actions  map[string]string `json:"actions"`
 	Allow    []string          `json:"allow"`
 	Model    SetModel          `json:"model"`
+	// Images is what is done with the text in images; nil in a copy
+	// from a magpie before images were masked, whose import has them
+	// masked as by default
+	Images *SetImages `json:"images,omitempty"`
+}
+
+// SetImages is what a Set does with the text in images.
+type SetImages struct {
+	On     bool `json:"on"`
+	Strict bool `json:"strict"`
 }
 
 // SetModel is the local model in a Set: whether masking asks it, which
@@ -54,12 +69,13 @@ type SetModel struct {
 // it, so the magpie importing it asks the same one.
 func Export(st settings.Settings) Set {
 	s := Set{
-		Kind: SetKind, Version: 1,
+		Kind: SetKind, Version: 1, Off: st.MaskingOff,
 		Secrets: st.Redact, Shape: st.RedactShape, Personal: st.RedactPersonal,
 		Kinds: orEmpty(st.RedactKinds), Words: slices.Clone(st.RedactWords),
 		AnyCase: st.RedactWordsAnyCase, Whole: st.RedactWordsWhole,
 		Rules: slices.Clone(st.RedactRules), Actions: orEmpty(st.RedactActions), Allow: slices.Clone(st.RedactAllow),
-		Model: SetModel{On: ModelWanted(st), Name: st.RedactModelName, Scores: orEmpty(st.RedactModelScore)},
+		Model:  SetModel{On: ModelWanted(st), Name: st.RedactModelName, Scores: orEmpty(st.RedactModelScore)},
+		Images: &SetImages{On: !st.RedactImagesOff, Strict: st.RedactImagesStrict},
 	}
 	if s.Model.On {
 		s.Model.Name = chosen(st).ID()
@@ -104,11 +120,25 @@ func ParseSet(b []byte) (Set, error) {
 	want, _ := json.Marshal(Export(settings.Settings{}))
 	var wantKeys map[string]json.RawMessage
 	_ = json.Unmarshal(want, &wantKeys)
+	// a copy from before images were masked has no images
+	if _, ok := keys["images"]; !ok {
+		delete(wantKeys, "images")
+	}
+	// nor off, unless masking is
+	if raw, ok := keys["off"]; ok {
+		wantKeys["off"] = raw
+	}
 	if len(keys) != len(wantKeys) {
 		return Set{}, ErrNotASet
 	}
 	for k := range wantKeys {
 		if _, ok := keys[k]; !ok {
+			return Set{}, ErrNotASet
+		}
+	}
+	if raw, ok := keys["images"]; ok {
+		var m map[string]json.RawMessage
+		if json.Unmarshal(raw, &m) != nil || len(m) != 2 || m["on"] == nil || m["strict"] == nil {
 			return Set{}, ErrNotASet
 		}
 	}
@@ -140,9 +170,10 @@ func ParseSet(b []byte) (Set, error) {
 
 // Apply puts s in place of st's masking settings and leaves every other
 // setting as it was. The model on is the user's choice, as turning it on
-// in Settings › Privacy is; one not downloaded here yet is downloaded
+// in Settings › Privacy & Security is; one not downloaded here yet is downloaded
 // when masking first asks it, as then.
 func (s Set) Apply(st *settings.Settings) {
+	st.MaskingOff = s.Off
 	st.Redact, st.RedactShape, st.RedactPersonal = s.Secrets, s.Shape, s.Personal
 	st.RedactKinds = nilIfEmpty(s.Kinds)
 	st.RedactWords = slices.Clone(s.Words)
@@ -162,6 +193,10 @@ func (s Set) Apply(st *settings.Settings) {
 	st.RedactModel, st.RedactModelOff, st.RedactModelAuto = s.Model.On, !s.Model.On, false
 	st.RedactModelName = s.Model.Name
 	st.RedactModelScore = nilIfEmpty(s.Model.Scores)
+	st.RedactImagesOff, st.RedactImagesStrict = false, false
+	if s.Images != nil {
+		st.RedactImagesOff, st.RedactImagesStrict = !s.Images.On, s.Images.Strict
+	}
 }
 
 func nilIfEmpty[V any](m map[string]V) map[string]V {

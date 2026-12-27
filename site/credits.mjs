@@ -8,7 +8,9 @@
 //   - the author of an issue or PR such a group names, "(#4532)" (looked up
 //     by credits-cli.mjs; a lookup that fails names nobody);
 //   - a commit's GitHub author and Co-authored-by names other than the
-//     maintainer's and bots';
+//     maintainer's and bots', under the GitHub account their noreply
+//     address names, or the one GitHub ties their own address to
+//     (unlinked, credits-cli.mjs commitLogins);
 //   - the reporter a body's sentence names: "Reported on X by
 //     @niyezaimenglima: …", "Reported by 教父 on Discord.", "Requested by
 //     ssharpcc on X.", "…; reported by FiendSaws.", "Reported by OldSuns,
@@ -213,17 +215,22 @@ export function parseBody(text) {
       continue;
     }
     const got = [];
-    for (let part of who.split(/,\s*|\s+(?:and|&)\s+/)) {
+    // "cxzlw (Discord) / cxzlw on GitHub:": a slash parts two names, each
+    // credited where its own bracket says (82afc2e330 read one person,
+    // "cxzlw / cxzlw")
+    for (let part of who.split(/,\s*|\s+(?:and|&)\s+|\s+\/\s+/)) {
       // "elis_pina (LoveEcho1145) on X:": a bracket after a name is an
       // alias or a detail, never a second person; "hatanokokoroyo (#6828)
       // and Nietzsche_Li on X:" names an issue's author, on GitHub
       const issue = /\(#\d+[^()]*\)/.test(part);
+      const own = part.match(/\(([^()]*)\)\s*$/);
+      const where = own ? bracketPlatform(own[1]) : null;
       part = part.replace(/\s*\([^()]*\)/g, "");
       // with no colon, "jinpwng on X (v0.1.4599) sets up three machines", a
       // name is one word: "Thanks to Milktea on Discord for …" is no opener
       const name = m[4][0] === ":" ? personName(part) : bodyName(part, false);
       if (!name) { got.length = 0; break; }
-      got.push({ name, via: issue ? "GitHub" : via, sure: true });
+      got.push({ name, via: issue ? "GitHub" : where || via, sure: true });
     }
     // "Reported by gua2100 (ggbdpq) on GitHub, #2197": BODY_BY read the
     // name above, and the opener says where
@@ -369,6 +376,21 @@ function noreply(email) {
 
 export function refKey(r) { return `${r.repo}#${r.n}`; }
 
+// A commit's author or co-author written with their own address, not
+// GitHub's noreply one, carries no login. GitHub knows the account an
+// address is verified on and names it on the commit (as the web page's
+// avatar does), so credits-cli.mjs asks it (commitLogins) for the people
+// unlinked() lists, and credit() takes the answers as commitLogins, by
+// authorKey. Without that, "如是 <their address>" and the GitHub login
+// MiFaZhan were two people on the wall. The key is only ever held in
+// memory: no address is written out.
+export const authorKey = (name, email) => `${lower(String(name || "").trim())}\n${lower(String(email || "").trim())}`;
+export function unlinked(c) {
+  if (c.parents != null && c.parents >= 2) return [];
+  return [{ name: c.author, email: c.email }, ...(c.coauthors || []).map(coName)]
+    .filter((p) => p.email && human(p.name, p.email) && !noreply(p.email) && !MAINTAINERS.includes(lower(String(p.name).trim())));
+}
+
 // excluded: maintainer, bots, the people who asked to be left off
 function left(name, exclude) {
   const k = lower(name);
@@ -382,8 +404,26 @@ function human(name, email) {
 }
 const coName = (c) => (typeof c === "string" ? { name: c, email: "" } : c);
 
+// The files that only say who someone is: which X or Discord account is
+// which GitHub login, which names are one person, which X names link, who
+// is left off. A commit that changes nothing else records an identity,
+// not a contribution.
+export const IDENTITY_FILES = ["site/contributors-aliases.txt", "site/contributors-same.txt", "site/contributors-x.txt", "site/contributors-exclude.txt"];
+
+// bookkeeping says whether c is about the contributors themselves, not
+// work a person's report or patch led to: a "contributors:" subject (an
+// alias, a review note in docs/contributors.md), or a commit whose files
+// (c.files, when the reader knows them) are all IDENTITY_FILES. Its body
+// names the person it is about ("HeavenZhi asked on X …", 70b073db5b),
+// which is no credit: the page listed "HeavenZhi on X is HeavenZhi on
+// GitHub" as one of HeavenZhi's changes.
+export function bookkeeping(c) {
+  if (/^contributors:\s/i.test(String(c.subject || ""))) return true;
+  return Array.isArray(c.files) && c.files.length > 0 && c.files.every((f) => IDENTITY_FILES.includes(f));
+}
+
 // Each commit's people. commits: [{ subject, body, author, email, parents,
-// coauthors: [{ name, email }] }]
+// coauthors: [{ name, email }], files? }]; a bookkeeping one has none.
 // issueAuthors: Map or object of "repo#n" → login (a bot's ends in "[bot]").
 // xAccounts: Map or object of GitHub login → the X handle its public profile
 // names, or a list of them ("" for none).
@@ -394,15 +434,24 @@ const coName = (c) => (typeof c === "string" ? { name: c, email: "" } : c);
 // that name (credits-cli.mjs discordJoins). It takes a credit on Discord
 // or on no platform, under that name or the one contributors-same.txt
 // lists it under.
+// commitLogins: Map or object of authorKey(name, address) → the login
+// GitHub names for a commit's author or co-author (see unlinked).
 // Returns an array beside commits, each [{ key, name, via, github }].
-export function credit(commits, { issueAuthors = {}, exclude = [], xAccounts = {}, same = {}, discord = {} } = {}) {
+export function credit(commits, { issueAuthors = {}, exclude = [], xAccounts = {}, same = {}, discord = {}, commitLogins = {} } = {}) {
   const authorOf = issueAuthors instanceof Map ? (k) => issueAuthors.get(k) : (k) => issueAuthors[k];
+  const cl = commitLogins instanceof Map ? (k) => commitLogins.get(k) : (k) => (Object.hasOwn(commitLogins, k) ? commitLogins[k] : undefined);
+  const ghOf = (name, email) => {
+    const l = noreply(email) || (email ? cl(authorKey(name, email)) || "" : "");
+    return l && !BOT.test(l) ? l : "";
+  };
   const sameOf = same instanceof Map ? (k) => same.get(k) : (k) => (Object.hasOwn(same, k) ? same[k] : undefined);
   const dOf = discord instanceof Map ? (k) => discord.get(k) : (k) => (Object.hasOwn(discord, k) ? discord[k] : undefined);
   const onDiscord = (name) => dOf(lower(name)) || dOf(lower(sameOf(lower(name)) || "")) || "";
   const ex = new Set([...exclude].map((s) => lower(String(s).trim())).filter(Boolean));
   const onX = xLogins(xAccounts);
-  const parsed = commits.map((c) => {
+  const books = commits.map(bookkeeping);
+  const parsed = commits.map((c, i) => {
+    if (books[i]) return { names: [], refs: [] };
     const p = parse(c.subject, c.repo || MAGPIE);
     p.names.push(...parseBody(String(c.subject).split(" — ").slice(1).join(" — ") + "\n\n" + (c.body || "")));
     p.refs = commitRefs(c);
@@ -411,10 +460,11 @@ export function credit(commits, { issueAuthors = {}, exclude = [], xAccounts = {
   // names credited plainly anywhere, so a lone bracketed one can be trusted
   const known = new Set();
   commits.forEach((c, i) => {
+    if (books[i]) return;
     for (const n of parsed[i].names) if (n.sure) known.add(lower(n.name));
     for (const r of parsed[i].refs) { const a = authorOf(refKey(r)); if (a) known.add(lower(a)); }
     if (human(c.author, c.email)) known.add(lower(c.author));
-    const gh = noreply(c.email);
+    const gh = ghOf(c.author, c.email);
     if (gh) known.add(lower(gh));
     for (const co of (c.coauthors || []).map(coName)) if (human(co.name, co.email)) known.add(lower(co.name));
   });
@@ -428,6 +478,7 @@ export function credit(commits, { issueAuthors = {}, exclude = [], xAccounts = {
     return b.split(/[\s(,:;]/, 1)[0] === n && !/^[0-9a-f]{7,}$/.test(n) && !/^\S+\s+\(a sponsor\)/.test(b);
   };
   return commits.map((c, i) => {
+    if (books[i]) return [];
     const people = new Map();
     const add = (name, via, github) => {
       name = String(name || "").trim();
@@ -451,8 +502,8 @@ export function credit(commits, { issueAuthors = {}, exclude = [], xAccounts = {
       if (a && !BOT.test(a)) add(a, "GitHub", a);
     }
     if (c.parents == null || c.parents < 2) {
-      if (human(c.author, c.email)) add(c.author, "GitHub", noreply(c.email));
-      for (const co of (c.coauthors || []).map(coName)) if (human(co.name, co.email)) add(co.name, "GitHub", noreply(co.email));
+      if (human(c.author, c.email)) add(c.author, "GitHub", ghOf(c.author, c.email));
+      for (const co of (c.coauthors || []).map(coName)) if (human(co.name, co.email)) add(co.name, "GitHub", ghOf(co.name, co.email));
     }
     return [...people.values()];
   });
@@ -533,12 +584,13 @@ export function what(subject) {
 
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const WORDS = {
-  en: { name: "Who", led: "What came of it, newest first", more: (n) => `${n} more`, none: "The list isn't available right now.", find: "Find a name", one: "1 person", many: "{n} people", count: (n) => (n === 1 ? "1 change" : `${n} changes`) },
-  zh: { name: "谁", led: "带来的改动，新的在前", more: (n) => `还有 ${n} 项`, none: "名单暂时无法显示。", find: "查找名字", one: "1 人", many: "{n} 人", count: (n) => `${n} 项改动` },
-  ja: { name: "誰が", led: "そこから生まれた変更（新しい順）", more: (n) => `ほか ${n} 件`, none: "一覧は今は表示できません。", find: "名前で探す", one: "1 人", many: "{n} 人", count: (n) => `${n} 件の変更` },
+  en: { name: "Who", led: "What came of it, newest first", more: (n) => `${n} more`, all: (n) => `Show all ${n} contributors`, none: "The list isn't available right now.", find: "Find a name", one: "1 person", many: "{n} people", count: (n) => (n === 1 ? "1 change" : `${n} changes`) },
+  zh: { name: "谁", led: "带来的改动，新的在前", more: (n) => `还有 ${n} 项`, all: (n) => `查看全部 ${n} 位贡献者`, none: "名单暂时无法显示。", find: "查找名字", one: "1 人", many: "{n} 人", count: (n) => `${n} 项改动` },
+  ja: { name: "誰が", led: "そこから生まれた変更（新しい順）", more: (n) => `ほか ${n} 件`, all: (n) => `全 ${n} 人を表示`, none: "一覧は今は表示できません。", find: "名前で探す", one: "1 人", many: "{n} 人", count: (n) => `${n} 件の変更` },
 };
 const SHOWN = 3;
 const PART = 40;
+const HEAD_ROWS = 30;
 const RELEASE = (v) => `https://github.com/yetone/magpie-releases/releases/tag/v${encodeURIComponent(v)}`;
 
 // A plugin's release, "zcode@0.1.74": its folder under the plugins
@@ -628,10 +680,9 @@ export function count(p) {
   return (p.releases || []).reduce((s, r) => s + (r.what || []).length, 0);
 }
 
-export function renderWall(data, lang) {
-  const w = WORDS[lang] || WORDS.en;
+function wallOrdered(data) {
   const given = data && Array.isArray(data.people) ? data.people : [];
-  if (!given.length) return `<p>${esc(w.none)}</p>`;
+  if (!given.length) return null;
   const xOf = new Map(Object.entries((data && data.xAccounts) || {}).map(([l, h]) => [lower(l), handlesOf(h)]));
   const dOf = new Map(Object.entries((data && data.discordNames) || {}).map(([l, h]) => [lower(l), handlesOf(h)]));
   const idOf = anchors(given);
@@ -639,32 +690,51 @@ export function renderWall(data, lang) {
   const people = order.map((o) => given[o.i]);
   const ids = order.map((o) => idOf[o.i]);
   const plugins = (data && data.plugins) || {};
+  return { people, ids, order, xOf, dOf, plugins };
+}
+
+function rowAlso(p, xOf, dOf) {
+  const also = [];
+  for (const k of [p.github, ...((p.github && xOf.get(lower(p.github))) || []), ...((p.github && dOf.get(lower(p.github))) || [])]) {
+    if (k && lower(k) !== lower(p.name) && !also.includes(lower(k))) also.push(lower(k));
+  }
+  return also;
+}
+
+function renderRow(p, id, n, also, plugins, w, lang, lazyMore) {
   const line = (r) => { const k = mark(r.v, plugins); return r.what.map((t) => `<li><a href="${esc(k.href)}"><code>${esc(k.text)}</code></a> ${esc(t)}</li>`).join(""); };
-  const rows = people.map((p, i) => {
-    const href = p.github ? `https://github.com/${encodeURIComponent(p.github)}` : p.x ? `https://x.com/${encodeURIComponent(p.x)}` : "";
-    const name = href ? `<a href="${href}">${esc(p.name)}</a>` : esc(p.name);
-    const n = order[i].n;
-    const tally = n ? ` <span class="cw-count" title="${esc(w.count(n))}">${n}</span>` : "";
-    const via = (p.via || []).length ? `<br><span class="cw-via">${p.via.map(esc).join(" · ")}</span>` : "";
-    const also = [];
-    for (const k of [p.github, ...((p.github && xOf.get(lower(p.github))) || []), ...((p.github && dOf.get(lower(p.github))) || [])]) if (k && lower(k) !== lower(p.name) && !also.includes(lower(k))) also.push(lower(k));
-    // not the replay's size (replay() below): a lazy <img> whose URL the
-    // replay fetches takes the picture in at once, and each one lays the
-    // whole table out again while the replay plays
-    const src = avatar(p, 48);
-    const pic = src
-      ? `<img class="cw-av" src="${esc(src)}" alt="" width="24" height="24" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-i="${esc(initial(p.name))}">`
-      : `<span class="cw-av" aria-hidden="true">${esc(initial(p.name))}</span>`;
-    const items = [];
-    for (const r of p.releases || []) for (const t of r.what || []) items.push({ v: r.v, what: [t] });
-    // their card's title (cards.js titleOf), from the same lines
-    const lines = items.map((x) => ({ t: x.what[0] }));
-    const title = titleOf({ id: ids[i], lines, ...role(lines) }, lang);
-    const head = items.slice(0, SHOWN).map(line).join("");
-    const rest = items.slice(SHOWN);
-    const more = rest.length ? `<details><summary>${esc(w.more(rest.length))}</summary><ul>${rest.map(line).join("")}</ul></details>` : "";
-    return `<tr id="${esc(ids[i])}"${also.length ? ` data-k="${esc(also.join(" "))}"` : ""}><td><div class="cw-who">${pic}<div><b>${name}</b>${tally}${title ? `<br><span class="cw-t">${esc(title)}</span>` : ""}${via}</div></div></td><td><ul>${head}</ul>${more}</td></tr>`;
-  });
+  const href = p.github ? `https://github.com/${encodeURIComponent(p.github)}` : p.x ? `https://x.com/${encodeURIComponent(p.x)}` : "";
+  const name = href ? `<a href="${href}">${esc(p.name)}</a>` : esc(p.name);
+  const tally = n ? ` <span class="cw-count" title="${esc(w.count(n))}">${n}</span>` : "";
+  const via = (p.via || []).length ? `<br><span class="cw-via">${p.via.map(esc).join(" · ")}</span>` : "";
+  // not the replay's size (replay() below): a lazy <img> whose URL the
+  // replay fetches takes the picture in at once, and each one lays the
+  // whole table out again while the replay plays
+  const src = avatar(p, 48);
+  const pic = src
+    ? `<img class="cw-av" src="${esc(src)}" alt="" width="24" height="24" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-i="${esc(initial(p.name))}">`
+    : `<span class="cw-av" aria-hidden="true">${esc(initial(p.name))}</span>`;
+  const items = [];
+  for (const r of p.releases || []) for (const t of r.what || []) items.push({ v: r.v, what: [t] });
+  // their card's title (cards.js titleOf), from the same lines
+  const lines = items.map((x) => ({ t: x.what[0] }));
+  const title = titleOf({ id, lines, ...role(lines) }, lang);
+  const head = items.slice(0, SHOWN).map(line).join("");
+  const rest = items.slice(SHOWN);
+  const more = rest.length
+    ? (lazyMore
+      ? `<details data-more="${rest.length}"><summary>${esc(w.more(rest.length))}</summary><noscript><p><a href="/c/${esc(encodeURIComponent(id))}">${esc(w.more(rest.length))}</a></p></noscript></details>`
+      : `<details><summary>${esc(w.more(rest.length))}</summary><ul>${rest.map(line).join("")}</ul></details>`)
+    : "";
+  return `<tr id="${esc(id)}"${also.length ? ` data-k="${esc(also.join(" "))}"` : ""}><td><div class="cw-who">${pic}<div><b>${name}</b>${tally}${title ? `<br><span class="cw-t">${esc(title)}</span>` : ""}${via}</div></div></td><td><ul>${head}</ul>${more}</td></tr>`;
+}
+
+export function renderWall(data, lang) {
+  const w = WORDS[lang] || WORDS.en;
+  const o = wallOrdered(data);
+  if (!o) return `<p>${esc(w.none)}</p>`;
+  const { people, ids, order, xOf, dOf, plugins } = o;
+  const rows = people.map((p, i) => renderRow(p, ids[i], order[i].n, rowAlso(p, xOf, dOf), plugins, w, lang, false));
   // The rows go in parts of PART, each its own table (same columns, fixed
   // layout) under content-visibility: auto, so the browser lays out, paints
   // and watches (each lazy picture) only the parts near the screen. One
@@ -683,6 +753,72 @@ export function renderWall(data, lang) {
   }
   const find = `<div class="cw-find" hidden data-one="${esc(w.one)}" data-many="${esc(w.many)}"><input id="cw-q" type="search" placeholder="${esc(w.find)}" aria-label="${esc(w.find)}" autocomplete="off" autocapitalize="off" spellcheck="false"><span class="cw-n" aria-live="polite"></span></div>`;
   return `${find}<div class="table-wrap cw-wrap" data-no-record>${parts.join("")}</div>`;
+}
+
+// The lean initial HTML served by default on /docs/*/contributors: only the
+// first HEAD_ROWS rows (without collapsed <details> bodies) so the browser
+// downloads ~25 KB instead of ~3.5 MB and parses ~700 DOM nodes instead of
+// ~82,000. wall.js upgrades .cw-wrap into a virtualized window backed by
+// /contributors/wall.json, keeping only the ~25 visible rows in the DOM;
+// with script off, a <noscript> link leads to ?all=1 (the full static table).
+export function renderWallHead(data, lang, limit = HEAD_ROWS) {
+  const w = WORDS[lang] || WORDS.en;
+  const o = wallOrdered(data);
+  if (!o) return `<p>${esc(w.none)}</p>`;
+  const { people, ids, order, xOf, dOf, plugins } = o;
+  const take = Math.min(people.length, limit);
+  const rows = [];
+  for (let i = 0; i < take; i++) {
+    rows.push(renderRow(people[i], ids[i], order[i].n, rowAlso(people[i], xOf, dOf), plugins, w, lang, true));
+  }
+  const find = `<div class="cw-find" hidden data-one="${esc(w.one)}" data-many="${esc(w.many)}"><input id="cw-q" type="search" placeholder="${esc(w.find)}" aria-label="${esc(w.find)}" autocomplete="off" autocapitalize="off" spellcheck="false"><span class="cw-n" aria-live="polite"></span></div>`;
+  const attrs = `data-no-record data-wall="/contributors/wall.json" data-total="${people.length}" data-lang="${esc(lang in WORDS ? lang : "en")}" data-more="${esc(w.more("{n}"))}" data-c1="${esc(w.count(1))}" data-cm="${esc(w.count("{n}"))}"`;
+  const table = `<table class="cw"><colgroup><col class="cw-c1"><col></colgroup><thead><tr><th>${esc(w.name)}</th><th>${esc(w.led)}</th></tr></thead><tbody>${rows.join("")}</tbody></table>`;
+  const more = people.length > take ? `<noscript><p class="cw-all"><a href="?all=1">${esc(w.all(people.length))}</a></p></noscript>` : "";
+  return `${find}<div class="table-wrap cw-wrap" ${attrs}>${table}</div>${more}`;
+}
+
+// Compact shared JSON for the virtualized wall (/contributors/wall.json):
+// all people in display order, with deduplicated platforms and card titles
+// across en/zh/ja and only the SHOWN visible items per row. Extra items
+// inside <details> are loaded on demand from /contributors/c/<id>.json.
+export function wallData(data) {
+  const o = wallOrdered(data);
+  if (!o) return { p: {}, v: [""], t: [[], [], []], r: [] };
+  const { people, ids, order, xOf, dOf, plugins } = o;
+  const viaMap = new Map([["", 0]]);
+  const vias = [""];
+  const titleMap = new Map();
+  const titles = [[], [], []];
+  const rows = people.map((p, i) => {
+    const id = ids[i];
+    const n = order[i].n;
+    const viaText = (p.via || []).join(" · ");
+    let vi = viaMap.get(viaText);
+    if (vi === undefined) { vi = vias.length; viaMap.set(viaText, vi); vias.push(viaText); }
+    const items = [];
+    for (const r of p.releases || []) for (const t of r.what || []) items.push([r.v, t]);
+    const lines = items.map((x) => ({ t: x[1] }));
+    const r = role(lines);
+    const tEn = titleOf({ id, lines, ...r }, "en");
+    const tZh = titleOf({ id, lines, ...r }, "zh");
+    const tJa = titleOf({ id, lines, ...r }, "ja");
+    let ti = -1;
+    if (tEn || tZh || tJa) {
+      const tk = `${tEn}\0${tZh}\0${tJa}`;
+      ti = titleMap.get(tk);
+      if (ti === undefined) {
+        ti = titles[0].length;
+        titleMap.set(tk, ti);
+        titles[0].push(tEn);
+        titles[1].push(tZh);
+        titles[2].push(tJa);
+      }
+    }
+    const keys = rowAlso(p, xOf, dOf).join(" ");
+    return [id, p.name, p.github || "", p.x || "", p.xpic || "", vi, n, ti, keys, items.slice(0, SHOWN)];
+  });
+  return { p: plugins, v: vias, t: titles, r: rows };
 }
 
 const vnum = (v) => String(v).split(".").map((x) => parseInt(x, 10) || 0);

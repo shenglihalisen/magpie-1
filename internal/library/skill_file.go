@@ -35,6 +35,9 @@ type SkillFile struct {
 	Text  string   `json:"text"`  // what it holds
 	Path  string   `json:"path"`  // the skill's folder
 	Files []string `json:"files"` // the skill's text files, SKILL.md first
+	// About is, for SKILL.md, the description its front matter gives, as
+	// the Library's list has it: the page shows it in its language
+	About string `json:"about,omitempty"`
 }
 
 // ReadSkillFile is the file of a library skill at file (SKILL.md when
@@ -58,7 +61,11 @@ func ReadSkillFile(name, file string) (*SkillFile, error) {
 		}
 		return nil, err
 	}
-	return &SkillFile{File: filepath.ToSlash(filepath.Clean(file)), Text: text, Path: skillDir(name), Files: skillTextFiles(root)}, nil
+	f := &SkillFile{File: filepath.ToSlash(filepath.Clean(file)), Text: text, Path: skillDir(name), Files: skillTextFiles(root)}
+	if f.File == "SKILL.md" {
+		f.About = parseMeta([]byte(text)).Description
+	}
+	return f, nil
 }
 
 // SaveSkillFile writes text into the file of a library skill at file, and
@@ -106,7 +113,7 @@ func skillFilePath(root, rel string) (string, error) {
 		return "", fmt.Errorf("%q is not a file of the skill", rel)
 	}
 	for _, part := range strings.Split(filepath.Clean(rel), string(filepath.Separator)) {
-		if skipInSkill(part) || installedDirs[part] {
+		if SkipInSkill(part) || installedDirs[part] {
 			return "", fmt.Errorf("%q is not a file of the skill", rel)
 		}
 	}
@@ -166,7 +173,7 @@ func skillTextFiles(root string) []string {
 		}
 		name := d.Name()
 		if d.IsDir() {
-			if skipInSkill(name) || installedDirs[name] || strings.HasPrefix(name, ".") {
+			if SkipInSkill(name) || installedDirs[name] || strings.HasPrefix(name, ".") {
 				return filepath.SkipDir
 			}
 			return nil
@@ -174,7 +181,7 @@ func skillTextFiles(root string) []string {
 		if len(out) >= skillFilesMax {
 			return filepath.SkipAll
 		}
-		if !d.Type().IsRegular() || skipInSkill(name) || fromInstall(name, false, true) {
+		if !d.Type().IsRegular() || SkipInSkill(name) || fromInstall(name, false, true) {
 			return nil
 		}
 		fi, err := d.Info()

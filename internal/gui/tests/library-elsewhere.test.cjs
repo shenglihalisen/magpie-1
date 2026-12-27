@@ -15,6 +15,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
+const { expectStatus } = require("./reader.cjs");
 const { chromium, webkit } = require("playwright");
 const { strings } = require("./strings.cjs");
 
@@ -60,6 +61,7 @@ function server(lang, state, posts) {
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: { lang, theme: "light" } });
     if (url.pathname === "/api/library") return json(lib(state));
     if (url.pathname === "/api/library/reveal") { (state.reveals ||= []).push(req.postDataJSON()); return json({}); }
+    if (url.pathname === "/api/library/market/translate") return json({ texts: [] });
     if (url.pathname.startsWith("/api/library/") && req.method() === "POST" && !url.pathname.includes("/check")) {
       const body = req.postDataJSON(), what = url.pathname.replace("/api/library/", "");
       posts.push({ what, body });
@@ -105,7 +107,8 @@ const PAGES = {
 
 async function open(browser, lang, width, tab, state, posts, errors) {
   const ctx = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce" });
-  await ctx.addInitScript((tab) => { try { localStorage.setItem("magpie.libTab", tab); } catch {} }, tab);
+  // the rows are in the list parts: MCP and Skills open on their router part
+  await ctx.addInitScript((tab) => { try { localStorage.setItem("magpie.libTab", tab); localStorage.setItem("magpie.mcpPart", "servers"); localStorage.setItem("magpie.skillPart", "library"); } catch {} }, tab);
   const page = await ctx.newPage();
   page.setDefaultTimeout(5000);
   page.setDefaultNavigationTimeout(60000);
@@ -195,9 +198,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // switched on: sent, and the status says where and when it's written
         const said = w("{computer} writes the change into {agent}'s file at its next sync", { agent: HERMES, computer: PC });
         await sw(HERMES).click();
-        await page.waitForFunction((want) => document.querySelector("#status").textContent === want, said).catch(() => {});
+        await expectStatus(page, said, { posts });
         assert.deepEqual(posts, [{ what: "instructions/save", body: { agents: ["codex", "hermes"] } }]);
-        assert.equal(await page.locator("#status").textContent(), said);
         assert.equal(await sw(HERMES).getAttribute("aria-checked"), "true");
         assert.deepEqual(errors, []);
         await ctx.close();

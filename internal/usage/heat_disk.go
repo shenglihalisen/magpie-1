@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,7 +35,7 @@ import (
 // history again on its first start, the cold start's peak (#2278). Raise
 // it with any change to what a row counts as; TestSettledCountedAsVersioned
 // fails until it is raised.
-const settledCountVersion = "12"
+const settledCountVersion = "14"
 
 func heatDiskPath() string {
 	return filepath.Join(filepath.Dir(sessions.CachePath()), "heat-v1.json")
@@ -115,26 +116,38 @@ func heatSettledKey(d heatDiskRef, cut, since time.Time, f Filter, identities ma
 	h := sha256.New()
 	fmt.Fprintf(h, "heat-v1\x00%s\x00%s\x00%s\x00%d\x00%d\x00%s\x00%#v\x00%s\x00%d:%d:%d\x00",
 		sessions.CallCacheVersion()+"\x00"+settledCountVersion, d.root, d.meta, cut.UnixNano(), since.UnixNano(), cut.Location(), f, zone, before.n, before.at, before.tokens)
-	hashCodexIdentities(h, identities)
+	from := youngFrom(cut)
+	if before.young > 0 || youngIn(settled, from) {
+		from = ""
+	}
+	hashCodexIdentities(h, identities, from)
 	var b []byte
 	rows := lentRows()
 	defer rows.release()
 	for k, set := range settled {
 		// by path: the sets are in mtime order, so a file touched moved,
 		// and a pairing breaks its ties by path (timedRef.newer)
-		set = slices.SortedStableFunc(slices.Values(set), func(a, b *rowChunk) int {
+		set = slices.Clone(set)
+		slices.SortStableFunc(set, func(a, b *rowChunk) int {
 			return strings.Compare(a.Source.Path, b.Source.Path)
 		})
 		for _, c := range set {
-			// a chunk without a serial (a probe's, made again for each
-			// query) is named by its rows below, as pairSerials allows
-			b = fmt.Appendf(b[:0], "\x01%d\x00%s\x00%d\x00%d\x00%s\x00", k, c.Computer, c.Count, c.Latest.UnixNano(), c.Source.Path)
-			h.Write(b)
+			// a chunk without a serial is named by its rows below, as
+			// pairSerials allows
+			b = appendChunkName(b[:0], k, c)
 			if c.Source.Path != "" {
 				sum := sourceDigest(c, &rows)
-				h.Write(sum[:])
+				b = append(b, sum[:]...)
+				h.Write(b)
 				continue
 			}
+			if c.probes && c.serial != 0 {
+				sum := probeDigest(c, &rows)
+				b = append(b, sum[:]...)
+				h.Write(b)
+				continue
+			}
+			h.Write(b)
 			if c.raw != nil {
 				// a gateway block by its rows as logged: meta names what
 				// prices them, and one not priced has no rows of its own
@@ -146,6 +159,57 @@ func heatSettledKey(d heatDiskRef, cut, since time.Time, f Filter, identities ma
 	}
 	sourceDigestsSave()
 	return fmt.Sprintf("%x", h.Sum(nil)), true
+}
+
+// The key named every Codex thread there is, so one new thread (a session
+// begun, a subagent) named the settled days anew: each start since the last
+// with one paired the whole history again, ~4 s of CPU and a peak of ~320 MB
+// where a start with none took ~150, and so did an open page ten minutes
+// after. A thread made after the days counted has no call in them, and is
+// left out unless a row there is its own.
+
+// youngFrom is the least id, up to its time, of a thread made a day or more
+// past cut: a clock a few hours off leaves no older one out.
+func youngFrom(cut time.Time) string {
+	ms := cut.Add(24 * time.Hour).UnixMilli()
+	return fmt.Sprintf("%08x-%04x", ms>>16, ms&0xffff)
+}
+
+// youngThread says id is a UUIDv7, as Codex names its threads, made at from
+// (youngFrom) or later: its first 48 bits are when, in milliseconds. Any
+// other id isn't.
+func youngThread(id, from string) bool {
+	return from != "" && len(id) == 36 && id[8] == '-' && id[13] == '-' && id[14] == '7' && id[:13] >= from
+}
+
+// youngIn says a row of sets can be a young thread's: a rollout can hold
+// calls from before its thread was made (a fork's, a clock set back).
+func youngIn(sets [3][]*rowChunk, from string) bool {
+	for _, set := range sets {
+		for _, c := range set {
+			if c.youngActor(from) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *rowChunk) youngActor(from string) bool {
+	return slices.ContainsFunc(c.codexActors.names, func(a string) bool { return youngThread(a, from) })
+}
+
+// appendChunkName appends what a settled key names c by, in the set k:
+// "\x01%d\x00%s\x00%d\x00%d\x00%s\x00" of k, its computer, rows, latest
+// time and path. The key is kept on disk, so not a byte of it changes.
+// fmt boxed each field, for each of ~17k chunks and each key made (#2278).
+func appendChunkName(b []byte, k int, c *rowChunk) []byte {
+	b = strconv.AppendInt(append(b, 1), int64(k), 10)
+	b = append(append(b, 0), c.Computer...)
+	b = strconv.AppendInt(append(b, 0), int64(c.Count), 10)
+	b = strconv.AppendInt(append(b, 0), c.Latest.UnixNano(), 10)
+	b = append(append(b, 0), c.Source.Path...)
+	return append(b, 0)
 }
 
 // sourceDigests are session files' chunks' digests (sourceDigest) by

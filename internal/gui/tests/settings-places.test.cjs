@@ -13,6 +13,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { recordNavigationErrors } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 
@@ -56,7 +57,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           page.setDefaultTimeout(6000);
           page.setDefaultNavigationTimeout(60000);
           page.errors = [];
-          page.on("pageerror", (e) => { if (engine === "webkit" && /due to access control checks/.test(e.message)) return; page.errors.push(e.message); });
+          recordNavigationErrors(page, engine, page.errors);
           await page.route("**/*", server(lang, web));
           await page.goto("http://magpie.test/?view=" + view);
           return page;
@@ -69,7 +70,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const head = page.locator("#alertHead");
         assert(await head.isVisible(), "Alerts' heading shows");
         assert.equal((await head.textContent()).trim(), await tr(page, "Alerts"));
-        for (const id of ["usageAlertRow", "balanceAlertRow", "resetReminderRow", "turnDoneRow"]) {
+        for (const id of ["usageAlertRow", "balanceAlertRow", "resetReminderRow", "checkinAlertRow", "turnDoneRow"]) {
           assert.equal(await page.locator(`#alertList > #${id}`).count(), 1, id + " under Alerts");
         }
         assert(await page.evaluate(() => document.querySelector("#currencySegs").compareDocumentPosition(document.querySelector("#alertHead")) & Node.DOCUMENT_POSITION_FOLLOWING), "after the display's rows");

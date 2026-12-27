@@ -2,8 +2,8 @@ package gateway
 
 import (
 	"bytes"
-	"cmp"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -44,13 +44,43 @@ func writeVendorErrorFrom(w http.ResponseWriter, proto, upstream provider.Protoc
 	// magpie's after (upstreamTold); a try's held reply keeps magpie's
 	// reading, which what follows the try reads, and is told so only on
 	// its way to the agent (retell)
-	msg = cmp.Or(msg, providerError(p, res.Status, body))
+	if msg == "" {
+		msg = providerError(p, res.Status, body)
+	}
 	told := upstreamTold(p.Name, res.StatusCode, res.Header, body, msg, p.IsPlugin())
+	if at := carriedStatus(res.StatusCode, body); at != res.StatusCode && res.StatusCode >= 500 {
+		// a relay's 503 for an allowance used up (poolSpent) is told as
+		// the 429 it stands for, which Codex doesn't ask again; the words
+		// keep the relay's own status
+		r := *res
+		r.StatusCode, r.Status = at, fmt.Sprintf("%d %s", at, http.StatusText(at))
+		res = &r
+	}
 	if h := holdOf(w); h != nil {
+		// the agent's shape may drop the code that alone says the account
+		// isn't active: the held words keep it, as the agent is told it
+		if accountInactive(res.StatusCode, body) && !accountInactive(res.StatusCode, []byte(msg)) {
+			msg += inactiveNamed
+		}
 		h.retellAs(msg, told)
+		h.noRetry = strings.EqualFold(strings.TrimSpace(res.Header.Get("X-Should-Retry")), "false")
+		if h.noRetry && remoteSessionCap(p, res.StatusCode, body) {
+			// The SDK should not retry a new conversation either.
+			h.header.Set("X-Should-Retry", "false")
+		}
+		if bodyArrivalTimeout(res.StatusCode, body) {
+			h.arrivalError = append([]byte(nil), body...)
+		}
 		// the agent's shape drops WorkBuddy's code, which says whether
 		// another member may answer (wbModelState, #8096)
 		h.modelState = h.modelState || wbModelState(p, res.StatusCode, body)
+		// protocol translation drops Command Code's error.code
+		// ("session_id_required", #10934) when rewriting the error envelope
+		h.sessionRequired = h.sessionRequired || sessionIDRequired(res.StatusCode, body)
+		// nor does it keep xAI's code, which its error is read by
+		if said := xaiRefusal(p, res.StatusCode, body); said.refused() {
+			h.xai = said
+		}
 	} else {
 		msg = told
 	}

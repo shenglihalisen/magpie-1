@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptrace"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,18 +34,24 @@ type savedProxyJSON struct {
 	// fingerprint of the host key trusted for it
 	HasKey  bool   `json:"hasKey,omitempty"`
 	HostKey string `json:"hostKey,omitempty"`
+	// a failover group's (settings.NamedProxy.Members): its proxies'
+	// ids in order, how it picks one, and the one it goes through now
+	Members []string `json:"members,omitempty"`
+	Mode    string   `json:"mode,omitempty"`
+	Using   string   `json:"using,omitempty"`
 	// Uses is where it is chosen: Settings' own two, then providers,
-	// accounts and keys
+	// accounts and keys, and the groups it is in
 	Uses  []proxyUseJSON `json:"uses,omitempty"`
 	Check *proxyTestJSON `json:"check,omitempty"`
 }
 
 type proxyUseJSON struct {
-	Where    string `json:"where,omitempty"` // "global", "plugins" or "updates"; else a provider
+	Where    string `json:"where,omitempty"` // "global", "plugins", "updates" or "sync"; else a provider
 	Provider string `json:"provider,omitempty"`
 	Account  string `json:"account,omitempty"`
 	Shown    string `json:"shown,omitempty"` // Account by its name (provider.ProxyUse)
 	Model    string `json:"model,omitempty"`
+	Group    string `json:"group,omitempty"` // a failover group's id
 }
 
 // proxyTestJSON is one connectivity check: whether a request got through
@@ -62,7 +69,10 @@ type proxyTestJSON struct {
 	Addr  string `json:"addr,omitempty"`
 	Was   string `json:"was,omitempty"`
 	Now   string `json:"now,omitempty"`
-	At    int64  `json:"at"`
+	// Host is the sign-in's host the check couldn't reach through the
+	// choice, when the trace page passed (testChoice)
+	Host string `json:"host,omitempty"`
+	At   int64  `json:"at"`
 	// Direct is a choice's check whose request went through no proxy:
 	// it names none, or the global one is Auto and finds none (testChoice)
 	Direct bool `json:"direct,omitempty"`
@@ -101,7 +111,11 @@ func savedProxies() []savedProxyJSON {
 	for _, p := range cur.Proxies {
 		ref := settings.ProxyRef(p.ID)
 		row := savedProxyJSON{ID: p.ID, Name: p.Name, URL: p.URL, User: p.User, HasPass: p.Pass != "", HasKey: p.Key != ""}
-		if p.HostKey != "" {
+		if p.IsGroup() {
+			// its address and login are its first proxy's, kept for an
+			// older magpie: the page shows its proxies instead
+			row = savedProxyJSON{ID: p.ID, Name: p.Name, Members: p.Members, Mode: p.Mode, Using: netproxy.GroupUsing(p)}
+		} else if p.HostKey != "" {
 			row.HostKey = netproxy.HostKeyFingerprint(p.HostKey)
 		}
 		if strings.TrimSpace(cur.Proxy) == ref {
@@ -113,8 +127,16 @@ func savedProxies() []savedProxyJSON {
 		if strings.TrimSpace(cur.UpdateProxy) == ref {
 			row.Uses = append(row.Uses, proxyUseJSON{Where: "updates"})
 		}
+		if strings.TrimSpace(cur.SyncProxy) == ref {
+			row.Uses = append(row.Uses, proxyUseJSON{Where: "sync"})
+		}
 		for _, u := range provider.ProxyUses(p.ID) {
 			row.Uses = append(row.Uses, proxyUseJSON{Provider: u.Provider, Account: u.Account, Shown: u.Shown, Model: u.Model})
+		}
+		for _, g := range cur.Proxies {
+			if g.IsGroup() && slices.Contains(g.Members, p.ID) {
+				row.Uses = append(row.Uses, proxyUseJSON{Where: "group", Group: g.ID})
+			}
 		}
 		if c, ok := proxyTests[p.ID]; ok {
 			c := c
@@ -140,9 +162,25 @@ type proxyIn struct {
 	// Choice is a proxy as a sign-in or a provider picks it, tested in
 	// place of a saved or typed one (testChoice)
 	Choice *string `json:"choice"`
+	// Custom is a provider's own Custom proxy as typed in its editor:
+	// URL with its login in User and Pass (never in an address the page
+	// sends), checked as the provider's Save checks it (customTest)
+	Custom bool `json:"custom"`
+	// Agent and Site are the sign-in a Choice is tested for: the hosts
+	// it reaches are asked through the choice too (provider.SignInHosts)
+	Agent string `json:"agent"`
+	Site  string `json:"site"`
+	// Members makes it a failover group of these saved proxies, in
+	// order; Mode is how it picks one (settings.NamedProxy)
+	Members []string `json:"members"`
+	Mode    string   `json:"mode"`
 }
 
 func (in proxyIn) named(cur []settings.NamedProxy) settings.NamedProxy {
+	if len(in.Members) > 0 {
+		// its address and login are its first proxy's (settings' save)
+		return settings.NamedProxy{ID: strings.TrimSpace(in.ID), Name: in.Name, Members: in.Members, Mode: in.Mode}
+	}
 	p := settings.NamedProxy{ID: strings.TrimSpace(in.ID), Name: in.Name, URL: strings.TrimSpace(in.URL), User: strings.TrimSpace(in.User)}
 	var old settings.NamedProxy
 	for _, c := range cur {
@@ -192,6 +230,12 @@ func handleProxySave(rw http.ResponseWriter, r *http.Request) {
 			old = c
 		}
 	}
+	if p.IsGroup() {
+		if err := checkGroup(p, s.Proxies); err != nil {
+			fail(rw, err)
+			return
+		}
+	}
 	if p.IsSSH() {
 		if err := settings.CheckSSHProxy(p); err != nil {
 			fail(rw, err)
@@ -231,6 +275,37 @@ func handleProxySave(rw http.ResponseWriter, r *http.Request) {
 	proxyTestsMu.Unlock()
 	rw.Header().Set("X-Magpie-Proxy", p.ID) // the page tests what it saved
 	writeJSON(rw, settingsState())
+}
+
+// checkGroup refuses a failover group the page sent that couldn't be
+// used: fewer than two proxies, one that isn't saved, a group among
+// them, or one twice; or a proxy another group holds turned into a group.
+func checkGroup(g settings.NamedProxy, cur []settings.NamedProxy) error {
+	if len(g.Members) < 2 {
+		return errors.New("a failover group needs two proxies or more")
+	}
+	for _, c := range cur {
+		if c.ID != g.ID && c.IsGroup() && slices.Contains(c.Members, g.ID) {
+			return fmt.Errorf("a failover group can't hold another group (%s is in %s)", g.Name, c.Name)
+		}
+	}
+	seen := map[string]bool{}
+	for _, id := range g.Members {
+		i := slices.IndexFunc(cur, func(p settings.NamedProxy) bool { return p.ID == id })
+		switch {
+		case i < 0:
+			return fmt.Errorf("the saved proxy %q isn't there", id)
+		case cur[i].IsGroup() || id == g.ID:
+			return fmt.Errorf("a failover group can't hold another group (%s)", cur[i].Name)
+		case seen[id]:
+			return fmt.Errorf("%s is in the group twice", cur[i].Name)
+		}
+		seen[id] = true
+	}
+	if g.Mode != settings.ProxyInOrder && g.Mode != settings.ProxyLowestLatency {
+		return fmt.Errorf("a failover group picks its proxy in order or by the lowest latency, not %q", g.Mode)
+	}
+	return nil
 }
 
 func handleProxyDelete(rw http.ResponseWriter, r *http.Request) {
@@ -281,7 +356,16 @@ func handleProxyTest(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if in.Choice != nil {
-		writeJSON(rw, testChoice(r.Context(), strings.TrimSpace(*in.Choice)))
+		writeJSON(rw, testChoice(r.Context(), strings.TrimSpace(*in.Choice), provider.SignInHosts(in.Agent, in.Site)...))
+		return
+	}
+	if in.Custom {
+		out, err := customTest(r.Context(), in)
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, out)
 		return
 	}
 	cur := settings.Load().Proxies
@@ -305,7 +389,9 @@ func handleProxyTest(rw http.ResponseWriter, r *http.Request) {
 	}
 	saved := strings.TrimSpace(in.ID) != "" && strings.TrimSpace(in.URL) == ""
 	var out proxyTestJSON
-	if p.IsSSH() {
+	if p.IsGroup() {
+		out = testProxy(r.Context(), settings.ProxyRef(p.ID))
+	} else if p.IsSSH() {
 		out = testSSH(r.Context(), p, saved)
 	} else {
 		addr, err := p.Address()
@@ -328,18 +414,93 @@ func handleProxyTest(rw http.ResponseWriter, r *http.Request) {
 	writeJSON(rw, out)
 }
 
+// customTest is the provider editor's Test of its Custom proxy before
+// it is saved (7up6666 on X): the address with the login typed beside
+// it, refused as the provider's Save refuses it (settings.CheckProxy: an
+// http, https or socks5 address, never an SSH server, which is a saved
+// proxy's), then the trace page through it alone, as its requests go.
+// Nothing of it is kept.
+func customTest(ctx context.Context, in proxyIn) (proxyTestJSON, error) {
+	u := strings.TrimSpace(in.URL)
+	if u == "" {
+		return proxyTestJSON{}, errors.New("proxy must look like http://127.0.0.1:7890 or socks5://127.0.0.1:1080")
+	}
+	// the address alone first: an SSH server's would log in to it
+	if err := settings.CheckProxy(u); err != nil {
+		return proxyTestJSON{}, err
+	}
+	p := settings.NamedProxy{Name: "test", URL: u, User: in.User}
+	if in.Pass != nil {
+		p.Pass = *in.Pass
+	}
+	addr, err := p.Address()
+	if err != nil {
+		return proxyTestJSON{}, err
+	}
+	return testProxy(ctx, addr), nil
+}
+
 // testChoice is the check of a proxy choice as netproxy.With takes it,
 // the one a sign-in is about to go through (its sheet's Test): "" the
 // global one, "direct" none, a saved proxy ("@id") or an address. A
 // choice that names a proxy is checked through it alone, as the sign-in
 // goes: a proxy that can't be reached fails here, as the sign-in would,
-// never passed by for a direct request.
-func testChoice(ctx context.Context, c string) proxyTestJSON {
+// never passed by for a direct request. hosts are the sign-in's own
+// (provider.SignInHosts), asked through the choice after the trace page
+// passed: a proxy that carries the trace page and closes the sign-in's
+// CONNECT failed Claude Code's token exchange while its Test passed (YaCo
+// on Discord).
+func testChoice(ctx context.Context, c string, hosts ...string) proxyTestJSON {
+	out := traceChoice(ctx, c)
+	if !out.OK || len(hosts) == 0 {
+		return out
+	}
+	errs := make([]error, len(hosts))
+	var wg sync.WaitGroup
+	for i, h := range hosts {
+		wg.Go(func() { errs[i] = reachHost(netproxy.With(ctx, c), h) })
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err == nil {
+			continue
+		}
+		out.OK, out.Host, out.Error, out.Why, out.Addr, out.Was, out.Now = false, hosts[i], redactProxyErr(err.Error()), "", "", "", ""
+		if name := provider.ProxyNamed(c); name != "" && !out.Direct {
+			out.Why, out.Addr = "{addr} won't carry connections to {host}, which the sign-in needs: it may block that site, or need a login", name
+		} else {
+			out.Why = "This computer can't reach {host}, which the sign-in needs"
+		}
+		break
+	}
+	return out
+}
+
+// reachHost asks https://host/ through the proxy ctx names: any answer,
+// a redirect or an error status too, says the proxy carries it.
+func reachHost(ctx context.Context, host string) error {
+	ctx, cancel := context.WithTimeout(ctx, proxyTraceTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, "https://"+host+"/", nil)
+	if err != nil {
+		return err
+	}
+	c := *proxyTestClient
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := c.Do(req)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+
+// traceChoice is testChoice's check of the trace page alone.
+func traceChoice(ctx context.Context, c string) proxyTestJSON {
 	out := proxyTestJSON{At: time.Now().Unix()}
 	switch {
 	case c == "":
 		if g := strings.TrimSpace(settings.Load().Proxy); g != "" {
-			return testChoice(ctx, g)
+			return traceChoice(ctx, g)
 		}
 		// Auto: the environment's or the system's, else direct, as
 		// netproxy.For goes (a system proxy nothing listens on, "down",
@@ -347,7 +508,7 @@ func testChoice(ctx context.Context, c string) proxyTestJSON {
 		if _, src := netproxy.Describe(); src == "environment" || src == "system" {
 			return testProxy(ctx, "")
 		}
-		return testChoice(ctx, "direct")
+		return traceChoice(ctx, "direct")
 	case c == "direct":
 		leg := traceLeg(netproxy.With(ctx, "direct"), proxyTestClient)
 		out.Ms, out.IP, out.Loc, out.Direct = leg.Ms, leg.IP, leg.Loc, true
@@ -362,6 +523,10 @@ func testChoice(ctx context.Context, c string) proxyTestJSON {
 		for _, p := range settings.Load().Proxies {
 			if p.ID != id {
 				continue
+			}
+			if p.IsGroup() {
+				// through the group, which moves on as a request does
+				return testProxy(ctx, c)
 			}
 			if p.IsSSH() {
 				return testSSH(ctx, p, true)

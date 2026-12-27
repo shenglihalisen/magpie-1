@@ -18,10 +18,13 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/yetone/magpie/internal/testenv"
 	"github.com/yetone/magpie/internal/tuidrive"
+	"golang.org/x/text/unicode/norm"
 )
 
 // The test binary is also the shim (MAGPIE_TUI_TEST=shim) and a fake
@@ -34,6 +37,17 @@ func TestMain(m *testing.M) {
 		// FAKE_IMAGE_PAD: imagePad, as another system's
 		if pad := os.Getenv("FAKE_IMAGE_PAD"); pad != "" {
 			imagePad, _ = strconv.Atoi(pad)
+		}
+		// FAKE_SENT_WAIT: sentWait, Enter's spacing in send
+		if d, err := time.ParseDuration(os.Getenv("FAKE_SENT_WAIT")); err == nil {
+			sentWait = d
+		}
+		// FAKE_PASTE_WAIT, FAKE_WHOLE_WAIT: pasteWait, wholeWait
+		if d, err := time.ParseDuration(os.Getenv("FAKE_PASTE_WAIT")); err == nil {
+			pasteWait = d
+		}
+		if d, err := time.ParseDuration(os.Getenv("FAKE_WHOLE_WAIT")); err == nil {
+			wholeWait = d
 		}
 		// FAKE_TYPED: typedHead and typedTail, in bytes
 		if h, t, ok := strings.Cut(os.Getenv("FAKE_TYPED"), ","); ok {
@@ -49,7 +63,17 @@ func TestMain(m *testing.M) {
 		fakeClaude(os.Args[1:])
 		os.Exit(0)
 	}
-	os.Exit(m.Run())
+	// the tests run in a home of their own, never the user's: Bun, which
+	// TestTapPutsTheGuardFilesSafeguards runs, writes its transpiler cache
+	// under the home's .bun or $XDG_CACHE_HOME/bun
+	os.Exit(testenv.Run(m))
+}
+
+// The package's tests run in testenv's home, never the user's (#5248).
+func TestRunsInAHomeOfItsOwn(t *testing.T) {
+	if home := os.Getenv(testenv.Marker); home == "" || os.Getenv("HOME") != home {
+		t.Fatal("TestMain left the tests in the user's own home")
+	}
 }
 
 // trustScreen is how Claude Code 2.1.329 first draws its trust question,
@@ -445,7 +469,30 @@ func fakeClaude(args []string) {
 	var typed, drawn, paste strings.Builder
 	pasting, taking, pasted := false, false, 0
 	pastes := 0 // the message's pastes so far
+	keep := func(string) {}
+	if os.Getenv("FAKE_KEEP") == "1" {
+		var ended func()
+		keep, ended = fakeKeep(sid)
+		defer ended()
+	}
+	swallowed := 0 // Enters swallowed (FAKE_SWALLOW)
 	take := func(text, draw string) {
+		// FAKE_COMPOSE: a paste is taken with its letters composed, as
+		// 2.1.357 takes one, and drawn without what shows as nothing;
+		// "short": the transcript has it without its marks too; "take":
+		// what shows as nothing is taken out on Enter (takenOut2_1_358)
+		if compose := os.Getenv("FAKE_COMPOSE"); compose != "" {
+			text = norm.NFC.String(text)
+			draw = strings.Map(noFormat, norm.NFC.String(draw))
+			if compose == "short" {
+				text = strings.Map(func(r rune) rune {
+					if unicode.Is(unicode.M, r) {
+						return -1
+					}
+					return r
+				}, text)
+			}
+		}
 		typed.WriteString(text)
 		drawn.WriteString(draw)
 		taking = false
@@ -469,6 +516,7 @@ func fakeClaude(args []string) {
 		// 2.1.316 counts a JS string's length, UTF-16 units, a tab as four
 		units := len(utf16.Encode([]rune(strings.ReplaceAll(p, "\t", "    "))))
 		if breaks := strings.Count(p, "\n"); units > 800 || breaks > 2 {
+			keep(p)
 			pasted++
 			draw = fmt.Sprintf("[Pasted text #%d +%d lines]", pasted, breaks)
 			p = fmt.Sprintf("\n<pasted_content id=\"%04d\">\n%s\n</pasted_content id=\"%04d\">\n", pasted, p, pasted)
@@ -553,7 +601,34 @@ func fakeClaude(args []string) {
 			mu.Unlock()
 			continue
 		}
+		// FAKE_SWALLOW: that many Enters ("all": every one) are taken
+		// as part of a paste still being taken in, as a slow machine's
+		// Claude Code takes them (#6126); "exit": it ends on the first
+		if sw := os.Getenv("FAKE_SWALLOW"); sw != "" {
+			if sw == "exit" {
+				os.Exit(3)
+			}
+			if n, err := strconv.Atoi(sw); sw == "all" || err == nil && swallowed < n {
+				swallowed++
+				mu.Unlock()
+				continue
+			}
+		}
 		line := typed.String()
+		if os.Getenv("FAKE_COMPOSE") == "take" {
+			line = strings.Map(func(r rune) rune {
+				if takenOut2_1_358(r) {
+					return -1
+				}
+				return r
+			}, line)
+			if strings.TrimSpace(line) == "" { // "nothing left to send"
+				typed.Reset()
+				drawn.Reset()
+				mu.Unlock()
+				continue
+			}
+		}
 		asTyped := line // what the transcript records, as Claude Code does (fakeUserRow)
 		typed.Reset()
 		drawn.Reset()
@@ -674,19 +749,26 @@ func fakeFrames(b []byte) {
 // input and returns what it wrote, once it wrote want lines.
 func runShim(t *testing.T, env []string, pargs []string, lines []string, want int) []map[string]any {
 	t.Helper()
+	out, _, _ := startShim(t, env, pargs, lines, want)
+	return out
+}
+
+// startShim is runShim, the shim still running, and its input.
+func startShim(t *testing.T, env []string, pargs []string, lines []string, want int) (out []map[string]any, cmd *exec.Cmd, stdin io.Closer) {
+	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	home := t.TempDir()
 	cfg := filepath.Join(home, "claude")
-	cmd := exec.Command(exe, pargs...)
+	cmd = exec.Command(exe, pargs...)
 	tmp := filepath.Join(home, "tmp")
 	_ = os.Mkdir(tmp, 0o700)
 	cmd.Env = append(os.Environ(), "MAGPIE_TUI_TEST=shim", "HOME="+home, "XDG_CACHE_HOME="+filepath.Join(home, "cache"), "LOCALAPPDATA="+filepath.Join(home, "cache"),
 		"TMPDIR="+tmp, "TMP="+tmp, "TEMP="+tmp, "CLAUDE_CONFIG_DIR="+cfg)
 	cmd.Env = append(cmd.Env, env...)
-	stdin, _ := cmd.StdinPipe()
+	in, _ := cmd.StdinPipe()
 	stdout, _ := cmd.StdoutPipe()
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -700,7 +782,7 @@ func runShim(t *testing.T, env []string, pargs []string, lines []string, want in
 	for _, l := range lines {
 		// a line after "raw:" is said as it is
 		if raw, ok := strings.CutPrefix(l, "raw:"); ok {
-			_, _ = io.WriteString(stdin, raw+"\n")
+			_, _ = io.WriteString(in, raw+"\n")
 			continue
 		}
 		// a line that is JSON is the message's content blocks
@@ -709,7 +791,7 @@ func runShim(t *testing.T, env []string, pargs []string, lines []string, want in
 			content = json.RawMessage(l)
 		}
 		b, _ := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": content}})
-		_, _ = stdin.Write(append(b, '\n'))
+		_, _ = in.Write(append(b, '\n'))
 	}
 	got := make(chan map[string]any)
 	go func() {
@@ -720,7 +802,6 @@ func runShim(t *testing.T, env []string, pargs []string, lines []string, want in
 			got <- m
 		}
 	}()
-	var out []map[string]any
 	by := time.After(30 * time.Second)
 	for len(out) < want {
 		select {
@@ -730,7 +811,7 @@ func runShim(t *testing.T, env []string, pargs []string, lines []string, want in
 			t.Fatalf("the shim wrote %d lines of %d in 30s: %v", len(out), want, out)
 		}
 	}
-	return out
+	return out, cmd, in
 }
 
 func strconvQuote(s string) string {
@@ -785,7 +866,7 @@ func TestShimTurnsInteractive(t *testing.T) {
 			t.Errorf("the interactive Claude Code was given %s: %q", no, got)
 		}
 	}
-	for _, yes := range []string{"--no-chrome", "mcp__magpie,WebSearch", "--session-id", "high"} {
+	for _, yes := range []string{"--no-chrome", "mcp__" + MCPServer + ",WebSearch", "--session-id", "high"} {
 		if !slices.Contains(got, yes) {
 			t.Errorf("the interactive Claude Code wasn't given %s: %q", yes, got)
 		}
@@ -832,6 +913,10 @@ func TestHeldBareMessages(t *testing.T) {
 		{"\ufeffexit", true},
 		{":wq!\u2060", true},
 		{"\u200f\u2066/compact\u2069", true},
+		{"\u3000\ufe0f/x", true},
+		{"\u2800!x", true},
+		{"\u3164quit\u00a0", true},
+		{"\u3164한글 /x", false},
 		{"a /help", false},
 		{"# note", false},
 		{"exit now", false},
@@ -922,9 +1007,10 @@ func TestShimImageNotTakenIsUnpastable(t *testing.T) {
 // 1KB each (parts), which such a console keeps whole.
 func TestShimCutMessageIsUnpastable(t *testing.T) {
 	long := "K-HEAD " + strings.Repeat("filler words ", 400) + " K-TAIL"
-	out := runShim(t, []string{"FAKE_LOSE=2"}, append([]string{fakePath(t)}, pArgs...), []string{long}, 2)
+	// told by its row, with no wait for another Enter
+	out := runShim(t, []string{"FAKE_LOSE=2", "FAKE_SENT_WAIT=1h"}, append([]string{fakePath(t)}, pArgs...), []string{long}, 2)
 	if r := out[1]; r["type"] != "result" || r["is_error"] != true || !strings.HasPrefix(fmt.Sprint(r["result"]), Unpastable) ||
-		!strings.Contains(fmt.Sprint(r["result"]), "characters") {
+		!strings.Contains(fmt.Sprint(r["result"]), "characters; missing: ") {
 		t.Fatalf("a cut message ended %v, want an error beginning %q", out, Unpastable)
 	}
 	for _, m := range out {
@@ -937,6 +1023,125 @@ func TestShimCutMessageIsUnpastable(t *testing.T) {
 		if r := short[2]; r["type"] != "result" || r["is_error"] != false {
 			t.Fatalf("%.20q ended %v, want answered", msg, short)
 		}
+	}
+}
+
+// A message whose Enters Claude Code takes as part of a paste it still
+// takes in is sent all the same: send presses Enter for longer than four
+// tries (sentTries). The window was 4 x 3s whatever the paste weighed, and
+// a 256KB whole-conversation paste, or a 7-line one on a slow ARM64 box,
+// ended in a 502 (#6126).
+func TestShimSendsWhileAPasteIsTakenIn(t *testing.T) {
+	msg := "S-HEAD " + strings.Repeat("filler words ", 400) + " S-TAIL"
+	out := runShim(t, []string{"FAKE_SWALLOW=6", "FAKE_SENT_WAIT=100ms"}, append([]string{fakePath(t)}, pArgs...), []string{msg}, 3)
+	if r := out[2]; r["type"] != "result" || r["is_error"] != false || !strings.Contains(fmt.Sprint(out[1]["message"]), "S-TAIL") {
+		t.Fatalf("a message sent on its seventh Enter ended %v, want answered", out)
+	}
+}
+
+// A message Claude Code never sends, or ends on, ends the turn in an
+// error that begins Unpastable, which the bridge asks again as claude -p:
+// it was an exit with no result, a 502 whose error ended in the prompt's
+// own words, a diff the user had pasted (alien_jambob on X). The error
+// says what happened and none of the message.
+func TestShimUntakenMessageIsUnpastable(t *testing.T) {
+	msg := "diff --git a/internal/maintenance/backup/section_test.go\n" + strings.Repeat("+	t.Run(PRIVATE-WORDS)\n", 60)
+	for _, c := range []struct{ name, swallow, why string }{
+		{"never sent", "all", "Claude Code did not take the message: 2 KB pasted, Enter pressed 15 times"},
+		{"ended on Enter", "exit", "Claude Code ended (exit status 3) while a 2 KB message was pasted into its prompt"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := runShim(t, []string{"FAKE_SWALLOW=" + c.swallow, "FAKE_SENT_WAIT=100ms"}, append([]string{fakePath(t)}, pArgs...), []string{msg}, 2)
+			r := out[1]
+			said := fmt.Sprint(r["result"])
+			if r["type"] != "result" || r["is_error"] != true || !strings.HasPrefix(said, Unpastable+c.why) {
+				t.Fatalf("the turn ended %v, want an error beginning %q", out, Unpastable+c.why)
+			}
+			for _, w := range []string{"PRIVATE", "section_test", "diff --git", "Pasted text"} {
+				if strings.Contains(said, w) {
+					t.Errorf("the error tells the message's words (%q): %s", w, said)
+				}
+			}
+		})
+	}
+}
+
+// A message is sent, and is whole, once the prompt shows it, however its
+// letters were typed: Claude Code composes them, and such a message waited
+// ten seconds to be seen as it was written, then two for a row that had it
+// so, and was asked again as claude -p. Neither wait is over in this test.
+func TestShimSendsWordsHoweverTheyAreTyped(t *testing.T) {
+	for name, msg := range map[string]string{
+		"plain":            "hello there",
+		"accents":          "le café est très bon",
+		"accents, in two":  norm.NFD.String("le café est très bon"),
+		"Korean, in parts": norm.NFD.String("한국어 파일을 봐 주세요"),
+		"a long line":      norm.NFD.String(strings.Repeat("déjà vu ", 60) + "là"),
+		"a soft hyphen":    "auto­matic",
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := runShim(t, []string{"FAKE_COMPOSE=1", "FAKE_PASTE_WAIT=1h", "FAKE_WHOLE_WAIT=1h"}, append([]string{fakePath(t)}, pArgs...), []string{msg}, 3)
+			if r := out[2]; r["type"] != "result" || r["is_error"] != false || !strings.Contains(fmt.Sprint(out[1]["message"]), "echo: "+norm.NFC.String(msg)) {
+				t.Fatalf("the turn ended %v, want answered", out)
+			}
+		})
+	}
+	// one whose marks were lost on the way is the message's own row, and
+	// no other is waited for
+	out := runShim(t, []string{"FAKE_COMPOSE=short", "FAKE_PASTE_WAIT=1h", "FAKE_WHOLE_WAIT=1h"}, append([]string{fakePath(t)}, pArgs...), []string{"नमस्ते क्षत्रिय"}, 2)
+	if r := out[1]; r["type"] != "result" || r["is_error"] != true || !strings.HasPrefix(fmt.Sprint(r["result"]), Unpastable) {
+		t.Fatalf("the turn ended %v, want an error beginning %q", out, Unpastable)
+	}
+}
+
+// takenOut2_1_358 is whether Claude Code 2.1.358 takes r out of a message
+// on Enter, by the rule in its own program:
+// [^\P{Default_Ignorable_Code_Point}\uFE0E\uFE0F]|[\u{1107F}\u{16FE4}], and
+// the two variation selectors where they follow no picture. The property is
+// written out as Unicode lists it, not asked of the code under test.
+func takenOut2_1_358(r rune) bool {
+	for _, in := range [][2]rune{{0xad, 0xad}, {0x34f, 0x34f}, {0x61c, 0x61c}, {0x115f, 0x1160}, {0x17b4, 0x17b5},
+		{0x180b, 0x180f}, {0x200b, 0x200f}, {0x202a, 0x202e}, {0x2060, 0x206f}, {0x3164, 0x3164}, {0xfe00, 0xfe0f},
+		{0xfeff, 0xfeff}, {0xffa0, 0xffa0}, {0xfff0, 0xfff8}, {0x1bca0, 0x1bca3}, {0x1d173, 0x1d17a}, {0xe0000, 0xe0fff},
+		{0x1107f, 0x1107f}, {0x16fe4, 0x16fe4}} {
+		if in[0] <= r && r <= in[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// A message Claude Code takes characters that show as nothing out of is
+// answered as it is, its words whole (linxule, #9629): with one of two
+// signs among them it was asked again as claude -p. One of nothing else is
+// sent as a blank one is: Claude Code had nothing left to send, and every
+// Enter was used up before claude -p was asked.
+func TestShimSendsWordsWithWhatClaudeCodeTakesOut(t *testing.T) {
+	all := func(sep string) string {
+		var b strings.Builder
+		for r := rune(0x80); r < 0x20000; r++ {
+			if takenOut2_1_358(r) {
+				b.WriteString(string(r) + sep)
+			}
+		}
+		return b.String()
+	}
+	for name, c := range map[string][2]string{
+		"in its words":       {"see " + all("x") + " here", "see "},
+		"a long one":         {strings.Repeat("a line of words\n", 400) + all("x"), "a line of words"},
+		"two signs":          {"a\U0001107fb \U00016fe4c", "echo: ab c"},
+		"nothing else":       {"\u3164", "echo: ."},
+		"two of nothing":     {"\u00ad\u200b", "echo: ."},
+		"nothing but blanks": {" \u3164\n\ufe0f\u200b\U0001107f ", "echo: ."},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := runShim(t, []string{"FAKE_COMPOSE=take", "FAKE_SENT_WAIT=100ms", "FAKE_PASTE_WAIT=1h", "FAKE_WHOLE_WAIT=1h"},
+				append([]string{fakePath(t)}, pArgs...), []string{c[0]}, 3)
+			r := out[2]
+			if r["type"] != "result" || r["is_error"] != false || !strings.Contains(fmt.Sprint(out[1]["message"]), c[1]) {
+				t.Fatalf("the turn ended %.300v, want answered with %q", out, c[1])
+			}
+		})
 	}
 }
 
@@ -1214,7 +1419,7 @@ func TestShimNeverPrints(t *testing.T) {
 func TestShimFirstMessageWaitsForTools(t *testing.T) {
 	listed := filepath.Join(t.TempDir(), "listed")
 	cfg, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{
-		"magpie": map[string]any{"command": "magpie", "args": []string{MCPCommand, "callback", "tools.json", listed}},
+		MCPServer: map[string]any{"command": "magpie", "args": []string{MCPCommand, "callback", "tools.json", listed}},
 	}})
 	args := slices.Clone(pArgs)
 	args[slices.Index(args, "--mcp-config")+1] = string(cfg)
@@ -1595,27 +1800,71 @@ func TestShimPastesTheMiddleOfAHugeMessage(t *testing.T) {
 }
 
 func TestPasteable(t *testing.T) {
+	// a blank, or what shows as nothing, is seen through, and kept
+	for _, r := range "\u00a0\u1680\u2000\u2009\u202f\u205f\u3000\ufeff\u200b\u2060\u00ad\u034f\u115f\u1160\u180e\u2800\u3164\uffa0\ufe0f\ufff9\ufffc\ufffd\ue000\u0301\u0378\U000E0001" {
+		for _, before := range []string{string(r), " " + string(r), string(r) + "\n" + string(r)} {
+			for _, sign := range []string{"/", "!", "#", "&"} {
+				if got, want := pasteable(before+sign+"x"), userMark+strings.TrimLeft(before, " ")+sign+"x"; got != want {
+					t.Errorf("pasteable(%q) = %q, want %q", before+sign+"x", got, want)
+				}
+			}
+			if got := pasteable(before + "x /y"); got != before+"x /y" {
+				t.Errorf("pasteable(%q) = %q", before+"x /y", got)
+			}
+		}
+		// in the middle of a word it is read without
+		in := "ex" + string(r) + "it"
+		if got := pasteable(in); Unshown(r) && got != userMark+in || !Unshown(r) && got != in {
+			t.Errorf("pasteable(%q) = %q", in, got)
+		}
+		if Unshown(r) && !heldBare(in) {
+			t.Errorf("%q isn't held", in)
+		}
+	}
+	// a message is judged as it is once its characters are composed, and
+	// no two that only look alike are taken for one
+	marked := func(s string) bool { return strings.HasPrefix(pasteable(s), userMark) }
+	for r := rune(0x80); r <= unicode.MaxRune; r++ {
+		s := string(r)
+		c, k := norm.NFC.String(s), norm.NFKC.String(s)
+		for _, rest := range []string{"x", "x /y", ""} {
+			if c != s && marked(s+rest) != marked(c+rest) {
+				t.Errorf("%q is judged otherwise than %q", s+rest, c+rest)
+			}
+			if k != c && !unread(r) && marked(s+rest) {
+				t.Errorf("%q is taken for %q", s+rest, k+rest)
+			}
+		}
+	}
 	for _, c := range []struct {
 		in   string
-		busy bool
 		want string
 	}{
-		{"hello", false, "hello"},
-		{"/help", false, "\n/help"},
-		{"  !ls", false, "\n!ls"},
-		{"# note", true, userMark + "# note"},
-		{"a\r\nb\x1b[201~c", false, "a\nb[201~c"},
-		{"x / y", true, "x / y"},
-		{"\u200f/help", false, "\n/help"},
-		{"\u061c!run", false, "\n!run"},
-		{"\u202a# note\u202c", false, "\n# note"},
-		{"\u2067&task\u2069", false, "\n&task"},
-		{"a\u200bb 👩\u200d💻", false, "a\u200bb 👩\u200d💻"},
-		{"a\u0085b\u009bc", false, "abc"},
-		{"a\u2028b\u2029c", false, "a\nb\nc"},
+		{"hello", "hello"},
+		{"/help", userMark + "/help"},
+		{"  !ls", userMark + "!ls"},
+		{"# note", userMark + "# note"},
+		{"a\r\nb\x1b[201~c", "a\nb[201~c"},
+		{"x / y", "x / y"},
+		{"\u200f/help", userMark + "/help"},
+		{"\u061c!run", userMark + "!run"},
+		{"\u202a# note\u202c", userMark + "# note"},
+		{"\u2067&task\u2069", userMark + "&task"},
+		{"a\u200bb 👩\u200d💻", "a\u200bb 👩\u200d💻"},
+		{"exit", userMark + "exit"},
+		{" :q!\u00a0", userMark + ":q!\u00a0"},
+		{"\u3000quit\n", userMark + "\u3000quit\n"},
+		{"exit now", "exit now"},
+		{"Exit", "Exit"},
+		{"\u3164한글 /x", "\u3164한글 /x"},
+		{"\u3000看 #1", "\u3000看 #1"},
+		{"❤\ufe0f /x", "❤\ufe0f /x"},
+		{"می\u200cخواهم !", "می\u200cخواهم !"},
+		{"a\u0085b\u009bc", "abc"},
+		{"a\u2028b\u2029c", "a\nb\nc"},
 	} {
-		if got := pasteable(c.in, c.busy); got != c.want {
-			t.Errorf("pasteable(%q, %v) = %q, want %q", c.in, c.busy, got, c.want)
+		if got := pasteable(c.in); got != c.want {
+			t.Errorf("pasteable(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
 }
@@ -1657,6 +1906,25 @@ func TestTranslatorAPIError(t *testing.T) {
 	}
 }
 
+// A refusal Anthropic gave a code of its own is told with it, as -p's result
+// has it, and one without says none.
+func TestTranslatorAPIErrorCode(t *testing.T) {
+	for code, row := range map[any]string{
+		"claude_code_version_too_old": `{"type":"assistant","isApiErrorMessage":true,"apiErrorStatus":400,"apiErrorCode":"claude_code_version_too_old","error":"invalid_request","message":{"id":"x","model":"<synthetic>","content":[{"type":"text","text":"API Error: 400 no"}]}}`,
+		nil:                           `{"type":"assistant","isApiErrorMessage":true,"apiErrorStatus":400,"error":"invalid_request","message":{"id":"x","model":"<synthetic>","content":[{"type":"text","text":"API Error: 400 no"}]}}`,
+	} {
+		l := &lines{}
+		tr := newTranslator(l)
+		for _, r := range []string{`{"type":"user","message":{"role":"user","content":"hi"}}`, row, `{"type":"system","subtype":"turn_duration"}`} {
+			tr.row([]byte(r))
+		}
+		last := l.out[len(l.out)-1]
+		if last["type"] != "result" || last["api_error_status"] != float64(400) || last["api_error_code"] != code {
+			t.Errorf("result %v, want the code %v", last, code)
+		}
+	}
+}
+
 // An assistant row is told with its uuid, its place in the session, as
 // -p tells it: the bridge cuts a branch of the session there (bbfatx on
 // X). Told without it, no branch could be made of an interactive run's
@@ -1664,7 +1932,7 @@ func TestTranslatorAPIError(t *testing.T) {
 func TestTranslatorTellsTheRowsUUID(t *testing.T) {
 	l := &lines{}
 	tr := newTranslator(l)
-	tr.row([]byte(`{"type":"assistant","uuid":"row-1","message":{"id":"m","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"toolu_1","name":"mcp__magpie__Read","input":{}}]}}`))
+	tr.row([]byte(`{"type":"assistant","uuid":"row-1","message":{"id":"m","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"toolu_1","name":"mcp__tools__Read","input":{}}]}}`))
 	if len(l.out) != 1 || l.out[0]["uuid"] != "row-1" {
 		t.Fatalf("got %v", l.out)
 	}

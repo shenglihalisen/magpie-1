@@ -672,13 +672,39 @@ func TestGatewayKeyConcurrencyCLI(t *testing.T) {
 	if keys, _ = access.List(); keys[0].MaxConcurrency != 3 {
 		t.Fatalf("a refused call changed it: %d", keys[0].MaxConcurrency)
 	}
+	// no-queue (hxy920830 on X): past the cap one more is turned away at
+	// once; the cap stays as it is, or is set beside it, and queue turns
+	// the queue back on
+	if got, err := call("concurrency", id, "no-queue"); err != nil || got != "Team: at most 3 requests at once, one more is turned away at once (no queue)\n" {
+		t.Fatal(got, err)
+	}
+	if keys, _ = access.List(); keys[0].MaxConcurrency != 3 || !keys[0].NoQueue {
+		t.Fatalf("no-queue = %+v", keys[0])
+	}
+	if got, err := call("concurrency", id, "2"); err != nil || got != "Team: at most 2 requests at once, one more is turned away at once (no queue)\n" {
+		t.Fatal("a cap alone dropped no-queue:", got, err)
+	}
+	if got, err := call("concurrency", id, "4", "queue"); err != nil || got != "Team: at most 4 requests at once, the rest wait their turn\n" {
+		t.Fatal(got, err)
+	}
+	if got, err := call("concurrency", id, "no-queue", "3"); err != nil || got != "Team: at most 3 requests at once, one more is turned away at once (no queue)\n" {
+		t.Fatal(got, err)
+	}
+	for _, args := range [][]string{{"concurrency", id, "no-queue", "queue"}, {"concurrency", id, "3", "no-queue", "x"}, {"concurrency", id, "03"}} {
+		if _, err := call(args...); err == nil {
+			t.Error("accepted", args)
+		}
+	}
+	if got, err := call("concurrency", id, "queue"); err != nil || got != "Team: at most 3 requests at once, the rest wait their turn\n" {
+		t.Fatal(got, err)
+	}
 	if got, err := call("concurrency", id, "off"); err != nil || got != "Team: no concurrency limit\n" {
 		t.Fatal(got, err)
 	}
 	if keys, _ = access.List(); keys[0].MaxConcurrency != 0 {
 		t.Fatal("not turned off")
 	}
-	if help := helpFor([]string{"gateway-key", "concurrency", "--help"}); !strings.Contains(help, "gateway-key concurrency <id> [<n>|off]") {
+	if help := helpFor([]string{"gateway-key", "concurrency", "--help"}); !strings.Contains(help, "gateway-key concurrency <id> [<n>|off] [no-queue|queue]") {
 		t.Fatal(help)
 	}
 }
@@ -795,8 +821,42 @@ func TestGatewayKeyTierCLI(t *testing.T) {
 	}
 }
 
+// Yi_timeL on X: `gateway-key levels <id> [<lowest> <highest> | any]` shows
+// or sets the range of thinking levels a key's requests are sent at.
+func TestGatewayKeyLevelsCLI(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", os.Getenv("HOME"))
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := settings.Save(settings.Settings{LAN: true}); err != nil {
+		t.Fatal(err)
+	}
+	call := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		err := gatewayKeysTo(&out, append([]string{"gateway-key"}, args...))
+		return out.String(), err
+	}
+	if _, err := call("add", "Team"); err != nil {
+		t.Fatal(err)
+	}
+	keys, _ := access.List()
+	id := keys[0].ID
+	for _, c := range []struct{ set, want string }{{"", "any"}, {"low high", "low to high"}, {"any medium", "up to medium"}, {"high any", "high and above"}, {"any", "any"}, {"high high", "high"}, {"", "high"}} {
+		if got, err := call(append([]string{"levels", id}, strings.Fields(c.set)...)...); err != nil || got != "Team: thinking levels "+c.want+"\n" {
+			t.Fatalf("%q: %q %v", c.set, got, err)
+		}
+	}
+	for _, args := range [][]string{{"levels"}, {"levels", id, "low"}, {"levels", id, "--help"}, {"levels", id, "low", "turbo"}, {"levels", id, "high", "low"}, {"levels", id, "low", "high", "x"}, {"levels", "missing", "low", "high"}, {"levels", "missing"}} {
+		if _, err := call(args...); err == nil {
+			t.Error("accepted", args)
+		}
+	}
+	if keys, _ = access.List(); keys[0].EffortMin != "high" || keys[0].EffortMax != "high" {
+		t.Fatalf("a refused call changed it: %q to %q", keys[0].EffortMin, keys[0].EffortMax)
+	}
+}
+
 // y0ngb1n on X: `gateway-key redact <id> [follow|on|off]` shows or sets
-// whether Settings › Privacy's masking applies to a key's requests.
+// whether Settings › Privacy & Security's masking applies to a key's requests.
 func TestGatewayKeyRedactCLI(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("USERPROFILE", os.Getenv("HOME"))
@@ -814,7 +874,7 @@ func TestGatewayKeyRedactCLI(t *testing.T) {
 	}
 	keys, _ := access.List()
 	id := keys[0].ID
-	for _, c := range [][3]string{{"", "", "follows Settings › Privacy"}, {"off", "", "off"}, {"on", "", "on"}, {"follow", "", "follows Settings › Privacy"}} {
+	for _, c := range [][3]string{{"", "", "follows Settings › Privacy & Security"}, {"off", "", "off"}, {"on", "", "on"}, {"follow", "", "follows Settings › Privacy & Security"}} {
 		args := []string{"redact", id}
 		if c[0] != "" {
 			args = append(args, c[0])

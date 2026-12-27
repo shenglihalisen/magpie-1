@@ -20,6 +20,8 @@ const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
 
 const dir = path.join(__dirname, "..", "..", "gateway", "chatpage");
+// SCRIPT is the path chatpage.go serves magpie.js at (chatPageScript).
+const SCRIPT = /\bchatPageScript = "([^"]+)"/.exec(fs.readFileSync(path.join(dir, "..", "chatpage.go"), "utf8"))[1];
 const MAIN = "static/js/main.9820cd3a.js";
 const KEY = "chat-demo:api-key";
 const OWN = "magpie-deepseek-chat";
@@ -58,8 +60,9 @@ function pageFiles() {
   const index = files.get("index.html").toString("utf8");
   const tag = `<script defer src="${MAIN}`;
   assert(index.includes(tag));
-  files.set("index.html", Buffer.from(index.replace(tag, `<script defer src="magpie.js"></script>${tag}`)));
-  files.set("magpie.js", fs.readFileSync(path.join(dir, "magpie.js")));
+  files.set("index.html", Buffer.from(index.replace(tag, `<script defer src="${SCRIPT}"></script>${tag}`)));
+  files.set(SCRIPT, fs.readFileSync(path.join(dir, "magpie.js")));
+  files.set("favicon.svg", fs.readFileSync(path.join(dir, "favicon.svg")));
   return files;
 }
 
@@ -202,6 +205,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const line = await dialog.locator(".cell-_85c1b").evaluateAll((cs) => cs.map((c) => getComputedStyle(c).boxShadow));
       assert.notEqual(line[1], "none", "the cell after the key's keeps its line");
       assert.deepEqual(sent, [], "nothing went out without a key");
+
+      // the gateway key typed (GeorgeGogoC on X opened the page from
+      // another computer): the model picker reads the models with it
+      await dialog.locator(".apiKey-_85c1b input").fill("sk-magpie-lan");
+      await dialog.locator(".apiKey-_85c1b .confirm-_85c1b").click();
+      await page.locator("#magpie-model .mm-btn").waitFor();
+      assert.deepEqual(sent[0], ["models", "sk-magpie-lan"], "the model picker reads the models with the typed key");
       assert.deepEqual(errors, []);
     });
   }

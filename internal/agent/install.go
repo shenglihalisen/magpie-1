@@ -44,20 +44,37 @@ type InstallCmd struct {
 
 // Install is an agent not on this machine, and how to install it.
 type Install struct {
-	ID       string       `json:"id"`
-	Name     string       `json:"name"`
-	Icon     string       `json:"icon,omitempty"`
-	Commands []InstallCmd `json:"commands"`
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	Icon         string            `json:"icon,omitempty"`
+	Website      string            `json:"website,omitempty"`
+	Description  string            `json:"description,omitempty"`
+	Descriptions map[string]string `json:"descriptions,omitempty"`
+	Commands     []InstallCmd      `json:"commands"`
 	// Missing: the agent's settings are here but its CLI isn't (CLIMissing),
 	// so it is listed on the Agents page and offered here again too
 	Missing bool `json:"missing,omitempty"`
 }
 
+// CatalogAgent is a supported agent not on this machine that has no terminal
+// install command here (desktop apps, IDE integrations, or CLIs installed
+// from their vendor's site), shown with its introduction and official website.
+type CatalogAgent struct {
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	Icon         string            `json:"icon,omitempty"`
+	Website      string            `json:"website,omitempty"`
+	Description  string            `json:"description,omitempty"`
+	Descriptions map[string]string `json:"descriptions,omitempty"`
+}
+
 // InstallSet is what the Agents page gets: the agents not on this machine
-// with their install commands, and the Node.js package manager their
-// commands run with here.
+// with their install commands, the other supported agents not on this
+// machine (Catalog), and the Node.js package manager their commands run
+// with here.
 type InstallSet struct {
-	Agents []Install `json:"agents"`
+	Agents  []Install      `json:"agents"`
+	Catalog []CatalogAgent `json:"catalog,omitempty"`
 	// PackageManager is the Node.js package manager the agents' commands
 	// run with here, the first of packageManagers that is (packageManager):
 	// bun, yarn, pnpm or npm; "" when none is, and the commands are npm's
@@ -205,7 +222,7 @@ func yarnClassic(yarn string) bool {
 	v := yarnVersions.get(yarn, "", time.Hour, 5*time.Minute, func() (string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		out, err := proc.CommandContext(ctx, yarn, "--version").Output()
+		out, err := proc.OutputOf(proc.CommandContext(ctx, yarn, "--version"))
 		if err != nil {
 			return "", err
 		}
@@ -219,13 +236,30 @@ func yarnClassic(yarn string) bool {
 // …) or, on Windows, in the PATH a terminal opened now has and in
 // Node.js's installer's own folder.
 func npmPath() (string, bool) {
+	if p, err := lookWorkingNPM(); err == nil {
+		return p, true
+	}
 	var dirs []string
 	if runtime.GOOS == "windows" {
 		if pf := os.Getenv("ProgramFiles"); pf != "" {
 			dirs = proc.SystemDirs(filepath.Join(pf, "nodejs"))
 		}
 	}
-	return toolPath("npm", dirs...)
+	all := proc.UserBinDirs()
+	if runtime.GOOS == "windows" {
+		all = append(all, proc.SystemDirs(proc.LoginPath()...)...)
+	}
+	for _, d := range append(all, dirs...) {
+		if d == "" {
+			continue
+		}
+		for _, n := range toolNames("npm", runtime.GOOS) {
+			if p := filepath.Join(d, n); isFile(p) && !staleNPMShim(p) {
+				return p, true
+			}
+		}
+	}
+	return "", false
 }
 
 // toolPath is where this machine has the program name: on PATH, in one of
@@ -274,7 +308,12 @@ func toolNames(name, goos string) []string {
 // their commands run with here.
 func Installs() InstallSet {
 	pm, path := findPackageManager()
-	set := InstallSet{Agents: installsOf(All(), runtime.GOOS, pmWord(pm, path, runtime.GOOS)), PackageManager: pm}
+	all := All()
+	set := InstallSet{
+		Agents:         installsOf(all, runtime.GOOS, pmWord(pm, path, runtime.GOOS)),
+		Catalog:        catalogOf(all, runtime.GOOS),
+		PackageManager: pm,
+	}
 	if pm == "npm" && adminNPM {
 		npmNeedsAdmin(set.Agents, npmGlobalPrefix())
 	}
@@ -304,14 +343,14 @@ var npmPrefixes memo
 // npmGlobalPrefix is where npm install -g puts packages (npm prefix -g),
 // "" when that isn't known.
 func npmGlobalPrefix() string {
-	npm, err := proc.Look("npm")
+	npm, err := lookWorkingNPM()
 	if err != nil {
 		pf := proc.SystemDirs(os.Getenv("ProgramFiles"))
 		if len(pf) == 0 {
 			return ""
 		}
 		npm = filepath.Join(pf[0], "nodejs", "npm.cmd")
-		if !isFile(npm) {
+		if !isFile(npm) || staleNPMShim(npm) {
 			return ""
 		}
 	}
@@ -345,7 +384,32 @@ func installsOf(all []*Agent, goos, pm string) []Install {
 		if len(cmds) == 0 {
 			continue
 		}
-		out = append(out, Install{ID: a.ID, Name: a.Name, Icon: a.Icon, Commands: cmds, Missing: missing})
+		ab := a.About()
+		out = append(out, Install{
+			ID: a.ID, Name: a.Name, Icon: a.Icon,
+			Website: ab.Website, Description: ab.Description, Descriptions: ab.Descriptions,
+			Commands: cmds, Missing: missing,
+		})
+	}
+	return out
+}
+
+// catalogOf returns supported agents in all that are not on this machine and
+// have no terminal install command on goos (so they are not in installsOf).
+func catalogOf(all []*Agent, goos string) []CatalogAgent {
+	out := []CatalogAgent{}
+	for _, a := range all {
+		if a.WSL != "" || a.Nested || strings.Contains(a.ID, "#") || a.Detected() {
+			continue
+		}
+		if len(installCommands(a.ID, goos, "")) > 0 {
+			continue
+		}
+		ab := a.About()
+		out = append(out, CatalogAgent{
+			ID: a.ID, Name: a.Name, Icon: a.Icon,
+			Website: ab.Website, Description: ab.Description, Descriptions: ab.Descriptions,
+		})
 	}
 	return out
 }

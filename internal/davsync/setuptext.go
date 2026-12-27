@@ -25,6 +25,7 @@ type Setup struct {
 	Endpoint  string `json:"endpoint,omitempty"`
 	Region    string `json:"region,omitempty"`
 	PathStyle bool   `json:"pathStyle,omitempty"`
+	UserAgent string `json:"userAgent,omitempty"`
 	Branch    string `json:"branch,omitempty"`
 	GitName   string `json:"gitName,omitempty"`
 	GitEmail  string `json:"gitEmail,omitempty"`
@@ -40,6 +41,7 @@ type Setup struct {
 	Usage      bool  `json:"usage,omitempty"`
 	SignIns    bool  `json:"signIns,omitempty"`
 	AgentFiles bool  `json:"agentFiles,omitempty"`
+	Pages      bool  `json:"artifacts,omitempty"`
 }
 
 // ErrSetupOff is SetupText with sync off: there is nothing to copy.
@@ -62,9 +64,13 @@ func SetupText() (string, error) {
 	if c.Passphrase == "" {
 		return "", ErrSetupOff
 	}
-	b, err := json.Marshal(Setup{URL: c.URL, User: c.User, Password: c.Password, Endpoint: c.Endpoint, Region: c.Region,
-		PathStyle: c.PathStyle, Branch: c.Branch, GitName: c.GitName, GitEmail: c.GitEmail, Keys: c.Keys, Agents: c.Agents, Library: c.library(), Memory: c.memoryOn(),
-		Usage: c.Usage, SignIns: c.SignIns, AgentFiles: c.AgentFiles, Providers: offOnly(c.Providers), Settings: offOnly(c.Settings), Profiles: offOnly(c.Profiles)})
+	pass := c.Password
+	if c.GDrive() { // a Google sign-in is made on each computer, never carried
+		pass = ""
+	}
+	b, err := json.Marshal(Setup{URL: c.URL, User: c.User, Password: pass, Endpoint: c.Endpoint, Region: c.Region,
+		PathStyle: c.PathStyle, UserAgent: c.UserAgent, Branch: c.Branch, GitName: c.GitName, GitEmail: c.GitEmail, Keys: c.Keys, Agents: c.Agents, Library: c.library(), Memory: c.memoryOn(),
+		Usage: c.Usage, SignIns: c.SignIns, AgentFiles: c.AgentFiles, Pages: c.Pages, Providers: offOnly(c.Providers), Settings: offOnly(c.Settings), Profiles: offOnly(c.Profiles)})
 	if err != nil {
 		return "", err
 	}

@@ -189,6 +189,9 @@ type hangUp struct{ n atomic.Int32 }
 
 func (h *hangUp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.n.Add(1)
+	// read whole first, or a close before the body went out is resent as
+	// never sent (replayable), not a vendor gone away (#9903)
+	io.Copy(io.Discard, r.Body)
 	if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
 		c.Close()
 	}
@@ -284,6 +287,8 @@ type lateFirst struct{ n atomic.Int32 }
 
 func (h *lateFirst) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.n.Add(1)
+	// read whole, so the server sees the try let go and ends it
+	io.Copy(io.Discard, r.Body)
 	select {
 	case <-time.After(5 * time.Second):
 	case <-r.Context().Done():
@@ -303,6 +308,10 @@ func TestGroupSlowMemberAsksTheMemberLeftOut(t *testing.T) {
 	code, body := postAs(t, s, "", `{"model":"group/g","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 	if code != 200 || !strings.Contains(body, "answered") || b.asked() != 1 || a.n.Load() != 1 {
 		t.Fatalf("a slow, b resting for a moment: %d %s (a %d, b %d)", code, body, a.n.Load(), b.asked())
+	}
+	// a let go at FirstToken, not waited out: a slow start, then b
+	if r := lastRoute(s); len(r.Tries) != 2 || r.Tries[0].Fail != failSlow || r.Tries[1].Status != 200 {
+		t.Fatalf("tries %+v", r.Tries)
 	}
 }
 

@@ -5,7 +5,9 @@
 // of the page now while the part scrolls under them, on a strip the rows
 // don't show through, and a tab there still opens its part. At the page's
 // top nothing moved. The Library's and the Plugins' tabs already stayed
-// (.lib-head); the Library's is checked the same way. With the sidebar the
+// (.lib-head); the Library's is checked the same way, on the MCP tab's
+// list of servers (its "In the library" part, long enough to scroll; the
+// router's part is short). With the sidebar the
 // tabs are in the title bar as before. A control reached with Tab while
 // it lies under one of the three heads comes out from under it, as one
 // brought into view does: the view's scroll-padding-top is the head's
@@ -121,7 +123,9 @@ async function tabOut(page, v, head, where) {
     window.tabTo = all[i];
     all[i - 1].focus({ preventScroll: true });
   }, [v, head, focusables.toString(), i]);
-  await page.keyboard.press("Tab");
+  // WebKit steps over links and buttons on a plain Tab unless the Mac's
+  // keyboard navigation is on; Option-Tab reaches them either way (#8778)
+  await page.keyboard.press(page.context().browser().browserType().name() === "webkit" ? "Alt+Tab" : "Tab");
   await page.waitForFunction(() => document.activeElement === window.tabTo);
   await page.waitForTimeout(300);
   const got = await page.evaluate(([v, head]) => {
@@ -156,7 +160,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const open = async (lang, width, layout) => {
       const context = await browser.newContext({ viewport: { width, height: 400 }, reducedMotion: "reduce" });
       await context.addInitScript((layout) => {
-        try { localStorage.setItem("magpie.settingsTab", "about"); localStorage.setItem("magpie.libTab", "mcp"); localStorage.setItem("magpie.navLayout", layout); } catch {}
+        try { localStorage.setItem("magpie.settingsTab", "about"); localStorage.setItem("magpie.libTab", "mcp"); localStorage.setItem("magpie.mcpPart", "servers"); localStorage.setItem("magpie.navLayout", layout); } catch {}
       }, layout);
       const page = await context.newPage();
       page.setDefaultTimeout(5000);

@@ -168,6 +168,19 @@ type Desc struct {
 	// Notice is advice shown after a change, as a built-in agent's is
 	// (an agent that reads its config at start-up needs a restart)
 	Notice string `json:"notice"`
+	// Website is the agent's official homepage URL (http/https), shown in
+	// Details with magpie's referral parameters.
+	Website string `json:"website"`
+	// Description is a short summary of the agent for Details; Descriptions
+	// holds translations keyed by language ("zh", "zh-TW", "ja", "de", "ko").
+	Description  string            `json:"description"`
+	Descriptions map[string]string `json:"descriptions,omitempty"`
+	// PkgWebsite, PkgDescription and PkgDescriptions are read once from the
+	// plugin's package.json at Compile time as fallbacks when neither the
+	// agent export nor a built-in agent entry supplies them.
+	PkgWebsite      string            `json:"-"`
+	PkgDescription  string            `json:"-"`
+	PkgDescriptions map[string]string `json:"-"`
 	// Library is where the agent reads the Library's instructions, MCP
 	// servers and skills
 	Library Places `json:"library"`
@@ -208,7 +221,7 @@ type Setting struct {
 	Key string `json:"key"`
 	// Label and Hint are the row's words; Labels and Hints the same
 	// words in the window's other languages, by its language ("zh",
-	// "zh-TW", "ja", "de"), as a provider option's labels are
+	// "zh-TW", "ja", "de", "ko"), as a provider option's labels are
 	// (plugins#590); the plain ones are the fallback
 	Label  string            `json:"label"`
 	Labels map[string]string `json:"labels,omitempty"`
@@ -360,9 +373,12 @@ type set struct {
 }
 
 var (
-	loadMu    sync.Mutex
-	cur       atomic.Pointer[set]
-	nextCheck atomic.Int64
+	loadMu     sync.Mutex
+	cur        atomic.Pointer[set]
+	nextCheck  atomic.Int64
+	refreshing atomic.Bool
+	stampFunc  = stamp
+	loadFunc   = load
 )
 
 // List is the agents the plugins switched on add, in plugins.json's
@@ -378,6 +394,7 @@ func List() ([]*Agent, map[string]string) {
 func Reload() {
 	loadMu.Lock()
 	cur.Store(nil)
+	nextCheck.Store(0)
 	loadMu.Unlock()
 }
 
@@ -385,21 +402,37 @@ func current() *set {
 	s := cur.Load()
 	now := time.Now().UnixNano()
 	n := nextCheck.Load()
-	if s != nil && (now < n || !nextCheck.CompareAndSwap(n, now+int64(time.Second))) {
+	if s != nil {
+		if now >= n && nextCheck.CompareAndSwap(n, now+int64(time.Second)) && refreshing.CompareAndSwap(false, true) {
+			go refresh(s, stampFunc, loadFunc)
+		}
 		return s
 	}
-	st := stamp()
-	if s != nil && s.stamp == st {
-		return s
-	}
+	st := stampFunc()
 	loadMu.Lock()
 	defer loadMu.Unlock()
 	if s := cur.Load(); s != nil && s.stamp == st {
 		return s
 	}
-	s = load(st)
+	s = loadFunc(st)
 	cur.Store(s)
 	return s
+}
+
+// refresh checks whether plugin files changed off the request path so slow
+// filesystem stats (e.g. on Windows) never hold a gateway request (#10884).
+func refresh(previous *set, sf func() string, lf func(string) *set) {
+	defer refreshing.Store(false)
+	st := sf()
+	if previous.stamp == st {
+		return
+	}
+	loadMu.Lock()
+	defer loadMu.Unlock()
+	if cur.Load() != previous {
+		return
+	}
+	cur.Store(lf(st))
 }
 
 type found struct {
@@ -488,6 +521,7 @@ func Compile(spec, file string) (*Agent, error) {
 	if err := a.Desc.check(); err != nil {
 		return nil, err
 	}
+	a.Desc.PkgWebsite, a.Desc.PkgDescription, a.Desc.PkgDescriptions = plugin.PackageAbout(plugin.Target(spec))
 	for _, h := range [][]string{{"connect"}, {"default", "connect"}} {
 		if hk, err := mod.Hook(h[0], h[1:]...); err == nil {
 			if ok, _ := a.rt.Has(hk); ok {
@@ -576,6 +610,26 @@ func (d *Desc) check() error {
 	}
 	for i, u := range d.UA {
 		d.UA[i] = strings.ToLower(u)
+	}
+	if w := strings.TrimSpace(d.Website); strings.HasPrefix(w, "https://") || strings.HasPrefix(w, "http://") {
+		d.Website = w
+	} else {
+		d.Website = ""
+	}
+	d.Description = strings.TrimSpace(d.Description)
+	if len(d.Descriptions) > 0 {
+		clean := make(map[string]string, len(d.Descriptions))
+		for lang, text := range d.Descriptions {
+			l, v := strings.TrimSpace(lang), strings.TrimSpace(text)
+			if l != "" && v != "" {
+				clean[l] = v
+			}
+		}
+		if len(clean) > 0 {
+			d.Descriptions = clean
+		} else {
+			d.Descriptions = nil
+		}
 	}
 	if l := d.Launch; l != nil {
 		l.Model = strings.TrimSpace(l.Model)

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/yetone/magpie/internal/proc"
@@ -29,7 +30,7 @@ func TestUninstalledAgentSessionsAreForgotten(t *testing.T) {
 		t.Fatal("no OpenCode session")
 		return Managed{}
 	}
-	if m := row(); m.Resume == "" || m.Deletable {
+	if m := row(); m.Resume == "" || !m.Deletable || !m.Permanent || m.Forget {
 		t.Fatalf("installed: %+v", m)
 	}
 	if _, err := Forget("opencode", ocMain); err == nil {
@@ -40,8 +41,8 @@ func TestUninstalledAgentSessionsAreForgotten(t *testing.T) {
 	if oc := find(t, List(0), "opencode", ocMain); oc.Resume != "" {
 		t.Fatalf("resume offered with opencode gone: %q", oc.Resume)
 	}
-	if m := row(); m.Resume != "" || !m.Deletable || !m.Forget {
-		t.Fatalf("uninstalled: resume %q deletable %v forget %v", m.Resume, m.Deletable, m.Forget)
+	if m := row(); m.Resume != "" || !m.Deletable || !m.Forget || m.Permanent {
+		t.Fatalf("uninstalled: resume %q deletable %v forget %v permanent %v", m.Resume, m.Deletable, m.Forget, m.Permanent)
 	}
 	m := row()
 	tr, err := Forget("opencode", ocMain)
@@ -67,14 +68,22 @@ func TestUninstalledAgentSessionsAreForgotten(t *testing.T) {
 	if has() {
 		t.Fatal("a forgotten session is still in the Usage list")
 	}
+	// nor does the Sessions page's list of every agent have it
+	inEvery := func() bool {
+		rows, _ := everyPage(0, 1000)
+		return slices.ContainsFunc(rows, func(x Managed) bool { return x.Agent == "opencode" && x.ID == ocMain })
+	}
+	if inEvery() {
+		t.Fatal("a forgotten session is still in the list of every agent's")
+	}
 	if _, err := Restore(tr.Key); err != nil {
 		t.Fatal(err)
 	}
 	if GatewayHidden()("opencode", ocMain, m.Last) {
 		t.Fatal("still hidden after Restore")
 	}
-	if !has() {
-		t.Fatal("a restored session is not in the Usage list")
+	if !has() || !inEvery() {
+		t.Fatal("a restored session is not in the Usage list, or not in every agent's")
 	}
 }
 

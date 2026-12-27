@@ -153,7 +153,7 @@
     <h2 id="on"><a class="anchor" href="#on">オンにする</a></h2>
     <ol class="steps">
       <li><b>ページを開く</b><span class="ui">ライブラリ</span> → <span class="ui">MCP</span> を開きます。</li>
-      <li><b>スイッチを入れる</b>サーバー一覧の下の <span class="ui">MCP ルーター</span> をオンにします。ライブラリのサーバーにチェックが入っていて、HTTP（Streamable HTTP）でサーバーにつなげるエージェントには、magpie のゲートウェイの <code>/mcp/magpie/hub/&lt;agent&gt;</code> を指す <code>magpie</code> エントリが一つ渡され、それらのサーバーの個別のエントリは設定から外されます。</li>
+      <li><b>スイッチを入れる</b>MCP タブの最初の項目 <span class="ui">MCP ルーター</span> でスイッチをオンにします。ライブラリのサーバーにチェックが入っていて、HTTP（Streamable HTTP）でサーバーにつなげるエージェントには、magpie のゲートウェイの <code>/mcp/magpie/hub/&lt;agent&gt;</code> を指す <code>magpie</code> エントリが一つ渡され、それらのサーバーの個別のエントリは設定から外されます。</li>
       <li><b>エージェントを再起動</b>エージェントは次に起動したときに変更を読みます。</li>
     </ol>
     <p>オフにすると、各サーバーの個別のエントリが書き戻され、magpie が書いた <code>magpie</code> エントリだけが外れ、ルーターが起動したサーバーはすべて止まります。コマンドラインでは：</p>
@@ -171,7 +171,7 @@ magpie library mcp router off</pre>
       <li><b><code>find_tools</code></b>：タスクに必要な語で一致するツールを探します。上位 5 個は説明とパラメーター付きで、続けて最大 15 個を名前で返します。説明には各サーバーとそのツールが書かれているので、モデルは何が探せるかを知っています。</li>
       <li><b><code>call_tool</code></b>：ツールを名前で、引数とともに実行します。</li>
     </ul>
-    <p>MCP ツールを自分で検索するエージェントにはすべてのツールを渡し、そのエージェント自身の検索が毎回のリクエストからツールを外します：Claude Code、Claude Desktop、Codex、Pi、Droid、omp。ツールが 10 個以下のエージェントと、<a href="#apps">ほかのアプリ</a> のアドレスに接続するアプリ（どのアプリかは magpie にはわかりません）にもすべてのツールを渡します。ツールを自分で検索しないアプリは、アドレスに <code>?tools=on-demand</code> を付けるとオンデマンドで受け取れます。例：<code>http://127.0.0.1:3425/mcp/magpie/hub?tools=on-demand</code>。</p>
+    <p>MCP ツールを自分で検索するエージェントにはすべてのツールを渡し、そのエージェント自身の検索が毎回のリクエストからツールを外します：Claude Code、Claude Desktop、Codex、Pi、Droid、omp、OpenCode 2。ツールが 10 個以下のエージェントと、<a href="#apps">ほかのアプリ</a> のアドレスに接続するアプリ（どのアプリかは magpie にはわかりません）にもすべてのツールを渡します。ツールを自分で検索しないアプリは、アドレスに <code>?tools=on-demand</code> を付けるとオンデマンドで受け取れます。例：<code>http://127.0.0.1:3425/mcp/magpie/hub?tools=on-demand</code>。</p>
     <p>すべてのエージェントにすべてのツールを渡すには、<span class="ui">ライブラリ</span> → <span class="ui">MCP</span> の <span class="ui">MCP ルーター</span> の下にある <span class="ui">ツールをオンデマンドで渡す</span> をオフにして、エージェントを再起動してください。</p>
 
     <h2 id="apps"><a class="anchor" href="#apps">ほかのアプリ</a></h2>
@@ -182,7 +182,7 @@ magpie library mcp router off</pre>
     <p>別のコンピュータのアプリに渡されるものは、magpie が動いているコンピュータのアプリより少なくなります。トンネルやプロキシ経由のアプリも、Docker の magpie のホストにあるアプリも同じです。ホストからはコンテナの外から接続するためです。</p>
     <ul>
       <li><b>ここでプログラムとして動くサーバー</b>（<code>npx …</code> や <code>uvx …</code> などのコマンド、プラグインのツール）は、モデル、アカウント、利用額の制限がないゲートウェイのキーにだけ渡されます。どれかの制限があるキーには、ライブラリの URL のサーバーだけが渡されます。</li>
-      <li><b>ここであなたとして動くサーバー</b>は渡されません：magpie の画像、セッション、設定のサーバー、別の magpie のルーター。ゲートウェイのキーがあれば、magpie の画像サーバーは渡されます。あなたとして動かすのではなく magpie 自身が提供し、キーのモデル、アカウント、利用額の制限が守られます。</li>
+      <li><b>ここであなたとして動くサーバー</b>は渡されません：magpie の画像、セッション、設定、メールボックスのサーバー、別の magpie のルーター。ゲートウェイのキーがあれば、magpie の画像サーバーは渡されます。あなたとして動かすのではなく magpie 自身が提供し、キーのモデル、アカウント、利用額の制限が守られます。</li>
       <li><b>magpie の画像、画像認識、Web 検索のサーバー</b>は、制限のあるキーも含め、どのゲートウェイのキーにも渡され、magpie 自身がキーの制限の中で提供します。画像認識はそこでは URL の画像を読み、このコンピュータのファイルは読みません。</li>
       <li><b>Magpie Browser</b> はどのゲートウェイのキーにも渡され、同じキーで接続したブラウザだけを使います。</li>
       <li><b>Magpie Memory</b> は、メモリーの利用を許可したキーにだけ渡されます（<a href="/docs/ja/remote#memory">ほかのコンピュータからのメモリー</a> を参照）。</li>

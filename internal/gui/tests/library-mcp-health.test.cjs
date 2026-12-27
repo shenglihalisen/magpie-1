@@ -90,7 +90,7 @@ const words = {
     github: ["已退出（1）", "列出工具前就退出了，退出码 1\nError: GITHUB_PERSONAL_ACCESS_TOKEN is not set"],
     slow: ["tools/list 无响应", "等了 60 秒，tools/list 仍没有响应"],
     again: "点击重新检查", signin: "点击登录", fresh: "13 个工具", skills: "技能",
-    idle: ["未检查", "没有 agent 在用它，所以不会自动检查\n点击检查"], idleOk: "2 个工具",
+    idle: ["未检查", "没有 Agent 在用它，所以不会自动检查\n点击检查"], idleOk: "2 个工具",
   },
 };
 
@@ -108,7 +108,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await t.test(lang, async () => {
         const w = words[lang], checks = [];
         const ctx = await browser.newContext({ viewport: { width: 980, height: 500 } });
-        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "mcp"); } catch {} });
+        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "mcp"); localStorage.setItem("magpie.mcpPart", "servers"); } catch {} });
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
         page.setDefaultNavigationTimeout(60000);

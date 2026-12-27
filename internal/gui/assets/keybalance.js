@@ -61,7 +61,7 @@ function keyBalancePill(p, k) {
         set: moneyText(b.set, cny), when: new Date(b.from || b.at).toLocaleString(intlLang()),
         spent: moneyText(b.spent || 0, false) + (cny && b.rate ? " (" + moneyText((b.spent || 0) * b.rate, true) + ")" : ""),
       }),
-      b.left == null ? t(b.spentUnknown ? "Some synced usage couldn't be read, so what is left can't be counted" : "The dollar's rate in yuan isn't known yet, so what is left can't be counted") : "",
+      b.left == null ? t(b.spentUnknown ? "Some usage couldn't be read, so what is left can't be counted" : "The dollar's rate in yuan isn't known yet, so what is left can't be counted") : "",
       b.refill && b.next ? t("Refills to {set} on {when}", { set: moneyText(b.set, cny), when: new Date(b.next).toLocaleString(intlLang(), { dateStyle: "medium" }) }) : "",
       ...xs.map((x) => t("Of it, {left} of the {set} typed {when} is spent first and counts through {last}", { left: x.left == null ? "…" : moneyText(x.left, cny), set: moneyText(x.set, cny),
         when: new Date(x.at).toLocaleString(intlLang()), last: dateText(x.last) })),
@@ -171,8 +171,16 @@ function keyBalancePill(p, k) {
     i.after(cur);
   };
   const day = (s) => { const n = Number(s.trim()); return Number.isInteger(n) && n >= 1 && n <= 31 ? n : null; };
-  const monthly = () => pillNumber(pill, String(b.refill?.every === "month" ? b.refill.day : 1), "1–31", "abal-in", t("Refill day of the month"), day,
-    t("A day of the month is a whole number from 1 to 31"), b.refill?.every === "month" ? b.refill.day : null, (d) => refill({ every: "month", day: d }));
+  // the day typed between words that say it is the month's (feng on
+  // Discord): "Day [1] of each month", "每月 [1] 日", in each language's
+  // own order
+  const monthly = () => {
+    const box = el("span", "abal-day"), slot = el("span"), [before, after] = t("Day {day} of each month").split("{day}");
+    box.append(...before.trim() ? [el("span", "abal-day-w", before.trim())] : [], slot, ...after.trim() ? [el("span", "abal-day-w", after.trim())] : []);
+    pill.replaceWith(box);
+    pillNumber(slot, String(b.refill?.every === "month" ? b.refill.day : 1), "1–31", "abal-in abal-dn", t("Refill day of the month"), day,
+      t("A day of the month is a whole number from 1 to 31"), b.refill?.every === "month" ? b.refill.day : null, (d) => refill({ every: "month", day: d }));
+  };
   const weekly = () => openProtoMenu(pill, [1, 2, 3, 4, 5, 6, 7].map((d) => ({ v: d, name: weekdayName(d), literalName: true, note: "" })),
     b.refill?.every === "week" ? b.refill.day : 0, (d) => refill({ every: "week", day: d }), "Refills on", "sess-menu");
   pill.onclick = (e) => {
@@ -209,4 +217,26 @@ window.keyBalanceFill = function (row, p, k) {
   if (!p.takesOwnBalance || p.balanceFound) return;
   const pill = keyBalancePill(p, k), gap = row.querySelector(":scope > .grow");
   gap ? gap.before(pill) : row.append(pill);
+};
+
+// typedBalances is the editor's Advanced row of p's keys with a balance
+// typed, each with Remove (as `magpie provider key-balance <key> off`).
+// The pill above is drawn only while magpie reads no balance for the key,
+// so once a Balance URL is set or one is found the typed amount was out of
+// sight, and came back stale when the read stopped (HuAustin, #9603).
+window.typedBalances = function (p) {
+  const box = el("div", "typed-bals"), many = p.keyList.length > 1;
+  for (const k of p.keyList) {
+    const b = k.balance;
+    if (!b) continue;
+    const cny = b.currency === "cny", name = keyShown(k), row = el("div", "pair wrap");
+    const amount = el("span", "", t("≈{usd} left", { usd: b.left == null ? (cny ? "¥" : "$") + "…" : moneyText(b.left, cny) }));
+    amount.title = new Date(b.at).toLocaleString(intlLang());
+    const rm = el("button", "text", t("Remove"));
+    rm.type = "button";
+    rm.onclick = () => accountAction("provider/keyownbalance", { id: p.id, account: k.id, balance: null }, t("{who} has no balance typed", { who: name }));
+    row.append(...many ? [el("span", "", name)] : [], amount, rm);
+    box.append(row);
+  }
+  return field(t("Typed balance"), box);
 };

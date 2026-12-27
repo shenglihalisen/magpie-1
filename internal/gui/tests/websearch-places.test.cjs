@@ -16,6 +16,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { recordNavigationErrors, watchSettingsReads, settingsDrawn } = require("./reader.cjs");
 const { strings } = require("./strings.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
@@ -115,9 +116,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000);
       page.errors = [];
-      page.on("pageerror", (e) => { if (engine === "webkit" && /due to access control checks/.test(e.message)) return; page.errors.push(e.message); }); // a goto in WebKit can cut off a fetch (#1350)
+      recordNavigationErrors(page, engine, page.errors); // a goto in WebKit can cut off a fetch (#1350)
       await page.route("**/*", f.route);
-      await page.addInitScript(() => { localStorage.setItem("magpie.libTab", "mcp"); });
+      await page.addInitScript(() => { localStorage.setItem("magpie.libTab", "mcp"); localStorage.setItem("magpie.mcpPart", "discover"); }); // the market: the MCP tab's Discover part
+      await watchSettingsReads(page);
       await page.goto("http://magpie.test/" + where);
       return { page, posts: f.posts };
     };
@@ -156,6 +158,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         });
         await t.test(`${lang} at ${width}px: off, Settings says so first and Turn on brings it back`, async () => {
           const { page, posts } = await open(lang, width, "?view=settings&tab=models", { on: false });
+          // Settings is drawn again once load() reads the settings, and
+          // that draw replaces the row; a screenshot of the first draw's
+          // row fails "not attached" in WebKit (#9489)
+          await settingsDrawn(page);
           const off = page.locator("#searchList .row.feat-off");
           await off.waitFor();
           assert.equal(await page.locator("#searchList .row").first().evaluate((r) => r.classList.contains("feat-off")), true);

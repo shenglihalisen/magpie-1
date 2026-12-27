@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"math"
 	"os"
@@ -11,11 +10,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/fx"
 	pr "github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 	stats "github.com/yetone/magpie/internal/usage"
+	"github.com/yetone/magpie/internal/usageapi"
 )
 
 // costSettings, costRate and costYuan are Settings' currency choice, the
@@ -47,7 +49,8 @@ func loadCostCurrency() {
 // usageCmd: `magpie usage [today|7d|30d|all]` — tokens and cost per agent,
 // model, subscription account and session; with --csv, every request of the
 // period as CSV, one row each, to set beside a vendor's bill, and with
-// --account <name> too, only the calls that account answered (#557). With
+// --account <name> too, only the calls that account answered (#557), with
+// --provider <id> only the calls of that provider. With
 // --days or --last, a rolling window ending now rather than a preset's
 // calendar boundary (#2075), as magpie sessions and magpie quota history
 // take --days.
@@ -82,39 +85,119 @@ func lastWindow(v string) (time.Duration, error) {
 	return time.Duration(f * 24 * float64(time.Hour)), nil
 }
 
+// usageKeyID is the gateway key --key names, by its id or its name as the
+// Gateway page shows it; "none" is the calls that carried no key. A key
+// removed since is taken by its id as the calls recorded it.
+func usageKeyID(v string) (string, error) {
+	if v == stats.NoCallerKey {
+		return v, nil
+	}
+	keys, err := access.List()
+	if err != nil {
+		return "", err
+	}
+	var named []string
+	for _, k := range keys {
+		if k.ID == v {
+			return v, nil
+		}
+		if strings.EqualFold(k.Name, v) {
+			named = append(named, k.ID)
+		}
+	}
+	switch len(named) {
+	case 1:
+		return named[0], nil
+	case 0:
+		return v, nil
+	}
+	return "", fmt.Errorf("%d gateway keys are named %q: name one by its id (%s)", len(named), v, strings.Join(named, ", "))
+}
+
 func usageTo(out io.Writer, args []string) error {
-	const how = "usage: magpie usage [--csv [--account <name>]] [--days <n>|--last <dur>] [today|7d|30d|all]"
+	const how = "usage: magpie usage [--csv] [--agent <id>] [--key <gateway key>] [--model <id>] [--provider <id>] [--account <name>] [--days <n>|--last <dur>] [today|7d|30d|all]"
 	asCSV := false
 	if i := slices.Index(args, "--csv"); i > 0 {
 		asCSV, args = true, slices.Delete(slices.Clone(args), i, i+1)
 	}
 	var f stats.Filter
-	if i := slices.Index(args, "--account"); i > 0 {
-		if i+1 >= len(args) || !asCSV {
-			return fmt.Errorf("%s", how)
+	// the filters narrow the summary and the CSV alike, together (#10921,
+	// jinpwng on X: every host reported as one agent, told apart by its
+	// gateway key). --agent, --model and --provider may be given more than
+	// once, for any of them; --account by its name, the provider by its id,
+	// as the CSV's provider column has it (lzyleo on Discord).
+	var key string
+	for _, nf := range []struct {
+		flag  string
+		to    *string
+		picks bool
+	}{{"--account", &f.Account, false}, {"--provider", &f.Provider, true}, {"--agent", &f.Agent, true}, {"--model", &f.Model, true}, {"--key", &key, false}} {
+		for i := 1; i < len(args); i++ {
+			a, v := args[i], ""
+			switch {
+			case a == nf.flag && i+1 < len(args) && !strings.HasPrefix(args[i+1], "--"):
+				v, args = args[i+1], slices.Delete(slices.Clone(args), i, i+2)
+			case strings.HasPrefix(a, nf.flag+"="):
+				v, args = strings.TrimPrefix(a, nf.flag+"="), slices.Delete(slices.Clone(args), i, i+1)
+			case a == nf.flag:
+				return fmt.Errorf("%s takes a value\n%s", nf.flag, how)
+			default:
+				continue
+			}
+			if v = strings.TrimSpace(v); v == "" {
+				return fmt.Errorf("%s takes a value\n%s", nf.flag, how)
+			}
+			switch {
+			case *nf.to == "":
+				*nf.to = v
+			case !nf.picks:
+				return fmt.Errorf("%s takes one value, not %q and %q\n%s", nf.flag, *nf.to, v, how)
+			case !slices.Contains(strings.Split(*nf.to, stats.PickSep), v):
+				*nf.to += stats.PickSep + v
+			}
+			i--
 		}
-		f.Account, args = args[i+1], slices.Delete(slices.Clone(args), i, i+2)
+	}
+	if key != "" {
+		id, err := usageKeyID(key)
+		if err != nil {
+			return fmt.Errorf("--key: %v\n%s", err, how)
+		}
+		f.CallerKey = id
+	}
+	f.Agent = usageapi.AgentPicks(f.Agent)
+	if f.Model != "" {
+		ms := strings.Split(f.Model, stats.PickSep)
+		for i, m := range ms {
+			ms[i] = pr.CanonicalRef(m)
+		}
+		f.Model = strings.Join(ms, stats.PickSep)
 	}
 	// a rolling window: --days takes a number of days (1, 7, even 1.5, as
 	// magpie quota history's does) and --last a duration (24h, 90m), both
 	// ending now, where the presets begin at a local midnight (#2075)
 	var last time.Duration
 	take := func(flag string, parse func(string) (time.Duration, error)) (bool, error) {
-		v := ""
+		v, seen := "", false
 		for i := 0; i < len(args); i++ {
 			switch a := args[i]; {
 			case a == flag && i+1 < len(args):
 				v, args = args[i+1], slices.Delete(slices.Clone(args), i, i+2)
+				seen = true
 				i--
 			case strings.HasPrefix(a, flag+"="):
 				v, args = strings.TrimPrefix(a, flag+"="), slices.Delete(slices.Clone(args), i, i+1)
+				seen = true
 				i--
 			case a == flag || strings.HasPrefix(a, flag+"="):
 				return true, fmt.Errorf("%s takes a value\n%s", flag, how)
 			}
 		}
-		if v == "" {
+		if !seen {
 			return false, nil
+		}
+		if v == "" {
+			return true, fmt.Errorf("%s takes a value\n%s", flag, how)
 		}
 		d, err := parse(v)
 		if err != nil {
@@ -141,8 +224,15 @@ func usageTo(out io.Writer, args []string) error {
 	} else if daysTaken && lastTaken {
 		return fmt.Errorf("take --days or --last, not both\n%s", how)
 	}
+	// a flag or a word it doesn't take is named, never read as the 30-day
+	// default (#10921)
+	for _, a := range args[1:] {
+		if strings.HasPrefix(a, "-") {
+			return fmt.Errorf("unknown flag %q\n%s", a, how)
+		}
+	}
 	if len(args) > 2 {
-		return fmt.Errorf("%s", how)
+		return fmt.Errorf("one period, not %q and %q\n%s", args[1], args[2], how)
 	}
 	period := stats.Month
 	if last > 0 {
@@ -166,22 +256,40 @@ func usageTo(out io.Writer, args []string) error {
 		case "all":
 			period = stats.All
 		default:
-			return fmt.Errorf("%s", how)
+			if _, err := lastWindow(args[1]); err == nil {
+				// 24h, 1d: a rolling window, which --last takes
+				return fmt.Errorf("%q is not a period: a rolling window ending now is --last %s\n%s", args[1], args[1], how)
+			}
+			return fmt.Errorf("%q is not a period: take today, 7d, 30d or all, or --last <dur> for a rolling window\n%s", args[1], how)
 		}
 	}
 	if asCSV {
 		rows, _, _ := stats.Ledger(period, f)
-		return stats.WriteCSV(out, rows)
+		if err := stats.NotCounted(len(rows)); err != nil {
+			return err // the header alone says there were none
+		}
+		if err := stats.WriteCSV(out, stats.NameLevels(rows)); err != nil {
+			return err
+		}
+		return stats.Missing()
 	}
 	loadCostCurrency()
 	// s is the calls through magpie, d the calls the agents made on their
 	// own, read from their session files: the window's Requests tab counts
 	// them too (Kumo31 on Discord). Asked together, both are of one day when
 	// midnight falls while they are read.
-	s, d := stats.Summaries(period)
+	s, d := stats.SummariesWhere(period, f)
+	unread := stats.Missing()
+	if s.Calls == 0 && d.Calls == 0 && unread != nil {
+		return unread // not "no calls"
+	}
 	title := map[stats.Period]string{stats.Today: "today", stats.Week: "last 7 days", stats.Month: "last 30 days", stats.All: "all time"}[s.Period]
 	if dur := s.Period.Last(); dur > 0 {
 		title = "last " + humanWindow(dur)
+	}
+	if s.Calls == 0 && d.Calls == 0 && f != (stats.Filter{}) {
+		fmt.Fprintln(out, muted.Render("no calls "+title+" match the filters"))
+		return nil
 	}
 	if s.Calls == 0 && d.Calls == 0 {
 		fmt.Fprintln(out, muted.Render("no calls "+title+" ·"), "route an agent through magpie and its usage shows up here")
@@ -192,10 +300,10 @@ func usageTo(out io.Writer, args []string) error {
 	for _, a := range agent.All() {
 		names[a.ID] = a.Name
 	}
-	if s.Calls == 0 {
-		fmt.Fprintln(out, muted.Render("no calls through magpie "+title))
-	} else {
+	if s.Calls > 0 {
 		printUsage(out, s, title, names)
+	} else if unread == nil {
+		fmt.Fprintln(out, muted.Render("no calls through magpie "+title))
 	}
 	if d.Calls > 0 {
 		fmt.Fprintln(out)
@@ -203,7 +311,7 @@ func usageTo(out io.Writer, args []string) error {
 		printUsage(out, d, title, names)
 	}
 	fmt.Fprintln(out, faint.Render("  "+stats.Path()))
-	return nil
+	return unread
 }
 
 // humanWindow says a rolling window's length the way a title reads it:
@@ -226,11 +334,22 @@ func boolToInt(b bool) int {
 	return 0
 }
 
+// cacheHit is the share of the prompt read from the cache, as the Usage
+// page and /v1/magpie/usage's cache_hit_rate say it (#10921): "" when no
+// call's vendor counted its prompt.
+func cacheHit(t stats.Totals) string {
+	h, ok := t.HitRate()
+	if !ok {
+		return ""
+	}
+	return "  cache hit " + stats.HitPct(h)
+}
+
 // printUsage is a summary's totals and its tables: agents, models,
 // upstream keys, accounts, gateway keys and the top sessions.
 func printUsage(out io.Writer, s stats.Summary, title string, names map[string]string) {
 	fmt.Fprintln(out, bold.Render(fmtTokens(s.Tokens())+" tokens"), muted.Render(title+" ·"), plural(s.Calls, "call"), muted.Render("·"), cost(s.Totals)+unpricedNote(s.Unpriced)+credits(s.Totals))
-	fmt.Fprintln(out, muted.Render("  in "+fmtTokens(s.Input)+"  out "+fmtTokens(s.Output)+"  cache read "+fmtTokens(s.CacheRead)+"  cache write "+fmtTokens(s.CacheWrite)+"  reasoning "+fmtTokens(s.Reasoning)),
+	fmt.Fprintln(out, muted.Render("  in "+fmtTokens(s.Input)+"  out "+fmtTokens(s.Output)+"  cache read "+fmtTokens(s.CacheRead)+"  cache write "+fmtTokens(s.CacheWrite)+"  reasoning "+fmtTokens(s.Reasoning)+cacheHit(s.Totals)),
 		func() string {
 			// requests, each counted once by how it ended: one a later try
 			// answered is not an error (小一 on Discord)
@@ -240,6 +359,10 @@ func printUsage(out io.Writer, s stats.Summary, title string, names map[string]s
 			}
 			if s.Retried > 0 {
 				more += muted.Render(" · ") + fmt.Sprintf("%d answered on a retry", s.Retried)
+			}
+			// the first token's wait and the speed of them all, as each row's
+			if sp := speed(s.Totals); sp != "" {
+				more += faint.Render(" " + sp)
 			}
 			return more
 		}())
@@ -320,15 +443,39 @@ func printUsage(out io.Writer, s stats.Summary, title string, names map[string]s
 	}
 }
 
-// speed is how long the timed calls took to their first token, and how
-// fast they wrote after it (#196); "" when none was timed.
+// speed is how long the timed calls took to their first token (#196),
+// and how fast the replies wrote, as the app's Usage page says it
+// (ledGroupSpeed, through stats.Totals.SpeedParts): "125 tok/s · 1 timed
+// reply", a floor of those read from session files "≥100 tok/s · 30
+// replies", the one of more replies first; "" when it tells neither.
 func speed(t stats.Totals) string {
-	if t.Timed == 0 {
-		return ""
+	var says []string
+	for _, p := range t.SpeedParts() {
+		s := p.Rounded() + " tok/s"
+		if p.Floor {
+			s = "≥" + s
+		}
+		k := stats.Grouped(int64(p.N))
+		switch {
+		case p.N == 0:
+		case p.Floor && p.N == 1:
+			s += " · " + k + " reply"
+		case p.Floor:
+			s += " · " + k + " replies"
+		case p.N == 1:
+			s += " · " + k + " timed reply"
+		default:
+			s += " · " + k + " timed replies"
+		}
+		says = append(says, s)
 	}
-	out := "ttft " + fmtMs(t.MeanTTFT())
-	if v := t.Speed(); v > 0 {
-		out += fmt.Sprintf(" · %.0f tok/s", v)
+	out := strings.Join(says, "; ")
+	if t.Timed > 0 {
+		ttft := "ttft " + fmtMs(t.MeanTTFT())
+		if out == "" {
+			return ttft
+		}
+		return ttft + " · " + out
 	}
 	return out
 }

@@ -313,3 +313,97 @@ func TestNPMInfoOldAnswerAtOnce(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// What npm said is let go once unused for npmDropAfter, and read back
+// from plugin-npm.json on the next ask; kept while in use, or while the
+// file doesn't hold it. It is ~2MB on a real magpie (every package's
+// icon), and stayed for as long as magpie ran once read.
+func TestNPMInfoLetGoWhenUnused(t *testing.T) {
+	fakeNPM(t, npmAnswer)
+	npmMu.Lock()
+	after := npmDropAfter
+	npmDropAfter, npmDropArmed = 20*time.Millisecond, false
+	npmMu.Unlock()
+	t.Cleanup(func() {
+		npmMu.Lock()
+		npmDropAfter = after
+		npmMu.Unlock()
+	})
+	if n := Info(context.Background(), []string{"opencode-x-auth"}); n["opencode-x-auth"].Version != "1.2.3" {
+		t.Fatalf("asked: %+v", n)
+	}
+	held := func() bool {
+		npmMu.Lock()
+		defer npmMu.Unlock()
+		return npmCache != nil
+	}
+	for end := time.Now().Add(5 * time.Second); held(); {
+		if time.Now().After(end) {
+			t.Fatal("unused, saved, and still held")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := InfoCached([]string{"opencode-x-auth"}); n["opencode-x-auth"].Version != "1.2.3" {
+		t.Fatalf("read back: %+v", n)
+	}
+
+	// used just now: kept
+	npmMu.Lock()
+	npmDropAfter = time.Hour
+	npmCached()
+	npmMu.Unlock()
+	dropNPM()
+	if !held() {
+		t.Fatal("let go while in use")
+	}
+	// unused, but the file doesn't hold it (a save that failed): kept
+	npmMu.Lock()
+	npmSaved, npmUsed = false, time.Now().Add(-2*time.Hour)
+	npmMu.Unlock()
+	dropNPM()
+	if !held() {
+		t.Fatal("let go what the file doesn't hold")
+	}
+	npmMu.Lock()
+	npmSaved = true
+	npmMu.Unlock()
+	dropNPM()
+	if held() {
+		t.Fatal("unused and saved, still held")
+	}
+}
+
+// The app's pages gone, what npm said goes at once (ForgetInfo), unless
+// the file doesn't hold it, and is read back on the next ask.
+func TestNPMInfoForgotten(t *testing.T) {
+	fakeNPM(t, npmAnswer)
+	ask := func() string { return InfoCached([]string{"opencode-x-auth"})["opencode-x-auth"].Version }
+	if ForgetInfo() {
+		t.Fatal("something let go before anything was asked")
+	}
+	Info(context.Background(), []string{"opencode-x-auth"})
+	if v := ask(); v != "1.2.3" {
+		t.Fatalf("asked: %q", v)
+	}
+	npmMu.Lock()
+	npmSaved = false
+	npmMu.Unlock()
+	if ForgetInfo() {
+		t.Fatal("let go what the file doesn't hold")
+	}
+	npmMu.Lock()
+	npmSaved = true
+	npmMu.Unlock()
+	if !ForgetInfo() {
+		t.Fatal("nothing let go")
+	}
+	npmMu.Lock()
+	held := npmCache != nil
+	npmMu.Unlock()
+	if held {
+		t.Fatal("still held")
+	}
+	if v := ask(); v != "1.2.3" {
+		t.Fatalf("read back: %q", v)
+	}
+}

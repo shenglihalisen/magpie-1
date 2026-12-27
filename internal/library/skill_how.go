@@ -55,6 +55,9 @@ const (
 	// on Windows, an agent that skips a skill behind a junction
 	// (junctionBlind)
 	copyJunction = "junction"
+	// an agent that can't use a skill behind a link, on any system
+	// (linkBlind: agy refuses to read one, #9867)
+	copyLinks = "links"
 	// an agent reading the very same folder as one given copies: they
 	// get copies together (copies), CopyWith names the others
 	copyShared = "shared"
@@ -70,6 +73,8 @@ func (l *Library) copyWhy(t *Target, sharers []*Target) (why string, with []stri
 		return copyDesktop, nil
 	case t.Copy && t.Agent.ID == "liveagent":
 		return copyLiveAgent, nil
+	case t.Copy && slices.Contains(linkBlind, baseID(t)):
+		return copyLinks, nil
 	case t.Copy && t.Agent.WSL != "":
 		return copyWSL, nil
 	case t.Copy && skipsJunctions(t.Agent.ID):
@@ -141,7 +146,10 @@ func SetSkillHow(agent, how string) (*Result, error) {
 // which leaves the copy as it is. A copy that differs from the library's
 // skill (edited in the agent) is kept aside rather than lost.
 func relink(agent, p, name string) (bool, error) {
-	current, err := copyIsFresh(p, hashDir(realDir(skillDir(name))), false)
+	// one given under another name (skill_specname.go) is current while
+	// it is as made from the library's skill as it is now
+	named, _, _ := renamed(p)
+	current, err := copyHolds(p, hashDir(realDir(skillDir(name))), named, false)
 	if err != nil {
 		return false, err
 	}
@@ -175,14 +183,14 @@ func relink(agent, p, name string) (bool, error) {
 func (l *Library) behind(targets []*Target) map[string][]string {
 	out := map[string][]string{}
 	for _, t := range targets {
-		if t.Skills == "" || t.indexed() || t.Agent.WSL != "" || l.howOf(t.Agent.ID) != HowCopy && !skipsJunctions(t.Agent.ID) {
+		if t.Skills == "" || t.indexed() || t.Agent.WSL != "" || l.howOf(t.Agent.ID) != HowCopy && !skipsLinks(t.Agent.ID) {
 			continue
 		}
 		for _, s := range l.Skills {
 			if !s.gives(t.Agent.ID) {
 				continue
 			}
-			p := filepath.Join(t.Skills, s.Name)
+			p := skillPath(t, s.Name)
 			if !ours(p, s.Name) || linked(p) {
 				continue
 			}
@@ -190,7 +198,8 @@ func (l *Library) behind(targets []*Target) map[string][]string {
 			if h == "" {
 				continue
 			}
-			current, _ := copyIsFresh(p, h, false)
+			named, _, _ := renamed(p)
+			current, _ := copyHolds(p, h, named, false)
 			if !current && !slices.Contains(out[s.Name], t.Agent.ID) {
 				out[s.Name] = append(out[s.Name], t.Agent.ID)
 			}

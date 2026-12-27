@@ -34,8 +34,10 @@ async function wheelTo(page, target) {
 async function clickSaved(page, target) {
   await wheelTo(page, target);
   const old = await target.elementHandle();
+  const saved = page.waitForResponse((r) => r.url().includes('/api/library/projects/') && r.request().method() === 'POST');
   await target.click();
-  await page.waitForFunction((node) => !node.isConnected, old);
+  assert((await saved).ok());
+  assert(await old.evaluate((node) => node.isConnected), 'saving keeps the button under the pointer');
   await old.dispose();
 }
 function server(lang, posts) {
@@ -80,15 +82,18 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ['chromium',
       try {
         await ctx.addInitScript(() => {
           if (!localStorage.getItem('magpie.libTab')) localStorage.setItem('magpie.libTab', 'skills');
+          // Skills' projects are in its In the library part
+          if (!localStorage.getItem('magpie.skillPart')) localStorage.setItem('magpie.skillPart', 'library');
         });
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
         page.setDefaultNavigationTimeout(60000);
-        page.on('pageerror', (e) => errors.push(e.message));
+        page.on('pageerror', (e) => { if (!/^ResizeObserver loop/.test(e.message)) errors.push(e.message); });
         await page.route('**/*', server(lang, posts));
         await page.goto('http://magpie.test/');
         await page.locator('button[data-view="library"]').click();
         const card = page.locator('#view-library .lib-project').filter({ has: page.locator('.lib-projhead .lib-src', { hasText: /^~\/repo\/app$/ }) });
+        await wheelTo(page, card.locator('.lib-projhead'));
         await card.locator('.lib-projhead').click();
         const row = (name) => card.locator('.lib-projskill').filter({ has: page.locator('.who > .name', { hasText: new RegExp('^' + name + '$') }) });
         const dsh = row('pdf').locator('.lib-ag[data-agent="dsh"]');
@@ -138,6 +143,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ['chromium',
         await page.evaluate(() => localStorage.setItem('magpie.libTab', 'plugins'));
         await page.reload();
         await page.locator('button[data-view="library"]').click();
+        await wheelTo(page, card.locator('.lib-projhead'));
         await card.locator('.lib-projhead').click();
         const pluginRow = (p, name) => p.locator('.lib-projplugin').filter({ has: page.locator('.who > .name', { hasText: new RegExp('^' + name + '$') }) });
         const pluginDsh = pluginRow(card, 'pdf-kit').locator('.lib-ag[data-agent="dsh"]');
@@ -176,7 +182,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ['chromium',
           assert.equal(posts.length, countAfterPluginRemoval, 'the removed plugin choice cannot be added back');
         } finally {
           posts.hold = null; release(); await answered;
-          await page.waitForFunction((node) => !node.isConnected, oldSaved);
+          assert(await oldSaved.evaluate((node) => node.isConnected), 'saving keeps the removed choice in place');
           await oldSaved.dispose();
         }
         await wheelTo(page, card.locator('.lib-projhead'));

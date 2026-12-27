@@ -4,6 +4,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { recordNavigationErrors } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const date = "2026-09-28";
@@ -39,9 +40,13 @@ async function serve(route) {
   if (url.pathname === "/api/groups") return json({ groups: [] });
   // the Routing card's savings, and the page saying it went from view: none
   if (url.pathname === "/api/groups/savings" || url.pathname === "/api/groups/saved" || url.pathname === "/api/page-away") return json({});
+  // the Routing card's 14 days of group tokens: none
+  if (url.pathname === "/api/usage/groups") return json({});
   if (url.pathname === "/api/gateway/trace") return json({ mine: false, now: date, totals: { requests: 0, rerouted: 0, errors: 0 } });
   if (url.pathname === "/api/plugins/updates") return json({ waiting: [] });
   if (url.pathname === "/api/agents/install") return json({ agents: [], packageManager: "npm" });
+  // the Agents page's other computers (remoteagents.js): none
+  if (url.pathname === "/api/agents/remote") return json({ agents: [], devices: [] });
   if (url.pathname === "/api/usage/quotas" || url.pathname === "/api/usage/quotas/history" || url.pathname === "/api/plugins/agents") return json([]);
   if (url.pathname === "/api/whatsnew" || url.pathname === "/api/model-speeds" || url.pathname === "/api/model-loads") return json({});
   if (url.pathname === "/api/upstream") return json({ vendors: [], providers: {} });
@@ -95,7 +100,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     page.setDefaultTimeout(5000);
     page.setDefaultNavigationTimeout(60000);
     const errors = [];
-    page.on("pageerror", e => errors.push(e.message));
+    recordNavigationErrors(page, engine, errors);
     await page.route("**/*", serve);
     await page.addInitScript(() => localStorage.setItem("magpie.usageTab", "sessions"));
     await context.tracing.start({ screenshots: true, snapshots: true });
@@ -140,6 +145,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await t.test(filter + ": keyboard scroll and selection", async () => {
         await reset();
         await page.locator("#" + filter).click();
+        // the menu is opened after sesscombo.js is imported: a key pressed
+        // before it is there goes to the button
+        await page.locator(".sess-menu").waitFor();
         await page.keyboard.press("ArrowUp");
         await scrolled(page, ".sess-menu");
         assert(await page.locator(".sess-menu .pm-item").last().evaluate(e => e === document.activeElement));
@@ -169,7 +177,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     });
     await t.test("main model picker keeps scrolling", async () => {
       await reset();
-      await page.locator('#nav [data-view="agents"]').click();
+      await page.locator('#nav button[data-view="agents"]').click();
       for (const gesture of ["wheel", "track", "drag"]) {
         await page.locator('#agents [data-key="model"]').click();
         await scrollMenu(page, "#list", gesture);

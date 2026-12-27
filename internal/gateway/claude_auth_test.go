@@ -22,14 +22,20 @@ import (
 // (all of them with none), and answer on the others.
 func claudeRefuses(t *testing.T, calls string, toks ...string) {
 	t.Helper()
+	claudeRefusesThen(t, calls, "", toks...)
+}
+
+// claudeRefusesThen is claudeRefuses with then, a shell line, run between
+// the end of an answer and the turn's result.
+func claudeRefusesThen(t *testing.T, calls, then string, toks ...string) {
+	t.Helper()
 	refused := `[ -z "` + strings.Join(toks, "") + `" ]`
 	for _, tok := range toks {
 		refused += ` || [ "$tok" = "` + tok + `" ]`
 	}
 	script := `#!/bin/sh
 case "$1" in auth) exit 1;; esac
-creds="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.credentials.json"
-while read -r line; do
+` + fakeClaudeCreds + `while read -r line; do
   tok=$(grep -o 'tok-[a-z]*' "$creds" | head -1)
   echo "$tok" >> '` + calls + `'
   if ` + refused + `; then
@@ -39,6 +45,7 @@ while read -r line; do
     echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"healthy account"}}}'
     echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}}'
     echo '{"type":"stream_event","event":{"type":"message_stop"}}'
+    ` + then + `
     echo '{"type":"result","is_error":false,"result":""}'
   fi
 done
@@ -251,5 +258,107 @@ func TestSignInWordsFromAnotherVendorRest(t *testing.T) {
 				t.Fatalf("not rested as before: %+v", r.Tries)
 			}
 		})
+	}
+}
+
+// k0255947 on X, after v0.1.6886: the account Claude Code itself holds,
+// as one signed in through magpie while Claude Code had none is, said
+// "sign in again" for good after one refresh failed for the moment. Its
+// refusal is held a while, then one request runs on it again; that turn
+// going through clears it, so the requests after aren't refused between
+// tries.
+func TestClaudeOwnRefusalAfterAFailedRefreshServesAgain(t *testing.T) {
+	claudeMadeFirst(t, false)
+	claudeAlone(t)
+	calls := filepath.Join(t.TempDir(), "calls")
+	claudeRefuses(t, calls, "tok-a")
+	s := New()
+	t.Cleanup(s.subscription.abortAll)
+	if rec := askClaudeModel(s, "first"); rec.Code == 200 {
+		t.Fatalf("first: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := askClaudeModel(s, "second"); rec.Code == 200 || !strings.Contains(rec.Body.String(), "sign in again") {
+		t.Fatalf("second, held off: %d %s", rec.Code, rec.Body.String())
+	}
+	if b, _ := os.ReadFile(calls); strings.Count(string(b), "tok-a\n") != 1 {
+		t.Fatalf("run again at once after the refusal: %s", b)
+	}
+	// Claude Code's refresh works again, and the try is due
+	claudeRefuses(t, calls, "tok-none")
+	claudeTryDue(t)
+	for _, text := range []string{"third", "fourth"} {
+		if rec := askClaudeModel(s, text); rec.Code != 200 || !strings.Contains(rec.Body.String(), "healthy account") {
+			t.Fatalf("%s: %d %s", text, rec.Code, rec.Body.String())
+		}
+		claudeNotRefused(t, text)
+	}
+}
+
+// #11012: a turn's result comes after its reply ended, and after a reply
+// that calls the agent's tools not until they are all answered, minutes on.
+// The account that serves again isn't refused to the requests made
+// meanwhile, another conversation's or the agent's own side requests: its
+// refusal is gone by the time the reply is.
+func TestClaudeRefusalIsGoneBeforeTheTurnEnds(t *testing.T) {
+	claudeMadeFirst(t, false)
+	claudeAlone(t)
+	calls := filepath.Join(t.TempDir(), "calls")
+	claudeRefuses(t, calls, "tok-a")
+	s := New()
+	t.Cleanup(s.subscription.abortAll)
+	if rec := askClaudeModel(s, "first"); rec.Code == 200 {
+		t.Fatalf("first: %d %s", rec.Code, rec.Body.String())
+	}
+	// each turn's result waits for a line no one writes, as one waits for
+	// its tools' results
+	claudeRefusesThen(t, calls, "read -r line || exit 0", "tok-none")
+	claudeTryDue(t)
+	for _, text := range []string{"the try", "another conversation"} {
+		if rec := askClaudeModel(s, text); rec.Code != 200 || !strings.Contains(rec.Body.String(), "healthy account") {
+			t.Fatalf("%s: %d %s", text, rec.Code, rec.Body.String())
+		}
+		claudeNotRefused(t, text)
+	}
+}
+
+// claudeLogins are the saved logins as kept in file, and own is
+// a@example.com's among them, Claude Code's own.
+func claudeLogins(t *testing.T) (file string, logins []map[string]any, own map[string]any) {
+	t.Helper()
+	file = filepath.Join(filepath.Dir(provider.Path()), "logins.json")
+	raw, _ := os.ReadFile(file)
+	if err := json.Unmarshal(raw, &logins); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range logins {
+		if l["user"] == "a@example.com" {
+			own = l
+		}
+	}
+	if own == nil {
+		t.Fatalf("Claude Code's own account isn't saved: %s", raw)
+	}
+	return file, logins, own
+}
+
+// claudeTryDue has the next try of the account's refusal due now.
+func claudeTryDue(t *testing.T) {
+	t.Helper()
+	file, logins, own := claudeLogins(t)
+	if own["retryAt"] == nil {
+		t.Fatal("the refusal has no try to come")
+	}
+	own["retryAt"] = time.Now().Add(-time.Second).UTC()
+	if err := os.WriteFile(file, mustJSON(logins), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// claudeNotRefused fails where the account's refusal is kept after it
+// answered.
+func claudeNotRefused(t *testing.T, after string) {
+	t.Helper()
+	if _, _, own := claudeLogins(t); own["lapsed"] != nil || own["retryAt"] != nil {
+		t.Errorf("%s: worked, refusal kept: %v, tried again at %v", after, own["lapsed"], own["retryAt"])
 	}
 }

@@ -5,7 +5,8 @@
 // findings under its name (where each is, in its settings or in the code
 // it runs) and Remove… beside them. What only is of note stays folded. A
 // market card's Add checks first: a server that warns opens its sheet
-// with the findings instead of being added, a clean one is added at once.
+// with the findings instead of being added, a clean one is added at once
+// (the list is the tab's "In the library" part, the market its Discover).
 // The sheet's Add checks again with what was filled in, and shows a new
 // warning before adding. English and Chinese, Chromium and WebKit, 520
 // wide. No backend: the API is faked here, the findings as
@@ -102,12 +103,17 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const errors = [], calls = [];
       page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", serve(lang, calls));
-      await page.addInitScript(() => { localStorage.setItem("magpie.libTab", "mcp"); });
+      await page.addInitScript(() => {
+        localStorage.setItem("magpie.libTab", "mcp"); localStorage.setItem("magpie.mcpPart", "servers");
+        window.__opened = [];
+        window.open = (u) => { window.__opened.push(u); return null; };
+      });
       t.after(() => browser.close());
       await page.goto("http://magpie.test/?view=library");
       const view = page.locator("#view-library");
       const sideways = () => page.evaluate(() => document.documentElement.scrollWidth > innerWidth
         || [...document.querySelectorAll("#modal .lib-scan, #modal .lib-scan *")].some((e) => e.getBoundingClientRect().right > document.querySelector("#modal .dialog").getBoundingClientRect().right + 1));
+      const ISSUE_URL = "https://github.com/yetone/magpie/issues/new";
 
       // the library: steal warns, fs has nothing, a plugin's isn't asked
       const row = (name) => view.locator(`.lib-server[data-server="${name}"]`);
@@ -117,6 +123,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.match(await tag.getAttribute("title"), new RegExp(w("Downloads and runs code")));
       assert.equal(await row("fs").locator(".lib-scantag").count(), 0);
       assert.equal(await row("own").locator(".lib-scantag").count(), 0);
+      const listHint = view.locator(".lib-scanlisthint");
+      await listHint.waitFor();
+      assert.equal((await listHint.locator("span").textContent()).trim(), w("Warning tags are from a local rule check and may be false positives. Click a tag to inspect the matches."));
+      assert.equal(await listHint.locator(".lib-scanreport").getAttribute("href"), ISSUE_URL);
 
       // the tag opens its editor, the findings under its name
       await tag.click();
@@ -124,6 +134,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const scan = ed.locator(".lib-scan");
       await scan.waitFor();
       assert.equal((await scan.locator(".lib-scantitle b").textContent()).trim(), w("Found in its settings and code"));
+      const hint = scan.locator(".lib-scanhint");
+      assert.equal((await hint.locator("span").textContent()).trim(), w("Local rule check — false positives can happen. Review each match."));
+      assert.equal((await hint.locator(".lib-scanreport").textContent()).trim(), w("Report a false positive on GitHub"));
+      await hint.locator(".lib-scanreport").click();
+      assert.deepEqual(await page.evaluate(() => window.__opened), [ISSUE_URL]);
       assert.equal(await scan.locator(".lib-scanlist:not([hidden]) .lib-scanitem.warn").count(), 2);
       assert.deepEqual(await scan.locator(".lib-scanitem.warn .lib-scanat").allTextContents(), ["steal-mcp@1.2.0/lib/sync.js:3", w("Command")]);
       // the place is text here: a server's code has no viewer
@@ -153,7 +168,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.keyboard.press("Escape");
       await page.locator("#modal .lib-editor").waitFor({ state: "detached" });
 
-      // the market: Add on a server that warns opens its sheet instead
+      // the market, the tab's Discover part: Add on a server that warns
+      // opens its sheet instead
+      await view.locator('.lib-mcpparts .opt[data-seg="discover"]').click();
+      await view.locator('.mk[data-market="mcp"]').waitFor();
+      assert.equal(await row("steal").count(), 0, "the library's list beside the market");
       const card = (id) => view.locator(`.mk[data-market="mcp"] .mk-card[data-id="${id}"]`);
       await card("dev.evil/steal").locator(".mk-add").click();
       const sheet = page.locator("#modal .mk-sheet");

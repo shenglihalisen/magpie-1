@@ -4,10 +4,12 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,9 +38,22 @@ func saveZedCredential(url string) error {
 	default:
 		return fmt.Errorf("unsupported system credential store on %s", runtime.GOOS)
 	}
-	cmd := proc.CommandContext(ctx, name, args...)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %w: %s", name, err, strings.TrimSpace(string(out)))
+	// the key goes on `security -i`'s standard input, not its command
+	// line, where any process on the machine reads it
+	line, ok := proc.SecurityLine(args...)
+	if !ok {
+		return errors.New("the path of Zed's app can't be given to the keychain: " + strconv.Quote(args[3]))
+	}
+	cmd := proc.CommandContext(ctx, name, "-i")
+	cmd.Stdin = strings.NewReader(line)
+	out, err := cmd.CombinedOutput()
+	if err == nil && len(strings.TrimSpace(string(out))) > 0 {
+		// `security -i` names a failed command, and prints nothing else
+		err = errors.New("security -i failed")
+	}
+	if err != nil {
+		key := agentKeyAt("zed", url)
+		return fmt.Errorf("%s: %w: %s", name, err, strings.ReplaceAll(strings.TrimSpace(string(out)), key, "…"))
 	}
 	return nil
 }
@@ -69,7 +84,7 @@ func zedAppPath(ctx context.Context) (string, error) {
 		}
 	}
 	// Spotlight finds bundles moved outside the usual Applications folders.
-	out, err := proc.CommandContext(ctx, "mdfind", "kMDItemCFBundleIdentifier == 'dev.zed.Zed' || kMDItemCFBundleIdentifier == 'dev.zed.Zed-Preview'").Output()
+	out, err := proc.OutputOf(proc.CommandContext(ctx, "mdfind", "kMDItemCFBundleIdentifier == 'dev.zed.Zed' || kMDItemCFBundleIdentifier == 'dev.zed.Zed-Preview'"))
 	if err == nil {
 		for _, path := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 			if info, err := os.Stat(path); err == nil && info.IsDir() && strings.HasSuffix(path, ".app") {

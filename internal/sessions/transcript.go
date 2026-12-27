@@ -27,14 +27,24 @@ type Transcript struct {
 	// part of a long session counts its turns against (TurnsOf)
 	Turns       int `json:"turns,omitempty"`
 	TurnsBefore int `json:"turnsBefore,omitempty"`
-	size        int // characters of Parts' text, kept up as they are added
-	whole       bool
+	// Tail is, for a gateway session (GatewayTranscriptAfter), its read
+	// stopped at transcriptMax: a read from Next gives more. Its Cut
+	// also says a recorded part or partial line was clipped on disk.
+	Tail  bool `json:"tail,omitempty"`
+	size  int  // characters of Parts' text, kept up as they are added
+	whole bool
 }
 
 // Next is the number of the message a read of the rest starts at (as
 // From, TranscriptAfter's n), when t stops before the session's end; 0
 // when it reaches it.
 func (t Transcript) Next() int {
+	if t.Source == "gateway" {
+		if !t.Tail {
+			return 0
+		}
+		return t.From + len(t.Parts)
+	}
 	if !t.Cut {
 		return 0
 	}
@@ -52,7 +62,7 @@ var ErrNoTranscript = errors.New("this agent's conversations can't be shown")
 // transcript.
 func HasTranscript(agent string) bool {
 	switch agent {
-	case "claude", "qoder", "qoder-cn", "codex", "pi", "raft", "cindy", "stepcode", "omp", "cursor", "opencode", "zcode", "kimi", "agy", "antigravity", "openmausbot", "catpaw", "dim", "liveagent", "workbuddy", "workbuddy-ai", "codebuddy", "hermes", "devin", "grok":
+	case "claude", "qoder", "qoder-cn", "codex", "pi", "raft", "cindy", "stepcode", "omp", "cursor", "opencode", "zcode", "kimi", "agy", "antigravity", "openmausbot", "catpaw", "dim", "liveagent", "kirocrew", "workbuddy", "workbuddy-ai", "codebuddy", "hermes", "devin", "grok", "minimax-code", "dsh", "cline", "droid", "alma":
 		return true
 	}
 	return false
@@ -243,8 +253,8 @@ func readTranscript(s Session, add func(bool, Part) bool) error {
 }
 
 // readTranscriptOf is readTranscript decoding only the lines keep says yes
-// to, where a line stands alone (Claude's, Codex's, Kimi's); Pi's lines are a tree,
-// read whole.
+// to, where a line stands alone (Claude's, Codex's, Kimi's, dsh's, Droid's);
+// Pi's lines are a tree, read whole.
 func readTranscriptOf(s Session, keep func([]byte) bool, add func(bool, Part) bool) error {
 	whole := Call{Agent: s.Agent, File: s.Path, To: math.MaxInt64}
 	switch s.Agent {
@@ -255,11 +265,19 @@ func readTranscriptOf(s Session, keep func([]byte) bool, add func(bool, Part) bo
 	case "cursor":
 		return cursorTranscript(s.Path, add)
 	case "codex":
-		return codexContentOf(whole, keep, add)
+		return codexContentOf(whole, keep, nil, add)
 	case "pi", "raft", "cindy", "stepcode", "omp":
 		return piTranscript(s.Path, add)
 	case "kimi":
 		return kimiTranscript(s.Path, keep, add)
+	case "dsh":
+		return dshTranscript(s.Path, keep, add)
+	case "cline":
+		return clineTranscript(s.Path, add)
+	case "droid":
+		return droidTranscript(s.Path, keep, add)
+	case "alma":
+		return almaTranscript(s, add)
 	case "agy":
 		return agyTranscript(s.Path, keep, add)
 	case "antigravity":
@@ -274,8 +292,12 @@ func readTranscriptOf(s Session, keep func([]byte) bool, add func(bool, Part) bo
 		return dimTranscript(s, add)
 	case "liveagent":
 		return liveagentTranscript(s.Path, add)
+	case "kirocrew":
+		return kiroCrewTranscript(s.Path, keep, add)
 	case "devin":
 		return devinTranscript(s.Path, add)
+	case "minimax-code":
+		return minimaxTranscript(s.Path, add)
 	case "workbuddy", "workbuddy-ai", "codebuddy":
 		return wbTranscript(s.Path, add)
 	case "grok":
@@ -286,7 +308,7 @@ func readTranscriptOf(s Session, keep func([]byte) bool, add func(bool, Part) bo
 		if s.BranchOf != "" && keep == nil {
 			return branchTranscript(s, add)
 		}
-		return claudeContentOf(whole, keep, add)
+		return claudeContentOf(whole, keep, nil, add)
 	}
 }
 
@@ -306,7 +328,7 @@ func branchTranscript(s Session, add func(bool, Part) bool) error {
 		return true
 	}); err != nil {
 		// the head unread: the branch alone, as before it was known to be one
-		return claudeContentOf(Call{Agent: s.Agent, File: s.Path, To: math.MaxInt64}, nil, add)
+		return claudeContentOf(Call{Agent: s.Agent, File: s.Path, To: math.MaxInt64}, nil, nil, add)
 	}
 	fork := int64(-1)
 	if _, err := scanThin(s.Path, 0, nil, thinClaude, func(b []byte, _, _ int64) bool {
@@ -318,10 +340,10 @@ func branchTranscript(s Session, add func(bool, Part) bool) error {
 		return err
 	}
 	if fork < 0 {
-		return claudeContentOf(Call{Agent: s.Agent, File: s.Path, To: math.MaxInt64}, nil, add)
+		return claudeContentOf(Call{Agent: s.Agent, File: s.Path, To: math.MaxInt64}, nil, nil, add)
 	}
 	more := true
-	if err := claudeContentOf(Call{Agent: s.Agent, File: s.BranchOf, To: fork}, nil, func(in bool, p Part) bool {
+	if err := claudeContentOf(Call{Agent: s.Agent, File: s.BranchOf, To: fork}, nil, nil, func(in bool, p Part) bool {
 		more = add(in, p) && more
 		return more
 	}); err != nil || !more {
@@ -330,7 +352,7 @@ func branchTranscript(s Session, add func(bool, Part) bool) error {
 	return claudeContentOf(Call{Agent: s.Agent, File: s.Path, To: math.MaxInt64}, func(b []byte) bool {
 		_, shared := ends[ccMessageUUID(b)]
 		return !shared
-	}, add)
+	}, nil, add)
 }
 
 // ccMessageUUID is the uuid of a Claude-format user or assistant line, ""

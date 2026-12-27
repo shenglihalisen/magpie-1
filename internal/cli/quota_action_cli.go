@@ -2,12 +2,12 @@ package cli
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"time"
 
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/provider"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 // the cards read and the action pressed (a test's stand-ins say them)
@@ -47,7 +47,7 @@ func quotaActionCmd(args []string) error {
 	if p, err := provider.Find(id); err == nil {
 		id = p.ID
 	}
-	ctx, cancel := context.WithTimeout(provider.Asked(context.Background()), 30*time.Second)
+	ctx, cancel := context.WithTimeout(provider.Together(provider.Asked(context.Background())), 30*time.Second)
 	defer cancel()
 	var cards []provider.SubscriptionQuota
 	for _, q := range quotaActionCards(ctx) {
@@ -87,6 +87,12 @@ func quotaActionCmd(args []string) error {
 	if act == nil {
 		return fmt.Errorf("%s has no action %s · magpie quota action %s lists them", who, names[1], names[0])
 	}
+	return pressCardAction(q, who, act, yes)
+}
+
+// pressCardAction runs a card's action once the user has said so, when
+// the plugin asks first (--yes doesn't ask), and says what came of it.
+func pressCardAction(q provider.SubscriptionQuota, who string, act *plugin.UsageAction, yes bool) error {
 	if act.Confirm != "" && !yes {
 		fmt.Printf("%s: %s [y/N] ", who, act.Confirm)
 		line, _ := stdin().ReadString('\n')

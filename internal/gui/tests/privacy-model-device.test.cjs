@@ -1,5 +1,5 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
-// Settings › Privacy › Advanced: where Privacy Filter runs (gunmu0721 on
+// Settings › Privacy & Security › Advanced: where Privacy Filter runs (gunmu0721 on
 // X: it ran on the small card his display is on, filled its memory and
 // lagged). The fold's "Runs the model on" picks, by the app's menu (no
 // native select), Automatic, each GPU pf-serve lists with its memory, or
@@ -13,7 +13,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
-const { wheelTo, watchSettingsReads, settingsDrawn } = require("./reader.cjs");
+const { wheelTo, watchSettingsReads, settingsDrawn, reach } = require("./reader.cjs");
 
 const assets = path.resolve(process.env.MAGPIE_ASSETS || path.join(__dirname, "../assets"));
 const size = 1637572192;
@@ -33,7 +33,8 @@ const gpus = [
 // model is the page's /api/privacy-model: the GPUs are listed by the
 // second read, and a device posted is kept as magpie would
 function serve(lang, model, posts) {
-  const settings = () => ({ lang, theme: "light", redact: true, redactPersonal: false });
+  // a system that reads images, so How it's found's Advanced starts folded
+  const settings = () => ({ lang, theme: "light", redact: true, redactPersonal: false, imageReader: "Vision" });
   const state = { agents: [], profiles: [], settings: settings() };
   let reads = 0;
   return async (r) => {
@@ -91,9 +92,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const posts = [], model = { ...pf(), listing: true };
         const { browser, page, errors } = await open(engine, lang, width, model, posts);
         t.after(() => browser.close());
-        const box = page.locator("#pmFolderRow");
+        const box = page.locator("#privacyMore");
         await wheelTo(page, box, 300);
-        const fold = box.locator("details.pm-adv");
+        const fold = box;
         await fold.waitFor();
         assert.equal(await fold.evaluate((d) => d.open), false, "closed with nothing picked");
         await box.locator("summary").click();
@@ -105,6 +106,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal((await pick.textContent()).trim(), w.auto);
         const inside = await row.evaluate((r) => { const b = r.getBoundingClientRect(); return b.left >= 0 && b.right <= innerWidth; });
         assert(inside, "the row is inside the window");
+        // the fold ends the page: the button wheeled to, as a reader does,
+        // before the picks that must move nothing
+        await reach(page, pick);
         const before = await page.evaluate(view);
         // the GPUs come with the page's next read, a second on: until
         // then the menu has Automatic and the CPU
@@ -154,9 +158,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const model = { ...pf(), devices: gpus, runOn: "Vulkan5" };
         const { browser, page, errors } = await open(engine, lang, width, model, []);
         t.after(() => browser.close());
-        const row = page.locator("#pmFolderRow .pm-device");
+        const row = page.locator("#privacyMoreList .pm-device");
         await row.waitFor();
-        assert.equal(await page.locator("#pmFolderRow details.pm-adv").evaluate((d) => d.open), true, "open with a pick made");
+        assert.equal(await page.locator("#privacyMore").evaluate((d) => d.open), true, "open with a pick made");
         assert.equal((await row.locator("button.pm-device-pick").textContent()).trim(), "Vulkan5");
         assert.equal(await row.locator(".pm-device-gone").textContent(), w.gone);
         const cut = await row.locator(".pm-device-gone").evaluate((e) => e.scrollWidth > e.clientWidth + 1);
@@ -169,8 +173,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       for (const model of [{ ...pf(), model: "astrlink-guard", name: "AstrLink Guard", devices: undefined, runOn: undefined }, { ...pf(), installed: false, running: false, on: false }]) {
         const { browser, page, errors } = await open(engine, lang, 1100, model, []);
         try {
-          await page.locator("#pmFolderRow details.pm-adv").waitFor({ state: "attached" });
-          assert.equal(await page.locator("#pmFolderRow .pm-device").count(), 0, `${model.model} installed=${model.installed}`);
+          await page.locator("#privacyMore").waitFor({ state: "attached" });
+          assert.equal(await page.locator("#privacyMoreList .pm-device").count(), 0, `${model.model} installed=${model.installed}`);
           assert.deepEqual(errors, []);
         } finally {
           await browser.close();

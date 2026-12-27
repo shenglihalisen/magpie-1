@@ -103,6 +103,7 @@ func (s *Server) accountsList(w http.ResponseWriter, r *http.Request) {
 			rows = make(map[string]map[string]any, len(es))
 			for i, e := range es {
 				rows[e.ID] = rs.row(e, labels[i])
+				namedAsShown(rows[e.ID])
 			}
 		}
 	}
@@ -116,10 +117,10 @@ func (s *Server) accountsList(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		for _, a := range p.AccountIDs() {
-			if scope != nil && !scope.who.AllowsAccount(p.ID, a.ID) {
+			if !scope.account(p.ID, a) {
 				continue
 			}
-			l := listedAccount{Provider: p.ID, ProviderName: p.Name, ID: a.ID, Pin: p.ID + "/" + a.ID, Label: a.Shown(p), Plan: a.Plan}
+			l := listedAccount{Provider: p.ID, ProviderName: p.Shown(), ID: a.ID, Pin: p.ID + "/" + a.ID, Label: a.Shown(p), Plan: a.Plan}
 			ref := a.User
 			if a.Key {
 				l.Kind, l.On, ref = "key", keysOn[a.ID] && !p.Off, a.ID

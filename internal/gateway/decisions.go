@@ -1,26 +1,24 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// kindDecision is the kind of model OpenAI's Decisions API is asked of
+// KindDecision is the kind of model OpenAI's Decisions API is asked of
 // (serveRetrieval's "decisions"): a group of it is the providers that
-// can serve the API and list the model (servesKind).
-const kindDecision = "decision"
-
-// decisionModels are the models OpenAI's Decisions API takes
-// (openai-python's DecisionCreateParams.model: gpt-6-luna alone), served
-// by a provider that can serve the API even when its list of models to
-// chat with leaves them out.
-var decisionModels = []string{"gpt-6-luna"}
+// can serve the API and list the model (servesKind), and an OpenAI key's
+// are listed as /v1/models?kind=decision and on the Gateway page
+// (retrievalObjects).
+const KindDecision = "decision"
 
 // decide serves POST /v1/decisions, OpenAI's Decisions API: a model, an
 // input shared by every question (text, images, a conversation's items)
@@ -42,6 +40,14 @@ func (s *Server) decide(w http.ResponseWriter, r *http.Request) {
 		writeError(w, provider.Chat, 400, "the body isn't a JSON object")
 		return
 	}
+	// System One's own body, a state and a map of questions (leon38998 on
+	// Discord, #4157): Perplexity's and NVIDIA's /v1/decisions take it as
+	// it is, and their SDKs send it here. It is a System One request, not
+	// one to translate; OpenAI's has an input and a list of questions
+	if systemOneShaped(req) {
+		s.serveSystemOneBody(w, r, body)
+		return
+	}
 	var asked string
 	json.Unmarshal(req["model"], &asked)
 	if asked == "" {
@@ -49,7 +55,7 @@ func (s *Server) decide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// a decision model that answers System One, not this API (Bailian's
-	// decision-model-preview, Ark's, a Jev, a Clef, a plugin's, or a
+	// decision-model, Ark's, a Jev, a Clef, a plugin's, or a
 	// group of them): asked there, the request and its answer
 	// translated (decisions_systemone.go). One that serves this API
 	// itself (another magpie) is asked here, as it was.
@@ -57,7 +63,44 @@ func (s *Server) decide(w http.ResponseWriter, r *http.Request) {
 		s.decideBySystemOne(w, r, req, asked, ts)
 		return
 	}
+	// a model its plugin marks without saying decide (#10344) is told
+	// what the plugin leaves out, not that the Decisions API isn't served
+	if msg := pluginDecideUnsaid(asked); msg != "" && nameTold(r, asked) {
+		writeError(w, provider.Chat, http.StatusBadRequest, msg)
+		return
+	}
 	s.serveRetrieval(w, r, "/decisions", "decisions", start, asked, &decisionRequest{jsonRetrieval{req: req}})
+}
+
+// pluginDecideUnsaid is the 400's message for a model its plugin marks a
+// decision model without saying decide on its provider
+// (provider.PluginDecideUnsaid, #10344), "" for any other model.
+func pluginDecideUnsaid(asked string) string {
+	if p, model, ok := provider.Resolve(asked); ok {
+		return p.PluginDecideUnsaid(model)
+	}
+	// a model the plugin says gives no text is in no list Resolve reads
+	if pid, model, ok := strings.Cut(strings.TrimSpace(asked), "/"); ok && model != "" {
+		if p, err := provider.Find(pid); err == nil {
+			return p.PluginDecideUnsaid(model)
+		}
+	}
+	return ""
+}
+
+// systemOneShaped reports whether a /v1/decisions body is System One's
+// (model, state, questions as a map by name) rather than OpenAI's (model,
+// input, questions as a list): it has no input, and a state or its
+// questions as an object.
+func systemOneShaped(req map[string]json.RawMessage) bool {
+	if _, ok := req["input"]; ok {
+		return false
+	}
+	if _, ok := req["state"]; ok {
+		return true
+	}
+	q := bytes.TrimSpace(req["questions"])
+	return len(q) > 0 && q[0] == '{'
 }
 
 // decisionRequest is a Decisions API body: a JSON object, sent only to
@@ -104,13 +147,18 @@ func canDecide(p provider.Provider) bool {
 		return true
 	}
 	base := p.Base(provider.Chat)
-	return p.Account == nil && p.Key != "" && (provider.HostOf(base) == "api.openai.com" || catalog.VercelGateway(base))
+	// a key with a Decisions URL of its own (#5749) is asked there
+	return p.Account == nil && p.Key != "" && (p.Decisions != "" || provider.HostOf(base) == "api.openai.com" || catalog.VercelGateway(base))
 }
 
 // servesDecision is servesKind's for the Decisions API: a provider that
-// can serve it with the model on its list, or an OpenAI key asked for a
-// model the API takes. Azure's ids are its deployments' and another
-// magpie's are its own, so each has the model when its list says so.
+// can serve it with the model on its list, or an OpenAI key asked for one
+// of the Decisions models its editor's Decisions row lists (gpt-6-luna,
+// the one OpenAI's API takes, and those the user added by hand,
+// new_niu_ma on X) and leaves ticked, even when its list of models to
+// chat with leaves them out; one unticked there is not served. Azure's
+// ids are its deployments' and another magpie's are its own, so each has
+// the model when its list says so.
 func servesDecision(p provider.Provider, model string) bool {
 	if !canDecide(p) {
 		return false
@@ -118,8 +166,14 @@ func servesDecision(p provider.Provider, model string) bool {
 	if catalog.VercelGateway(p.Base(provider.Chat)) {
 		return p.DecidesModel(model)
 	}
+	ids := p.OpenAIDecisionModels()
+	if slices.Contains(ids, model) {
+		return p.OpenAIDecides(model)
+	}
 	if !offChatList(p, model) {
 		return true
 	}
-	return slices.Contains(decisionModels, model) && !p.IsAzure() && !p.IsRemoteMagpie()
+	// a key whose Decisions API isn't OpenAI's as a decider (a System One
+	// base of another vendor's set beside it) takes gpt-6-luna as before
+	return ids == nil && model == provider.OpenAIDecision && !p.IsAzure() && !p.IsRemoteMagpie()
 }

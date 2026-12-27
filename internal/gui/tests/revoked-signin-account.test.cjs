@@ -50,8 +50,8 @@ function serve(lang, logins, posts) {
 
 const W = {
   en: { required: "Sign-in required", again: "Sign in again", remove: "Remove", out: "Signed out", reason: "The vendor revoked this sign-in; sign in again" },
-  zh: { required: "需要重新登录", again: "重新登录", remove: "移除", out: "已退出登录", reason: "服务商已撤销这个登录，请重新登录" },
-  "zh-TW": { required: "需要重新登入", again: "重新登入", remove: "移除", out: "已退出登入", reason: "服務商已撤銷這個登入，請重新登入" },
+  zh: { required: "需要重新登录", again: "重新登录", remove: "移除", out: "已退出登录", reason: "供应商已撤销这个登录，请重新登录" },
+  "zh-TW": { required: "需要重新登入", again: "重新登入", remove: "移除", out: "已退出登入", reason: "供應商已撤銷這個登入，請重新登入" },
   ja: { required: "サインインが必要です", again: "再度サインイン", remove: "削除", out: "サインアウトしました", reason: "ベンダーがこのサインインを取り消しました。再度サインインしてください" },
   de: { required: "Anmeldung erforderlich", again: "Erneut anmelden", remove: "Entfernen", out: "Abgemeldet", reason: "Der Anbieter hat diese Anmeldung widerrufen; bitte erneut anmelden" },
 };
@@ -114,9 +114,16 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             // Sign in again is Codex's sign-in of this account
             const y = await page.evaluate(() => document.scrollingElement.scrollTop);
             await again.click();
+            // it asks where first, as Add another does, under this row
+            // (噜噜噜~ on Discord)
+            const where = page.locator(".editor .accts .signing");
+            await where.waitFor();
+            assert.equal(await page.evaluate(() => document.scrollingElement.scrollTop), y, "the click scrolled the page");
+            assert.equal(await where.evaluate((s) => s.previousElementSibling?.dataset.accountId), c.user, "the sheet is under the row");
+            assert.equal(posts.filter((p) => p.path === "/api/signin").length, 0, "nothing starts before the answer");
+            await where.locator("button.primary").click();
             for (let i = 0; i < 50 && !posts.some((p) => p.path === "/api/signin"); i++) await page.waitForTimeout(50);
             assert.deepEqual(posts.filter((p) => p.path === "/api/signin").map((p) => { const { proxy, ...b } = p.body; return b; }), [{ agent: "codex", user: c.user }]);
-            assert.equal(await page.evaluate(() => document.scrollingElement.scrollTop), y, "the click scrolled the page");
             assert.deepEqual(errors, []);
             await page.context().close();
           });

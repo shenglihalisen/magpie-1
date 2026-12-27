@@ -1,10 +1,10 @@
 package cli
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/yetone/magpie/internal/library"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 // libraryNativeCmd is magpie library native: what the plugins Codex and
@@ -95,8 +95,8 @@ func libraryNativeCopy(name string, agent []string) error {
 	if err != nil {
 		return err
 	}
-	if len(res.Problems) > 0 {
-		printLibraryResult(res)
+	if len(library.Failed(res.Problems)) > 0 {
+		printLibraryResult(res, false)
 		return nil
 	}
 	fmt.Println(green.Render("✓"), name, "is in the library, given to no agent yet")

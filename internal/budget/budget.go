@@ -46,16 +46,30 @@
 //     in each window.
 //   - A limit can count only some models' calls (access.Limit.Models,
 //     zola_xynb on X): "<provider>/<model>" or "<provider>/*", matched
-//     against the provider and model that answered each call. A request
-//     that names such a model is refused here once that limit is spent,
-//     and holds its reservation there; a routing group's, or a fallback's,
-//     goes on to the models outside it, as the gateway leaves a spent
-//     limit's models out of every route's candidates (Spent). A group's
-//     request holds no reservation in a model's limit, so parallel
-//     requests through groups can go over it by about one call each.
+//     against the provider and model that answered each call, by every id
+//     the model goes by (provider.CountedAs): another way to write it that
+//     its vendor takes too is neither free of the limit nor let in past
+//     it. A request that names such a model is refused here once that
+//     limit is spent, and holds its reservation there; a routing group's,
+//     or a fallback's, goes on to the models outside it, as the gateway
+//     leaves a spent limit's models out of every route's candidates
+//     (Spent). A group's request holds no reservation in a model's limit,
+//     so parallel requests through groups can go over it by about one call
+//     each.
 //   - Only requests that came with a gateway key are limited: from
 //     another computer one is required; on this one a request without one
 //     (or with a token that is no key) isn't limited.
+//   - A log that is there and can't be read whole is no $0 (#11204). A
+//     window read before goes on from its sum, which Append counts up; one
+//     that began meanwhile goes by this process's own count, when no one
+//     else wrote to the log since it began (usage.OwnCallsSince). With
+//     neither, what the key has used isn't known: a token or cost cap
+//     refuses it, said as that and not as used up (Status.Unread), until
+//     the log can be read. It is tried again within minutes, and the
+//     client told to try again in one (unreadRetry). A stop at a share of
+//     an account's window needs no log. An archived part of the log that
+//     is broken says nothing of a window that began since it was last
+//     written: that one is counted from the rest (usage.WholeLog).
 package budget
 
 import (
@@ -76,14 +90,24 @@ import (
 type sums struct {
 	start time.Time
 	// scope is the limit's access.Limit.Scope, "" for the whole key, and
-	// models its patterns with each model's other ids (scopeModels)
+	// models its patterns
 	scope                                string
 	models                               []string
 	calls                                int
 	input, output, cacheRead, cacheWrite int64
 	cost                                 float64
 	unpriced                             int
+	// own: not read from the log but counted by this process from before
+	// the window began, for when the log can't be read (sumsFor)
+	own bool
+	// unread is why the log couldn't be read, nil when it was: the counts
+	// are then 0 and say nothing
+	unread *usage.LogFault
 }
+
+// needsLog says l has a cap on what the log's calls came to; one with a
+// stop alone goes by the account's reading.
+func needsLog(l *access.Limit) bool { return l.Tokens > 0 || l.Cost > 0 }
 
 // add counts r in s. A try that failed and handed the request on
 // (usage.Record.HandedOn) is counted for what it billed, not as a call:
@@ -103,36 +127,28 @@ func (s *sums) add(r usage.Record, cost float64, priced bool) {
 	}
 }
 
-// counts says r is a call of the models s counts: every call, for the
-// whole key.
-func (s *sums) counts(r usage.Record) bool {
-	return s.scope == "" || access.ModelAllowed(s.models, r.Provider+"/"+r.Model)
+// counts says r is a call of the models s counts, by any id its model goes
+// by (names): every call, for the whole key.
+func (s *sums) counts(r usage.Record, names namer) bool {
+	return s.scope == "" || access.Counts(s.models, names(r))
 }
 
-// scopeModels is the patterns l counts by: its own, and for a model the
-// user lists by an id of their own (provider.SetModelID) the provider's
-// id of it and back, as calls are recorded by the provider's.
-func scopeModels(l *access.Limit) []string {
-	out := slices.Clone(l.Models)
-	for _, m := range l.Models {
-		if strings.Contains(m, "*") {
-			continue
-		}
-		pid, model, ok := strings.Cut(m, "/")
+// namer is the ids the model of a call goes by.
+type namer func(usage.Record) provider.CountedNames
+
+// newNamer is a namer that asks a provider's lists once for each model it
+// answered with, for a read of many calls.
+func newNamer() namer {
+	of := map[[2]string]provider.CountedNames{}
+	return func(r usage.Record) provider.CountedNames {
+		k := [2]string{r.Provider, r.Model}
+		n, ok := of[k]
 		if !ok {
-			continue
+			n = provider.CountedAs(r.Provider, r.Model)
+			of[k] = n
 		}
-		p, err := provider.Find(pid)
-		if err != nil {
-			continue
-		}
-		for _, o := range []string{p.OwnModelID(model), p.ListedModelID(model)} {
-			if o != model {
-				out = append(out, pid+"/"+o)
-			}
-		}
+		return n
 	}
-	return out
 }
 
 func (s *sums) tokens(l *access.Limit) int64 {
@@ -162,8 +178,20 @@ type held struct {
 // finishes after the next one has started.
 type window struct {
 	key   string
-	start int64  // the window's start as Unix seconds
+	start int64 // the window's start as Unix seconds
+	// the limit's Since to the nanosecond, 0 for none: a limit set or
+	// reset again in the same second starts a window of its own, which
+	// a request in flight in the one before doesn't hold (#6082)
+	since int64
 	scope string // the limit's models (access.Limit.Scope), "" for the whole key
+}
+
+func windowOf(keyID string, start time.Time, l *access.Limit) window {
+	var since int64
+	if !l.Since.IsZero() {
+		since = l.Since.UnixNano()
+	}
+	return window{slot(keyID), start.Unix(), since, l.Scope()}
 }
 
 var state = struct {
@@ -187,8 +215,10 @@ func counts(r usage.Record) bool {
 // windows no limit counts in now are let go. A window two limits of the
 // same models share (a day and a week on a Monday, a day and a month on
 // the 1st) is kept once, as Append adds a call to each one kept (#2942).
-// Called with state held.
-func sumsFor(keyID string, ls []*access.Limit, starts []time.Time) []*sums {
+// The window after each, which begins at resets, is counted from before it
+// does, so that a log that can't be read then doesn't leave it unknown.
+// Called with state held, after readAhead.
+func sumsFor(keyID string, ls []*access.Limit, starts, resets []time.Time) []*sums {
 	k := slot(keyID)
 	kept := state.sums[k]
 	out := make([]*sums, len(starts))
@@ -202,27 +232,70 @@ func sumsFor(keyID string, ls []*access.Limit, starts []time.Time) []*sums {
 			out[i] = next[j]
 			continue
 		}
-		if j := at(kept, start, scope); j >= 0 {
+		j := at(kept, start, scope)
+		if j >= 0 && !kept[j].own {
 			out[i] = kept[j]
-		} else {
-			out[i] = read(keyID, start, ls[i])
+			next = append(next, out[i])
+			continue
 		}
-		next = append(next, out[i])
+		out[i] = read(keyID, start, ls[i])
+		switch {
+		case out[i].unread == nil:
+			next = append(next, out[i])
+		case j >= 0:
+			if usage.OwnCallsSince(start) {
+				out[i] = kept[j]
+			}
+			next = append(next, kept[j])
+		}
+	}
+	for i, l := range ls {
+		start, scope := resets[i], l.Scope()
+		if start.IsZero() || l.Period == "total" || !needsLog(l) || at(next, start, scope) >= 0 {
+			continue
+		}
+		if j := at(kept, start, scope); j >= 0 {
+			next = append(next, kept[j])
+		} else if start.After(time.Now()) {
+			next = append(next, &sums{start: start, scope: scope, models: out[i].models, own: true})
+		}
 	}
 	state.sums[k] = next
 	return out
 }
 
-// read is what keyID's calls of l's models came to from start.
+// readAhead reads the log, when a window of keyID's isn't kept, before
+// state is taken: one that can't be read is tried again a moment later,
+// which no other key's request waits for.
+func readAhead(keyID string, ls []*access.Limit, starts []time.Time) {
+	state.Lock()
+	kept := state.sums[slot(keyID)]
+	var missing []time.Time
+	for i, l := range ls {
+		if !slices.ContainsFunc(kept, func(s *sums) bool {
+			return !s.own && s.start.Equal(starts[i]) && s.scope == l.Scope()
+		}) {
+			missing = append(missing, starts[i])
+		}
+	}
+	state.Unlock()
+	for _, start := range missing {
+		usage.WholeLog(start)
+	}
+}
+
+// read is what keyID's calls of l's models came to from start, unread when
+// the log's calls since then can't all be read.
 func read(keyID string, start time.Time, l *access.Limit) *sums {
 	s := &sums{start: start, scope: l.Scope()}
 	if l.Scoped() {
-		s.models = scopeModels(l)
+		s.models = l.Models
+		defer provider.Hold()() // the lists names asks, once for the read
 	}
-	cost := usage.NewCoster()
-	usage.Visit(start, func(r usage.Record) {
+	cost, names := usage.NewCoster(), newNamer()
+	s.unread = usage.VisitWhole(start, func(r usage.Record) {
 		// a key issued under keyID spends from its limits too
-		if (r.CallerKeyID == keyID || r.CallerIssuerID == keyID) && counts(r) && !r.Time.Before(start) && s.counts(r) {
+		if (r.CallerKeyID == keyID || r.CallerIssuerID == keyID) && counts(r) && !r.Time.Before(start) && s.counts(r, names) {
 			c, ok := cost(r)
 			s.add(r, c, ok)
 		}
@@ -244,17 +317,25 @@ func Forget() {
 // Append writes rec to usage.jsonl and, for a key's call, counts it
 // against the key's window. The two happen together so a window read from
 // the file meanwhile counts the call once.
-func Append(rec usage.Record) {
+func Append(rec usage.Record) { AppendWith(rec, usage.Extra{}) }
+
+// AppendWith is Append for a row with an Extra to tell on its line
+// (usage.AppendWith).
+func AppendWith(rec usage.Record, x usage.Extra) {
 	if rec.CallerKeyID == "" {
-		usage.Append(rec)
+		usage.AppendWith(rec, x)
 		return
+	}
+	names := newNamer()
+	if countsSome(rec.CallerKeyID, rec.CallerIssuerID) {
+		names(rec) // before the lock: it may read the provider's lists
 	}
 	state.Lock()
 	defer state.Unlock()
 	if rec.Time.IsZero() {
 		rec.Time = time.Now()
 	}
-	usage.Append(rec)
+	usage.AppendWith(rec, x)
 	if !counts(rec) {
 		return
 	}
@@ -270,25 +351,36 @@ func Append(rec usage.Record) {
 		}
 		c, ok := cost(rec)
 		for _, s := range kept {
-			if !rec.Time.Before(s.start) && s.counts(rec) {
+			if !rec.Time.Before(s.start) && s.counts(rec, names) {
 				s.add(rec, c, ok)
 			}
 		}
 	}
 }
 
+// countsSome says a limit of some models is counted now for one of keys.
+func countsSome(keys ...string) bool {
+	state.Lock()
+	defer state.Unlock()
+	return slices.ContainsFunc(keys, func(id string) bool {
+		return id != "" && slices.ContainsFunc(state.sums[slot(id)], func(s *sums) bool { return s.scope != "" })
+	})
+}
+
 // Status is a key's limit and what it has used of it.
 type Status struct {
 	Period string `json:"period"`
 	// Days is a "days" period's cycle, Hours an "hours" one's
-	Days     int       `json:"days,omitempty"`
-	Hours    int       `json:"hours,omitempty"`
-	Start    time.Time `json:"start"`
-	Reset    time.Time `json:"reset"`
-	Calls    int       `json:"calls"`
-	Tokens   int64     `json:"tokens"`
-	Cost     float64   `json:"cost"`
-	Unpriced int       `json:"unpriced,omitempty"`
+	Days  int `json:"days,omitempty"`
+	Hours int `json:"hours,omitempty"`
+	// Monthly is a "month" limit's own reset, nil for the 1st's
+	Monthly  *access.MonthlyReset `json:"monthly,omitempty"`
+	Start    time.Time            `json:"start"`
+	Reset    time.Time            `json:"reset"`
+	Calls    int                  `json:"calls"`
+	Tokens   int64                `json:"tokens"`
+	Cost     float64              `json:"cost"`
+	Unpriced int                  `json:"unpriced,omitempty"`
 	// InFlight requests, and the tokens and cost they are reserved at
 	InFlight     int     `json:"inFlight,omitempty"`
 	Reserved     int64   `json:"reserved,omitempty"`
@@ -303,6 +395,17 @@ type Status struct {
 	CostLeft   float64 `json:"costLeft"`
 	// Spent: the key is refused until Reset
 	Spent bool `json:"spent"`
+	// Unread is why what the key has used isn't known, the usage log being
+	// there and not readable: Calls, Tokens and Cost say nothing, and the
+	// key is refused until the log can be read. That isn't Spent, which a
+	// magpie that has this one as a remote takes to last until Reset.
+	Unread string `json:"unread,omitempty"`
+	// UnreadFile is which file it is of, for this magpie's own pages; the
+	// key's holder isn't told
+	UnreadFile *provider.UnreadFile `json:"unreadFile,omitempty"`
+	// Issuer: this status in /v1/magpie/limit's limits is from the key's
+	// issuer, not the key's own limits (#10948).
+	Issuer bool `json:"issuer,omitempty"`
 	// Account and AccountWindow are an "account" limit's window
 	// (access.Limit); ResetUnknown says its reset isn't known now, and
 	// Reset is zero.
@@ -328,6 +431,10 @@ const unknownRetry = 5 * time.Minute
 // isn't known is told to wait: the accounts are read again at once, and
 // at most once a minute (provider.AccountWindowUsed).
 const unknownUsedRetry = time.Minute
+
+// unreadRetry is how long a client refused because the usage log can't be
+// read is told to wait: it is read again meanwhile (usage.WholeLog).
+const unreadRetry = time.Minute
 
 // share is an account window's used share as a limit with a stop reads it.
 type share struct {
@@ -375,7 +482,7 @@ func windowsAt(ls []*access.Limit, now time.Time) (starts, resets []time.Time, s
 }
 
 func status(keyID string, l *access.Limit, s *sums, h *held, reset time.Time, u share) Status {
-	st := Status{Period: l.Period, Days: l.Days, Hours: l.Hours, Start: s.start, Reset: reset, Calls: s.calls, Tokens: s.tokens(l), Cost: s.cost, Unpriced: s.unpriced,
+	st := Status{Period: l.Period, Days: l.Days, Hours: l.Hours, Monthly: l.Monthly, Start: s.start, Reset: reset, Calls: s.calls, Tokens: s.tokens(l), Cost: s.cost, Unpriced: s.unpriced,
 		TokenLimit: l.Tokens, CostLimit: l.Cost, CacheReads: l.CacheReads, Models: l.Models,
 		Account: l.Account, AccountWindow: l.AccountWindow, ResetUnknown: reset.IsZero()}
 	if l.UsedPct > 0 {
@@ -385,6 +492,10 @@ func status(keyID string, l *access.Limit, s *sums, h *held, reset time.Time, u 
 	}
 	if h != nil {
 		st.InFlight, st.Reserved, st.ReservedCost = h.n, h.tokens, h.cost
+	}
+	if s.unread != nil && needsLog(l) {
+		st.Unread, st.UnreadFile = s.unread.Error(), usage.UnreadFileOf(s.unread)
+		return st
 	}
 	if l.Tokens > 0 {
 		st.TokensLeft = max(l.Tokens-st.Tokens, 0)
@@ -503,18 +614,18 @@ func statusesOf(keys []access.Key, lists [][]*access.Limit, now time.Time) [][]S
 			start, reset := l.Window(now)
 			resets[i] = append(resets[i], reset)
 			shares[i] = append(shares[i], shareOf(l, now))
-			w := window{slot(k.ID), start.Unix(), l.Scope()}
+			w := windowOf(k.ID, start, l)
 			x := seen[w]
 			if x == nil {
 				x = &want{w: w}
 				x.prefix = sums{start: start, scope: l.Scope()}
 				if l.Scoped() {
-					x.prefix.models = scopeModels(l)
+					x.prefix.models = l.Models
 				}
 				kept.Lock()
-				// window keys a start by its second: what was kept is
-				// another limit's when that one started in the same
-				// second (a 10-day limit made a 5-hour one at once)
+				// window keys a start by its second: what was kept can
+				// be of another start in that second (an account's
+				// window read again)
 				if e, ok := kept.of[w]; ok && e.prefix.start.Equal(start) {
 					x.prefix, x.cur = e.prefix, e.cur
 				}
@@ -532,7 +643,7 @@ func statusesOf(keys []access.Key, lists [][]*access.Limit, now time.Time) [][]S
 	// on every poll
 	keep := max(1024, 2*len(all))
 	if len(all) > 0 {
-		cost := usage.NewCoster()
+		cost, names := usage.NewCoster(), newNamer()
 		// the windows that stopped at the same place read together
 		for len(all) > 0 {
 			cur := all[0].cur
@@ -576,7 +687,7 @@ func statusesOf(keys []access.Key, lists [][]*access.Limit, now time.Time) [][]S
 					var ok, priced bool
 					for _, x := range ws {
 						// a key issued under keyID spends from its limits too
-						if s := into(x); !r.Time.Before(s.start) && s.counts(r) {
+						if s := into(x); !r.Time.Before(s.start) && s.counts(r, names) {
 							if !priced {
 								c, ok = cost(r)
 								priced = true
@@ -615,15 +726,49 @@ func statusesOf(keys []access.Key, lists [][]*access.Limit, now time.Time) [][]S
 			}
 		}
 	}
+	// a cap is held to every call of its window, so its status says no
+	// less: of a log that can't be read whole, not the part that could be
+	unread := map[*want]*usage.LogFault{}
+	if slices.ContainsFunc(lists, func(ls []*access.Limit) bool { return slices.ContainsFunc(ls, needsLog) }) && usage.WholeLog(time.Time{}) != nil {
+		for i, k := range keys {
+			for j, l := range lists[i] {
+				x := wants[i][j]
+				if _, asked := unread[x]; asked || !needsLog(l) {
+					continue
+				}
+				// read past a part that has no call of the window
+				s := read(k.ID, x.total.start, l)
+				if unread[x] = s.unread; s.unread == nil {
+					x.total = s
+				}
+			}
+		}
+	}
 	state.Lock()
 	defer state.Unlock()
 	for i, k := range keys {
 		for j, l := range lists[i] {
 			x := wants[i][j]
-			out[i] = append(out[i], status(k.ID, l, x.total, state.held[x.w], resets[i][j], shares[i][j]))
+			total := x.total
+			if why := unread[x]; why != nil && needsLog(l) {
+				total = heldTo(k.ID, l, total, why)
+			}
+			out[i] = append(out[i], status(k.ID, l, total, state.held[x.w], resets[i][j], shares[i][j]))
 		}
 	}
 	return out
+}
+
+// heldTo is what l of keyID's is held to in part's window while the log
+// can't be read, for why: the sum the gateway of this process keeps, or
+// none. Called with state held.
+func heldTo(keyID string, l *access.Limit, part *sums, why *usage.LogFault) *sums {
+	for _, s := range state.sums[slot(keyID)] {
+		if s.start.Equal(part.start) && s.scope == l.Scope() && (!s.own || usage.OwnCallsSince(s.start)) {
+			return s
+		}
+	}
+	return &sums{start: part.start, scope: part.scope, models: part.models, unread: why}
 }
 
 // kept is what AllOf counted of each window's full blocks of the log.
@@ -639,6 +784,7 @@ type keptSums struct {
 
 // Binding is the one of a key's statuses that holds it most: of those
 // spent, the one that resets last, as the key is refused until then;
+// else one that can't be checked, which refuses it too (Status.Unread);
 // else the one with the most of a cap used. Nil for none. A limit of
 // some models holds the key only when it has no limit of the whole key:
 // one spent leaves the key's other models served, and a magpie using this
@@ -658,6 +804,10 @@ func Binding(all []Status) *Status {
 			}
 		case st.Spent:
 			if resetsLater(st.Reset, b.Reset) {
+				b = st
+			}
+		case (st.Unread != "") != (b.Unread != ""):
+			if st.Unread != "" {
 				b = st
 			}
 		case st.share() > b.share():
@@ -688,9 +838,32 @@ type Refusal struct {
 	Key string
 }
 
+// unread: r is of a limit that can't be checked, the usage log not being
+// readable, and not of one that is spent.
+func (r *Refusal) unread() bool { return r.Unread != "" && !r.Spent }
+
+// before: r is said rather than o, both being why a request is turned
+// away. One spent is said before one that can't be checked, which may be
+// over in a minute; of two alike the one that resets last, as the request
+// is refused until then.
+func (r *Refusal) before(o *Refusal) bool {
+	if o == nil || r.unread() != o.unread() {
+		return o == nil || o.unread()
+	}
+	return resetsLater(r.Reset, o.Reset)
+}
+
 // Error says it as a client is told: the key, what it used of which
-// cap, and when it resets.
+// cap, and when it resets. A usage log that can't be read isn't said where,
+// the client being anyone given the key; magpie's log says it.
 func (r *Refusal) Error() string {
+	if r.unread() {
+		on := ""
+		if len(r.Models) > 0 {
+			on = " on " + strings.Join(r.Models, ", ")
+		}
+		return fmt.Sprintf("magpie gateway key %q has a limit%s that magpie can't check now, as %s; it is read again, try again in a minute", r.Key, on, usage.LogUnreadable)
+	}
 	capped := (r.TokenLimit > 0 && r.Tokens+r.Reserved >= r.TokenLimit) || (r.CostLimit > 0 && r.Cost+r.ReservedCost >= r.CostLimit)
 	if r.Stopped && !capped {
 		on := ""
@@ -743,6 +916,9 @@ func (r *Refusal) Error() string {
 // RetryAfter is how long until the window resets, in whole seconds;
 // five minutes when that isn't known (unknownRetry).
 func (r *Refusal) RetryAfter(now time.Time) int {
+	if r.unread() {
+		return int(unreadRetry / time.Second)
+	}
 	if r.unknownShare() {
 		return int(unknownUsedRetry / time.Second)
 	}
@@ -755,6 +931,9 @@ func (r *Refusal) RetryAfter(now time.Time) int {
 // ResetAt is when the window resets; when that isn't known, when to ask
 // again (unknownRetry from now).
 func (r *Refusal) ResetAt() time.Time {
+	if r.unread() {
+		return time.Now().Add(unreadRetry)
+	}
 	if r.unknownShare() {
 		return time.Now().Add(unknownUsedRetry)
 	}
@@ -824,15 +1003,16 @@ func reserve(who access.Identity, body int64, model string, now time.Time) (rele
 	if slices.ContainsFunc(all, func(l *access.Limit) bool { return l.Cost > 0 }) {
 		perToken = holdPrice(model, max(body, 0)/4, now)
 	}
+	readAhead(who.KeyID, all, allStarts)
 	state.Lock()
 	defer state.Unlock()
-	ls, starts, resets, shares, ss := windowsOf(who.KeyID, all, allStarts, allResets, allShares, func(l *access.Limit) bool { return !l.Scoped() || scopeHas(l, served) })
+	ls, starts, resets, shares, ss := windowsOf(who.KeyID, all, allStarts, allResets, allShares, func(l *access.Limit) bool { return !l.Scoped() || access.Counts(l.Models, served) })
 	if len(ls) == 0 {
 		return func() {}, nil
 	}
-	heldAt := func(i int) *held { return state.held[window{slot(who.KeyID), starts[i].Unix(), ls[i].Scope()}] }
-	// every limit is asked: of those with nothing left, the one that
-	// resets last is the one the client is told, as it is refused until then
+	heldAt := func(i int) *held { return state.held[windowOf(who.KeyID, starts[i], ls[i])] }
+	// every limit is asked: of those with nothing left, or that can't be
+	// checked, the client is told one (Refusal.before)
 	for i, l := range ls {
 		s, h := ss[i], heldAt(i)
 		var ht int64
@@ -840,9 +1020,10 @@ func reserve(who access.Identity, body int64, model string, now time.Time) (rele
 		if h != nil {
 			ht, hc = h.tokens, h.cost
 		}
-		if (l.Tokens > 0 && s.tokens(l)+ht >= l.Tokens) || (l.Cost > 0 && s.cost+hc >= l.Cost) || stopped(l, shares[i]) {
-			if refused == nil || resetsLater(resets[i], refused.Reset) {
-				refused = &Refusal{Status: status(who.KeyID, l, s, h, resets[i], shares[i]), Key: who.KeyName}
+		if refuses(l, s, ht, hc, shares[i]) {
+			r := &Refusal{Status: status(who.KeyID, l, s, h, resets[i], shares[i]), Key: who.KeyName}
+			if r.before(refused) {
+				refused = r
 			}
 		}
 	}
@@ -859,7 +1040,7 @@ func reserve(who access.Identity, body int64, model string, now time.Time) (rele
 	}
 	var holds []hold
 	for i, l := range ls {
-		k := window{slot(who.KeyID), starts[i].Unix(), l.Scope()}
+		k := windowOf(who.KeyID, starts[i], l)
 		j := slices.IndexFunc(holds, func(x hold) bool { return x.k == k })
 		if j < 0 {
 			s := ss[i]
@@ -908,47 +1089,45 @@ func reserve(who access.Identity, body int64, model string, now time.Time) (rele
 	}, nil
 }
 
-// servedAs is the ids a request for model would be answered by, as
-// "<provider>/<model>" with the provider's id of it and the user's own:
+// refuses says l lets no request in, its calls having come to s, with ht
+// tokens and hc dollars held for those in flight: a cap reached or not
+// checkable, or its stop.
+func refuses(l *access.Limit, s *sums, ht int64, hc float64, u share) bool {
+	return s.unread != nil && needsLog(l) || l.Tokens > 0 && s.tokens(l)+ht >= l.Tokens || l.Cost > 0 && s.cost+hc >= l.Cost || stopped(l, u)
+}
+
+// servedAs is the ids of the model that would answer a request for model:
 // none for a routing group, an auto/ model or a name magpie doesn't serve,
 // whose models routing decides.
-func servedAs(model string) []string {
+func servedAs(model string) provider.CountedNames {
+	var none provider.CountedNames
+	// Claude Code's 1M mark, and an effort of its own ("m:high"), are how
+	// the model is asked for (reachedPrice)
+	model = strings.TrimSuffix(strings.TrimSpace(model), "[1m]")
+	if m, e := provider.MemberEffort(model); e != "" && !strings.Contains(e, "+") {
+		model = m
+	}
 	if model == "" || provider.IsGroupRef(model) {
-		return nil
+		return none
 	}
 	if _, ok := provider.GroupFor(model); ok {
-		return nil
+		return none
 	}
 	if _, ok := provider.AutoStandIn(model); ok {
-		return nil
+		return none
 	}
 	p, m, ok := provider.Resolve(model)
 	if !ok {
-		return nil
+		return none
 	}
-	out := []string{p.ID + "/" + m}
-	for _, o := range []string{p.OwnModelID(m), p.ListedModelID(m)} {
-		if o != m {
-			out = append(out, p.ID+"/"+o)
-		}
-	}
-	return out
+	return p.CountedAs(m)
 }
 
-// scopeHas says one of ids is among l's models.
-func scopeHas(l *access.Limit, ids []string) bool {
-	for _, id := range ids {
-		if access.ModelAllowed(l.Models, id) {
-			return true
-		}
-	}
-	return false
-}
-
-// Spent is who's limits of some models that have nothing left now, its
-// own key's and the one it was issued under's: the gateway leaves their
-// models out of every route's candidates for the request (access.Identity
-// .Spent), each said with the refusal a request naming one is told.
+// Spent is who's limits of some models that have nothing left now, or
+// can't be checked while the usage log can't be read, its own key's and
+// the one it was issued under's: the gateway leaves their models out of
+// every route's candidates for the request (access.Identity.Spent), each
+// said with the refusal a request naming one is told.
 func Spent(who access.Identity, now time.Time) []access.SpentScope {
 	out := spentOf(who, now)
 	if who.Issuer != nil {
@@ -963,18 +1142,19 @@ func spentOf(who access.Identity, now time.Time) []access.SpentScope {
 	}
 	all := who.Limits()
 	allStarts, allResets, allShares := windowsAt(all, now)
+	readAhead(who.KeyID, all, allStarts)
 	state.Lock()
 	defer state.Unlock()
 	ls, starts, resets, shares, ss := windowsOf(who.KeyID, all, allStarts, allResets, allShares, (*access.Limit).Scoped)
 	var out []access.SpentScope
 	for i, l := range ls {
-		s, h := ss[i], state.held[window{slot(who.KeyID), starts[i].Unix(), l.Scope()}]
+		s, h := ss[i], state.held[windowOf(who.KeyID, starts[i], l)]
 		var ht int64
 		var hc float64
 		if h != nil {
 			ht, hc = h.tokens, h.cost
 		}
-		if (l.Tokens > 0 && s.tokens(l)+ht >= l.Tokens) || (l.Cost > 0 && s.cost+hc >= l.Cost) || stopped(l, shares[i]) {
+		if refuses(l, s, ht, hc, shares[i]) {
 			r := &Refusal{Status: status(who.KeyID, l, s, h, resets[i], shares[i]), Key: who.KeyName}
 			out = append(out, access.SpentScope{Models: s.models, Reset: r.ResetAt(), Why: r.Error()})
 		}
@@ -989,7 +1169,7 @@ func spentOf(who access.Identity, now time.Time) []access.SpentScope {
 // another's limit's again from the ledger on the next. Called with state
 // held.
 func windowsOf(keyID string, all []*access.Limit, allStarts, allResets []time.Time, allShares []share, keep func(*access.Limit) bool) (ls []*access.Limit, starts, resets []time.Time, shares []share, ss []*sums) {
-	allSums := sumsFor(keyID, all, allStarts)
+	allSums := sumsFor(keyID, all, allStarts, allResets)
 	for i, l := range all {
 		if keep(l) {
 			ls = append(ls, l)

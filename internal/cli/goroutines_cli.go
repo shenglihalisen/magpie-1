@@ -11,7 +11,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -20,6 +19,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/gateway"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 const goroutinesUsage = `usage: magpie goroutines [<file>]
@@ -88,8 +88,18 @@ func goroutinesCmd(args []string) error {
 // to be one, and which process it is of.
 func fetchGoroutines(base string) ([]byte, gateway.GoroutineStats, error) {
 	var st gateway.GoroutineStats
+	// the local key, when one was made, read from its file alone: the
+	// dump is asked while magpie hangs, maybe on settings' lock, which
+	// whether one is asked here would be read under (gateway.KeyHere)
 	c := &http.Client{Timeout: goroutinesWait}
-	res, err := c.Get(base + gateway.GoroutinesPath)
+	req, err := http.NewRequest(http.MethodGet, base+gateway.GoroutinesPath, nil)
+	if err != nil {
+		return nil, st, err
+	}
+	if k := gateway.LocalKeyMade(); k != "" {
+		req.Header.Set("Authorization", "Bearer "+k)
+	}
+	res, err := c.Do(req)
 	if err != nil {
 		return nil, st, fmt.Errorf("no magpie answers at %s, so there is nothing to dump: is magpie running? (%v)", base, err)
 	}

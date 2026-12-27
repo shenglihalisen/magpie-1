@@ -77,8 +77,9 @@ func foldable(p Provider, stepfun map[string]stepfunSession) bool {
 // are the same.
 func foldShape(p Provider, prefs string) string {
 	p.ID, p.Name, p.Was, p.Gave = "", "", nil, nil
-	p.Key, p.KeyName, p.Keys, p.KeyProtocol, p.KeyWeight, p.KeyPlan = "", "", nil, "", 0, ""
+	p.Key, p.KeyName, p.Keys, p.KeyProtocol, p.KeyWeight, p.KeyWeightTenths, p.KeyPlan = "", "", nil, "", 0, 0, ""
 	p.Off = false
+	p.Edited = time.Time{} // when each was added or edited tells no copy apart
 	b, err := json.Marshal(p)
 	if err != nil {
 		return ""
@@ -153,11 +154,20 @@ func foldRefs(f file, s *settings.Settings) map[string][]string {
 		for _, m := range g.Ultra {
 			note(at+"ultra", m)
 		}
+		for _, m := range g.Standard {
+			note(at+"standard", m)
+		}
 		for _, m := range g.Off {
 			note(at+"off", m)
 		}
-		for m, w := range g.Weights {
-			note(at+"weight"+strconv.Itoa(w), m)
+		for m, w := range joinWeights(g.Weights, g.WeightTenths) {
+			note(at+"weight"+FormatWeight(w), m)
+		}
+		for m, n := range g.Caps {
+			note(at+"cap"+strconv.Itoa(n), m)
+		}
+		for m, l := range g.GroupEfforts {
+			note(at+"groupeffort"+l, m)
 		}
 		for m, to := range g.EffortMaps {
 			pairs := make([]string, 0, len(to))
@@ -362,14 +372,18 @@ func foldWhere(candidates func([]Provider) [][]int) (int, error) {
 		}
 		g.Fast = compact(mapEach(g.Fast, ref))
 		g.Ultra = compact(mapEach(g.Ultra, ref))
+		g.Standard = compact(mapEach(g.Standard, ref))
 		g.Placed = compact(mapEach(g.Placed, ref))
 		g.Seen = compact(mapEach(g.Seen, ref))
 		g.Off = compact(mapEach(g.Off, ref))
-		g.Weights = renamedWeights(g.Weights, ref)
+		g.renameWeights(ref)
+		g.Caps = renamedWeights(g.Caps, ref)
 		g.EffortMaps = renamedEffortMaps(g.EffortMaps, ref)
+		g.GroupEfforts = renamedGroupEfforts(g.GroupEfforts, ref)
 		g.MapClassifiers(ref)
 		g.Pick = ref(g.Pick)
 		g.Review = ref(g.Review)
+		g.First = renamedFirst(g.First, ref, false)
 	}
 	if err := store(f); err != nil {
 		return 0, err
@@ -378,6 +392,7 @@ func foldWhere(candidates func([]Provider) [][]int) (int, error) {
 		// the list last fetched for it is the one it went into's
 		_ = os.Remove(catalog.LivePath(id))
 		_ = os.Remove(catalog.LivePath(decisionsID(id)))
+		_ = os.Remove(bedrockPath(id))
 	}
 	foldSettings(&s, gone, ref)
 	foldHistories(folds, ps)
@@ -426,7 +441,7 @@ func foldSet(ps []Provider, set []int) (Provider, []string) {
 		p.Was = append(p.Was, q.Was...)
 		p.Gave = append(p.Gave, q.Gave...)
 		off := q.Off && !allOff
-		first := KeyAccount{Name: cmpOr(q.KeyName, q.Name), Key: q.Key, Off: off, Protocol: q.KeyProtocol, Weight: q.KeyWeight, Plan: q.KeyPlan}
+		first := KeyAccount{Name: cmpOr(q.KeyName, q.Name), Key: q.Key, Off: off, Protocol: q.KeyProtocol, Weight: q.KeyWeight, WeightTenths: q.KeyWeightTenths, Plan: q.KeyPlan}
 		for _, k := range append([]KeyAccount{first}, q.Keys...) {
 			if k.Key == "" || have[k.Key] {
 				continue

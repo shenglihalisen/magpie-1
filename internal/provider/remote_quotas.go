@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -186,7 +187,7 @@ func CachedCards(now time.Time) []SubscriptionQuota {
 	plans, balances = withKeyNames(plans), withKeyNames(balances)
 	plans, balances = withKeyReadings(plans, ps, "plan"), withKeyReadings(balances, ps, "balance")
 	plans, subs = seatCards(plans, subs)
-	subs = WithImageLane(withAccountNames(subs), now)
+	subs = withSignInEnds(WithImageLane(withAccountNames(subs), now), now)
 	out := []SubscriptionQuota{}
 	for _, g := range []struct {
 		kind string
@@ -194,7 +195,7 @@ func CachedCards(now time.Time) []SubscriptionQuota {
 	}{{"subscription", subs}, {"plan", plans}, {"balance", balances}} {
 		for _, q := range g.qs {
 			if q.From == "" {
-				q.Kind = g.kind
+				q.Kind = quotaKind(q.Kind, g.kind)
 				q.Via = catalog.ViaHere(nil)
 				// a plugin's card actions are this computer's to press
 				q.Actions = nil
@@ -237,8 +238,9 @@ func passedOnCards() []SubscriptionQuota {
 // page's Refresh is (AskEveryClaudeUsage): each saved Claude account's
 // /usage is run too, under the same 30-second floor and holds (#5443,
 // prgrmrwy: it asked AskUsage alone, and a saved account kept its old
-// reading). The accounts are read side by side, each bounded by
-// subscriptionTimeout, so many of them answer within the gateway's wait.
+// reading). The accounts are asked one after another within usageSpread,
+// each bounded by subscriptionTimeout and holding back no other, so many
+// of them answer within the gateway's wait.
 func ReadAllCards(ctx context.Context) {
 	AskEveryClaudeUsage()
 	ForgetBalances()
@@ -294,9 +296,11 @@ func ForgetKeptCardsForTest() {
 // remoteMagpies are the remote magpies this magpie uses.
 func remoteMagpies() []Provider {
 	var out []Provider
-	for _, p := range All() {
+	// read from sharedAll, the ones asked copied: most magpies have none,
+	// and All copied every provider for each poll of the cards
+	for _, p := range sharedAll() {
 		if p.IsRemoteMagpie() && !p.Hidden && !p.Off && !p.SelfLeftOut() && p.Key != "" && p.Anthropic != "" {
-			out = append(out, p)
+			out = append(out, p.clone())
 		}
 	}
 	return out
@@ -330,7 +334,7 @@ func remoteCards(ctx context.Context, p Provider, fresh bool) []SubscriptionQuot
 	c.Lock()
 	r, ok := c.m[id]
 	c.Unlock()
-	if !ok || fresh || time.Since(r.at) >= remoteCardsFor {
+	if !ok || fresh || time.Since(r.at) >= remoteCardsFor && !keptOnly(ctx) {
 		asked := time.Now()
 		cards, err := askRemote(ctx, p, http.MethodGet, RemoteCardsPath, remoteWait)
 		r = keepRemoteCards(id, asked, cards, err)
@@ -522,6 +526,10 @@ func RemoteQuotaHistories(ctx context.Context, days string) []QuotaHistory {
 			}
 			for j := range hs {
 				hs[j].Provider = p.ID + "/" + hs[j].Provider
+				// a magpie older than withoutBlips keeps them
+				for l := range hs[j].Lines {
+					hs[j].Lines[l].Points = withoutBlips(hs[j].Lines[l].Points)
+				}
 			}
 			got[i] = hs
 		}()
@@ -615,22 +623,34 @@ func remoteBodyAs(ctx context.Context, p Provider, method, path string, wait tim
 // not "", and giving back the answer's ETag. A 304 is a nil body and no
 // error: what was read with tag is still what the remote has.
 func remoteBodyTagged(ctx context.Context, p Provider, method, path string, wait time.Duration, max int64, noShare, tag string) ([]byte, string, error) {
+	return remoteSend(ctx, p, method, path, nil, wait, max, noShare, tag)
+}
+
+// remoteSend is remoteBodyTagged sending body, JSON, when it isn't nil.
+func remoteSend(ctx context.Context, p Provider, method, path string, body []byte, wait time.Duration, max int64, noShare, tag string) ([]byte, string, error) {
 	// through p's own transport, as its model calls go: its proxy, its
 	// client certificate and the server certificate it trusts
 	ctx, cancel := context.WithTimeout(p.Via(ctx), wait)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, method, p.Anthropic+path, nil)
+	var rd io.Reader
+	if body != nil {
+		rd = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, p.Anthropic+path, rd)
 	if err != nil {
 		return nil, "", err
 	}
 	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if tag != "" {
 		req.Header.Set("If-None-Match", tag)
 	}
 	p.signRemote(req, p.Key)
 	res, err := p.Do(http.DefaultClient, req)
 	if err != nil {
-		return nil, "", fmt.Errorf("%s %s: %w", errRemoteUnreachable, remoteName(p), err)
+		return nil, "", fmt.Errorf("%s %s: %w", errRemoteUnreachable, remoteName(p), WithRemoteReachHint(p, err))
 	}
 	defer res.Body.Close()
 	if tag != "" && res.StatusCode == http.StatusNotModified {

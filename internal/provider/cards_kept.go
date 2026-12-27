@@ -57,6 +57,9 @@ func accountCard(agent string) cardFace {
 // on X: "claude" in the Provider filter). "" for an id magpie doesn't
 // know, such as a custom provider removed since.
 func KnownFace(id string) (name, icon string) {
+	if id == CCSwitchUsage {
+		return "CC Switch", ""
+	}
 	if !strings.HasPrefix(id, "plugin:") {
 		if f := accountCard(id); f.name != "" {
 			return f.name, f.icon
@@ -258,6 +261,29 @@ func cardKeys(p Provider) []cardKey {
 		if !k.Off && k.Key != "" && k.Key != p.Key {
 			out = append(out, cardKey{user: KeyShown(k.Name, k.Key), key: k.Key})
 		}
+	}
+	return out
+}
+
+// keyCardsSaved is each card p's keys have (cardKeys): its key, whether it
+// is the provider's one card, and the plan its key is on. A Save that
+// changes them has the cards read again in full (save). A key's name is
+// left out: a renamed key's card is named afresh where it is served
+// (withKeyNames), and read again it takes its own card's place (sameCard).
+func keyCardsSaved(p Provider) []string {
+	plans := map[string]string{p.Key: p.KeyPlan}
+	for _, k := range p.Keys {
+		if _, ok := plans[k.Key]; !ok {
+			plans[k.Key] = k.Plan
+		}
+	}
+	var out []string
+	for _, ck := range cardKeys(p) {
+		one := ""
+		if ck.user == "" {
+			one = "one"
+		}
+		out = append(out, keyID(ck.key)+"\x00"+one+"\x00"+plans[ck.key])
 	}
 	return out
 }

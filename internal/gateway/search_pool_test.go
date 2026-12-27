@@ -1,11 +1,9 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -373,10 +371,7 @@ func TestSearchKeyNeverInFull(t *testing.T) {
 	forgetSearchKeys()
 	searchQuotas.Clear()
 	t.Cleanup(func() { forgetSearchKeys(); searchQuotas.Clear() })
-	var logged bytes.Buffer
-	was := log.Writer()
-	log.SetOutput(&logged)
-	t.Cleanup(func() { log.SetOutput(was) })
+	logged := keepLog(t)
 	k1, k2 := "tvly-dev-SECRETone00000000aaaa", "tvly-dev-SECRETtwo00000000bbbb"
 	f := newKeyedTavily(t, map[string]int{k1: 401, k2: 401})
 	a := setTavily(t, f.URL, k1+","+k2, "")
@@ -393,7 +388,9 @@ func TestSearchKeyNeverInFull(t *testing.T) {
 		m.Range(func(k, v any) bool { said = append(said, fmt.Sprintf("%v %+v", k, v)); return true })
 	}
 	all := strings.Join(said, "\n")
-	for _, k := range []string{k1, k2, "SECRET"} {
+	// A part of either key, not "SECRET" alone: that is also what redact
+	// writes for one, [REDACTED:SECRET].
+	for _, k := range []string{k1, k2, "SECRETone", "SECRETtwo"} {
 		if strings.Contains(all, k) {
 			t.Errorf("%q is said in full:\n%s", k, all)
 		}

@@ -64,9 +64,9 @@ const LANGS = ["en", "zh", "zh-TW", "ja", "de"];
 // the hint names the message you send as what goes round
 const SAYS = { en: /Each message you send goes to the next/i, zh: /你每发一条消息/, "zh-TW": /你每發一則訊息/, ja: /メッセージを送るたびに/, de: /Jede Nachricht, die Sie senden/ };
 const HINTS = [
-  "Each message you send goes to the next one, round the list; the agent's tool calls for it stay on the same one. A move costs some prompt cache; with Stays on Session, a whole conversation stays on one instead.",
-  "In turn: each message you send goes to the next member's account or key, round the list; the agent's tool calls for it stay on the same one. A move costs some prompt cache; with Stays on Session, a whole conversation stays on one instead.",
-  "In turn: each message you send goes to the next account, round the list; the agent's tool calls for it stay on the same one. With Stays on Session, a whole conversation stays on one instead.",
+  "Each message you send goes to the next one, round the list; its tool calls stay on the same one. A move costs some prompt cache, so with Stays on Auto a DeepSeek conversation stays while DeepSeek has it cached; on Session, every conversation stays.",
+  "In turn: each message you send goes to the next member's account or key, round the list; the agent's tool calls for it stay on the same one. A move costs some prompt cache, so with Stays on Auto a conversation on DeepSeek's API stays on one while DeepSeek still has it cached; with Stays on Session, a whole conversation stays on one instead.",
+  "In turn: each message you send goes to the next account, round the list; the agent's tool calls for it stay on the same one. With Stays on Auto, a conversation on DeepSeek's API stays on one while DeepSeek still has it cached; with Stays on Session, a whole conversation stays on one instead.",
   "Your message", "Tool calls",
 ];
 // what the figure draws: each conversation's three messages, the account
@@ -167,11 +167,17 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await fits(page, ed, "group");
         if (process.env.ARTIFACT_DIR) await routing.screenshot({ path: path.join(process.env.ARTIFACT_DIR, `${engine}-${lang}-${width}-group-rotate.png`) });
         const stays = ed.locator("label", { hasText: new RegExp(`^${await tr(page, "Stays")}$`) }).locator("xpath=following-sibling::div[1]");
-        await stays.locator(".segs .opt", { hasText: new RegExp(`^${await tr(page, "Session")}$`) }).click();
+        // the editor's foot bar sticks over its last rows, and WebKit's click
+        // scrolls a row just under it: put the row in the middle first
+        const press = async (loc) => {
+          await loc.evaluate((e) => e.scrollIntoView({ block: "center" }));
+          await loc.click();
+        };
+        await press(stays.locator(".segs .opt", { hasText: new RegExp(`^${await tr(page, "Session")}$`) }));
         f = await fig(routing);
         assert.equal(f.affinity, "session");
         assert.equal(f.msgs, "AAABBB");
-        await routing.locator(".segs .opt", { hasText: new RegExp(`^${await tr(page, "Quota first")}$`) }).click();
+        await press(routing.locator(".segs .opt", { hasText: new RegExp(`^${await tr(page, "Quota first")}$`) }));
         assert.equal(await routing.locator("svg.rot-fig").count(), 0, "drawn for In turn only");
         assert.deepEqual(errors, []);
       });

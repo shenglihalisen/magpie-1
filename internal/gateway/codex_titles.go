@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"maps"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/usage"
@@ -288,6 +291,139 @@ func replyCheck(ctx context.Context) func(reply string) string {
 	return f
 }
 
+// codexTitleTool is the one tool a title request is sent with: the
+// set_thread_title a Codex title hook offers (#4942), whose call is the
+// title. The thread's other tools are its own turns'; offered on a title,
+// a model may call one, or end the turn with no message at all, and Codex
+// gets no title (#6910, #9096).
+const codexTitleTool = "set_thread_title"
+
+// sideToolsKey holds, in the context of a side turn magpie answers by a
+// model of its choosing (codexTitle, codexShaped, codexPrediction), the
+// one tool the turn keeps, "" for none: each try that isn't sent in
+// Codex's own shape is sent with no other (attempt, codexSideBody).
+type sideToolsKey struct{}
+
+// withSideTools marks ctx as a side turn's that keeps the tool keep alone.
+func withSideTools(ctx context.Context, keep string) context.Context {
+	return context.WithValue(ctx, sideToolsKey{}, keep)
+}
+
+// sideTools is the tool a side turn's request keeps, and whether ctx is
+// one's at all.
+func sideTools(ctx context.Context) (keep string, ok bool) {
+	keep, ok = ctx.Value(sideToolsKey{}).(string)
+	return keep, ok
+}
+
+// sideToolsKept is whether a side turn's try to p goes with the tools
+// Codex sent: to a ChatGPT account, OpenAI's own API, a relay that takes
+// Codex's requests as Codex sent them (#1758) or another magpie's codex
+// model, the places a request keeps Codex's own (Lite) shape (liteKept).
+// Codex's own title turn carries the thread's tools there, and a request
+// to its sign-in is sent as Codex would send it; OpenAI's models answer a
+// title in text with them.
+func sideToolsKept(p provider.Provider, in http.Header, model string) bool {
+	return liteKept(p, provider.Responses, codexSentTurn(p, in), model)
+}
+
+// codexSideBody is body, one of Codex's hidden side turns, offering only
+// the function tool named keep (none when keep is ""): the thread's own
+// tools went with it, and a model answered a title with exec_command
+// (#6910) or with a finished reply holding no message (#9096,
+// opencode-go/deepseek-v4.1-flash; the same request without its tools was
+// answered {"title": …}). The tool is taken from tools or from Responses
+// Lite's additional_tools item, plain or in Lite's "functions" namespace,
+// and the item goes: a request leaving Lite has its item's tools lifted
+// back into tools (fromLite). tools stays a list, empty when none is kept,
+// with tool_choice auto, as a compaction's request is sent (#1511, #292).
+// A body offering no tool is returned as it was.
+func codexSideBody(body []byte, keep string) []byte {
+	if !bodyHas(body, `"tools"`) {
+		return body
+	}
+	var q map[string]json.RawMessage
+	if decodeJSONView(body, &q) != nil {
+		return body
+	}
+	offered := false
+	var kept []json.RawMessage
+	have := map[string]bool{}
+	take := func(raw json.RawMessage) {
+		var all []json.RawMessage
+		if decodePart(raw, &all, shareRaw) != nil {
+			return
+		}
+		for _, t := range all {
+			offered = true
+			var tool struct {
+				Type  string            `json:"type"`
+				Name  string            `json:"name"`
+				Tools []json.RawMessage `json:"tools"`
+			}
+			if keep == "" || decodePart(t, &tool, shareRaw) != nil {
+				continue
+			}
+			nested := []json.RawMessage{t}
+			if tool.Type == "namespace" {
+				if tool.Name != liteNamespace {
+					continue
+				}
+				nested = tool.Tools
+			}
+			for _, n := range nested {
+				var fn struct {
+					Type string `json:"type"`
+					Name string `json:"name"`
+				}
+				if decodePart(n, &fn, shareRaw) == nil && fn.Type == "function" && fn.Name == keep && !have[fn.Name] {
+					have[fn.Name] = true
+					kept = append(kept, n)
+				}
+			}
+		}
+	}
+	if raw, ok := q["tools"]; ok {
+		take(raw)
+	}
+	if raw, ok := q["input"]; ok {
+		var items []json.RawMessage
+		if decodePart(raw, &items, shareRaw) == nil {
+			out := make([]json.RawMessage, 0, len(items))
+			for _, it := range items {
+				var item struct {
+					Type  string          `json:"type"`
+					Tools json.RawMessage `json:"tools"`
+				}
+				if decodePart(it, &item, shareRaw) == nil && item.Type == additionalToolsItem {
+					offered = true
+					take(item.Tools)
+					continue
+				}
+				out = append(out, it)
+			}
+			if b, err := json.Marshal(out); err == nil {
+				q["input"] = b
+			}
+		}
+	}
+	if !offered {
+		return body
+	}
+	if kept == nil {
+		kept = []json.RawMessage{}
+	}
+	b, _ := json.Marshal(kept)
+	q["tools"] = b
+	q["tool_choice"] = json.RawMessage(`"auto"`)
+	q["parallel_tool_calls"] = json.RawMessage("false")
+	out, err := marshalJSON(q)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
 // codexTitle answers a request for a thread's title as codexTitlesTo
 // says: "off" here, with no title; a model's id by that model, its answer
 // handed back as the {"title": …} Codex asked for. Either way the call is
@@ -303,13 +439,14 @@ func (s *Server) codexTitle(w http.ResponseWriter, r *http.Request, body []byte,
 	body, _ = codexInput(body, true)
 	rec := &recorder{header: http.Header{}, status: 200}
 	check := func(reply string) string {
-		if res, err := compactReply([]byte(reply)); err == nil && titleJSON(messageText(res), shape) == "" {
+		if res, err := compactReply([]byte(reply)); err == nil && len(titleCallItems(res.Output)) == 0 && titleJSON(messageText(res), shape) == "" {
 			return noTitle(messageText(res))
 		}
 		return ""
 	}
 	ctx := context.WithValue(r.Context(), titleCheckKey{}, check)
 	ctx = context.WithValue(ctx, titleShapeKey{}, &shape)
+	ctx = withSideTools(ctx, codexTitleTool)
 	if to == settings.Shared().CodexTitles {
 		// the model picked for titles in magpie's settings, not by the
 		// caller's key (#882)
@@ -334,7 +471,11 @@ func (s *Server) codexTitle(w http.ResponseWriter, r *http.Request, body []byte,
 		id = fmt.Sprintf("resp_magpie_%d", time.Now().UnixNano())
 	}
 	var out []any
-	if t := titleJSON(messageText(res), shape); t != "" {
+	if calls := titleCallItems(res.Output); len(calls) > 0 {
+		// a title hook's set_thread_title: the call goes to Codex as a
+		// normal turn's would, and is the title (#4942)
+		out = calls
+	} else if t := titleJSON(messageText(res), shape); t != "" {
 		out = append(out, map[string]any{"type": "message", "id": "msg_" + strings.TrimPrefix(id, "resp_"), "role": "assistant", "status": "completed",
 			"content": []any{map[string]any{"type": "output_text", "text": t, "annotations": []any{}}}})
 	} else if res.Status == "incomplete" {
@@ -387,7 +528,7 @@ func (s *Server) codexShaped(w http.ResponseWriter, r *http.Request, body []byte
 		}
 		return ""
 	}
-	ctx := context.WithValue(r.Context(), titleCheckKey{}, check)
+	ctx := withSideTools(context.WithValue(r.Context(), titleCheckKey{}, check), "")
 	if chose {
 		ctx = magpieChose(ctx)
 	}
@@ -439,7 +580,7 @@ func (s *Server) codexPrediction(w http.ResponseWriter, r *http.Request, body []
 		return
 	}
 	body, _ = codexInput(body, true)
-	rec := &recorder{header: http.Header{}, status: 200}
+	reqBody := codexSideEffort(withModel(body, to), to)
 	check := func(reply string) string {
 		if res, err := compactReply([]byte(reply)); err == nil {
 			if !object {
@@ -452,11 +593,53 @@ func (s *Server) codexPrediction(w http.ResponseWriter, r *http.Request, body []
 		}
 		return ""
 	}
-	ctx := context.WithValue(r.Context(), titleCheckKey{}, check)
+	ctx := withSideTools(context.WithValue(r.Context(), titleCheckKey{}, check), "")
 	if to == settings.Shared().CodexPredictions {
 		ctx = magpieChose(ctx)
 	}
-	s.serve(rec, r.WithContext(ctx), provider.Responses, codexSideEffort(withModel(body, to), to))
+	ask := func(b []byte) (*recorder, compactResult, error) {
+		rec := &recorder{header: http.Header{}, status: 200}
+		s.serve(rec, r.WithContext(ctx), provider.Responses, b)
+		if rec.status >= 400 {
+			return rec, compactResult{}, nil
+		}
+		res, err := compactReply(rec.body.Bytes())
+		return rec, res, err
+	}
+	rec, res, err := ask(reqBody)
+	if predictionInputRefused(rec, err) {
+		// A provider that rejects Codex's forked Responses input items
+		// (e.g. Command Code Plan's sanitized "invalid_request_error, param:
+		// input", #10829) gets one retry with the conversation flattened into
+		// plain-text user messages; if it still refuses the input, return no
+		// prediction so the composer stays quiet instead of surfacing a 400.
+		who, msg := compactFailure(reqBody, rec)
+		if err != nil {
+			msg = err.Error()
+		}
+		retried := false
+		if plain, ok := plainPrediction(reqBody); ok {
+			retried = true
+			log.Printf("codex prediction: %s answered %d (%s); asking again with the conversation as text", who, rec.status, msg)
+			rec, res, err = ask(plain)
+		}
+		if predictionInputRefused(rec, err) || (retried && badRequest(rec.status)) {
+			again := msg
+			if err != nil {
+				again = err.Error()
+			} else if rec.status >= 400 {
+				_, again = compactFailure(reqBody, rec)
+			}
+			log.Printf("codex prediction: %s refused the input (%d: %s); answering with no prediction", who, rec.status, again)
+			id := fmt.Sprintf("resp_magpie_%d", time.Now().UnixNano())
+			var out []any
+			if object {
+				out = []any{predictionItem(id, noSuggestion)}
+			}
+			writeTitleReply(w, id, out, nil)
+			return
+		}
+	}
 	if rec.status >= 400 {
 		for k, vs := range rec.header {
 			w.Header()[k] = vs
@@ -465,7 +648,6 @@ func (s *Server) codexPrediction(w http.ResponseWriter, r *http.Request, body []
 		w.Write(rec.body.Bytes())
 		return
 	}
-	res, err := compactReply(rec.body.Bytes())
 	if err != nil {
 		writeError(w, provider.Responses, 502, "prediction: "+err.Error())
 		return
@@ -484,6 +666,153 @@ func (s *Server) codexPrediction(w http.ResponseWriter, r *http.Request, body []
 	}
 	p, _ := predictionJSON(messageText(res))
 	writeTitleReply(w, id, []any{predictionItem(id, p)}, res.Usage)
+}
+
+// plainPredictionMax bounds the conversation history text carried in a
+// plain-text composer_predictions fallback; the oldest turns are dropped.
+const plainPredictionMax = 64_000
+
+// predictionInputParamWords matches sanitized or wrapped error messages naming
+// Responses' input parameter (e.g. Command Code Plan's "The provider rejected
+// this request (type: invalid_request_error, param: input).", #10829).
+var predictionInputParamWords = lazyre.New(`(?i)(?:"param"|\bparam)\s*[:=]\s*['"]?input(?:\[\d+\]|\.[A-Za-z0-9_.-]+)?['"]?(?:[\s,)}\]]|$)`)
+
+// predictionInputRefused reports whether a composer_predictions upstream reply
+// rejected the request over its input items or shape, rather than an auth,
+// quota, or server failure (#10829).
+func predictionInputRefused(rec *recorder, err error) bool {
+	if inputKindRefused(rec, err) || roleRefused(rec, err) || itemNotFound(rec) || summaryTooLarge(rec) {
+		return true
+	}
+	b := rec.body.Bytes()
+	if refusesInput(rec.status, b) {
+		return true
+	}
+	switch rec.status {
+	case http.StatusBadRequest, http.StatusUnprocessableEntity, http.StatusBadGateway:
+	default:
+		if err == nil || rec.status >= 400 {
+			return false
+		}
+	}
+	if predictionInputParamWords.Match(b) {
+		return true
+	}
+	return err != nil && predictionInputParamWords.MatchString(err.Error())
+}
+
+func isMinimalUserMessage(it map[string]any) bool {
+	if len(it) > 3 {
+		return false
+	}
+	for k := range it {
+		if k != "type" && k != "role" && k != "content" {
+			return false
+		}
+	}
+	if typ, _ := it["type"].(string); typ != "message" {
+		return false
+	}
+	if role, _ := it["role"].(string); role != "user" {
+		return false
+	}
+	parts, ok := it["content"].([]any)
+	if !ok || len(parts) != 1 {
+		return false
+	}
+	p, ok := parts[0].(map[string]any)
+	if !ok || len(p) != 2 {
+		return false
+	}
+	typ, _ := p["type"].(string)
+	_, hasText := p["text"].(string)
+	return typ == "input_text" && hasText
+}
+
+// plainPrediction rewrites a composer_predictions request so the forked
+// conversation history becomes a single plain-text user message followed by
+// the prediction prompt as a user message, with previous_response_id removed.
+// Returns (body, false) when the request is already minimal plain text or
+// cannot be rewritten.
+func plainPrediction(body []byte) ([]byte, bool) {
+	q, items := compactItems(body)
+	if q == nil {
+		return body, false
+	}
+	_, hasPrev := q["previous_response_id"]
+	if len(items) == 0 {
+		if !hasPrev {
+			return body, false
+		}
+		delete(q, "previous_response_id")
+		nb, err := marshalJSON(q)
+		if err != nil {
+			return body, false
+		}
+		return nb, true
+	}
+	if !hasPrev && len(items) == 1 && isMinimalUserMessage(items[0]) {
+		return body, false
+	}
+	lastUser := -1
+	for i := len(items) - 1; i >= 0; i-- {
+		typ, _ := items[i]["type"].(string)
+		role, text := itemText(items[i])
+		if (typ == "" || typ == "message") && role == "user" && strings.TrimSpace(text) != "" {
+			lastUser = i
+			break
+		}
+	}
+	histEnd := lastUser
+	if histEnd < 0 {
+		histEnd = len(items)
+	}
+	var hist strings.Builder
+	for _, it := range items[:histEnd] {
+		role, text := itemText(it)
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		fmt.Fprintf(&hist, "[%s]\n%s\n\n", role, text)
+	}
+	var promptParts []string
+	if lastUser >= 0 {
+		for _, it := range items[lastUser:] {
+			typ, _ := it["type"].(string)
+			if typ != "" && typ != "message" {
+				continue
+			}
+			_, text := itemText(it)
+			if strings.TrimSpace(text) != "" {
+				promptParts = append(promptParts, text)
+			}
+		}
+	}
+	prompt := strings.Join(promptParts, "\n\n")
+	var out []map[string]any
+	if t := hist.String(); t != "" {
+		if len(t) > plainPredictionMax {
+			i := len(t) - plainPredictionMax
+			for i < len(t) && !utf8.RuneStart(t[i]) {
+				i++
+			}
+			t = "…\n" + t[i:]
+		}
+		out = append(out, userMessage("This is the conversation so far:\n\n"+t))
+	}
+	if prompt != "" {
+		out = append(out, userMessage(prompt))
+	}
+	if len(out) == 0 {
+		return body, false
+	}
+	q["input"], _ = json.Marshal(out)
+	delete(q, "previous_response_id")
+	nb, err := marshalJSON(q)
+	if err != nil {
+		return body, false
+	}
+	return nb, true
 }
 
 // predictionWantsObject is whether a composer_predictions request asks
@@ -509,23 +838,31 @@ func predictionWantsObject(body []byte) bool {
 		} `json:"text"`
 		Input json.RawMessage `json:"input"`
 	}
-	if json.Unmarshal(body, &q) != nil {
+	if decodeJSONView(body, &q) != nil {
 		return true
 	}
 	if _, ok := q.Text.Format.Schema.Properties["suggestion"]; ok {
 		return true
 	}
-	var items []map[string]any
-	if json.Unmarshal(q.Input, &items) != nil {
+	var items []json.RawMessage
+	objects := decodePart(q.Input, &items, shareRaw) == nil
+	for _, it := range items {
+		objects = objects && (it[0] == '{' || it[0] == 'n')
+	}
+	if !objects {
 		var one string
 		if json.Unmarshal(q.Input, &one) == nil {
 			return strings.Contains(one, `"suggestion"`)
 		}
 		return true
 	}
-	for i := len(items) - 1; i >= 0; i-- {
-		typ, _ := items[i]["type"].(string)
-		role, text := itemText(items[i])
+	for _, raw := range slices.Backward(items) {
+		var it map[string]any
+		if json.Unmarshal(raw, &it) != nil {
+			return true
+		}
+		typ, _ := it["type"].(string)
+		role, text := itemText(it)
 		if (typ != "" && typ != "message") || (role != "user" && role != "developer" && role != "system") {
 			break
 		}
@@ -727,6 +1064,30 @@ func messageText(res compactResult) string {
 	return said.String()
 }
 
+// titleCallItems is a title reply's calls of the title hook's tool
+// (codexTitleTool) as Responses function_call items: call_id, name and
+// arguments as the model made them, the item id minted as a normal turn's
+// is (itemPrefix). The wrapper rebuilds the reply by hand and dropped
+// them, so a hook never saw its tool called (#4942). A call of any other
+// tool is no title, and is not handed to Codex on its title thread.
+func titleCallItems(out []compactOutput) []any {
+	var items []any
+	for _, o := range out {
+		if o.Type != "function_call" || o.Name != codexTitleTool {
+			continue
+		}
+		callID := o.CallID
+		if callID == "" {
+			callID = "call_" + newID()
+		}
+		item := map[string]any{"type": "function_call", "status": "completed",
+			"call_id": callID, "name": o.Name, "arguments": o.Arguments}
+		item["id"] = itemPrefix(item) + newID()
+		items = append(items, item)
+	}
+	return items
+}
+
 // noTitle is why an answer to a title request gave Codex no title: what
 // the Routing and Usage views say of it, with the start of what the model
 // said.
@@ -853,7 +1214,7 @@ func titleShapeOf(body []byte) titleShape {
 			} `json:"format"`
 		} `json:"text"`
 	}
-	json.Unmarshal(body, &q)
+	decodeJSONView(body, &q)
 	return q.Text.Format.Schema
 }
 

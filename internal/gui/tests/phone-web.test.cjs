@@ -97,7 +97,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     assert.ok(nav.y >= actions.y + actions.height - 1 && nav.y >= brand.y + brand.height - 1, "the tabs are under the magpie and the icons");
     assert.ok(Math.abs(nav.y + nav.height - vh) <= 1, `the tabs are at the window's foot: ${nav.y + nav.height} of ${vh}`);
     assert.ok(nav.width >= top.width - 1, `the tabs take the window's width: ${nav.width} of ${top.width}`);
-    const tab = await page.locator("#nav button").first().evaluate((b) => [parseFloat(getComputedStyle(b).fontSize), b.getBoundingClientRect().height, getComputedStyle(b.querySelector(".nav-ic")).display]);
+    // a page's tab: a heading's fold is a button too, unseen here (pluginfold.js)
+    const tab = await page.locator("#nav > button[data-view]").first().evaluate((b) => [parseFloat(getComputedStyle(b).fontSize), b.getBoundingClientRect().height, getComputedStyle(b.querySelector(".nav-ic")).display]);
     assert.ok(tab[0] >= 10 && tab[1] >= 44 && tab[2] !== "none", `a tab is readable and tappable, with its mark: ${tab}`);
     const on = await box(page, "#nav > button.on:not(.tb-over)"); // a page under More hides its own tab
     assert.ok(on && on.x >= nav.x - 1 && on.x + on.width <= nav.x + nav.width + 1, "Plugins, open, is marked in sight (More while it is past the fifth)");
@@ -120,8 +121,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const v = document.querySelector("#view-settings");
       v.append(Object.assign(document.createElement("div"), { style: "height:3000px;flex:none" }));
       const frame = () => new Promise((r) => requestAnimationFrame(r));
-      // magpie reads only that a touch happened (WebKit makes no Touch here)
-      const touch = (type) => v.dispatchEvent(new Event(type, { bubbles: true }));
+      // WebKit makes no Touch here, so the finger is a plain object
+      const touch = (type) => v.dispatchEvent(Object.assign(new Event(type, { bubbles: true }), { touches: type === "touchend" ? [] : [{ clientY: 400 }] }));
       touch("touchstart");
       for (let i = 1; i <= 5; i++) { touch("touchmove"); v.scrollTop += 20; await frame(); }
       touch("touchend");
@@ -141,8 +142,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const v = document.querySelector("#view-settings");
       const frame = () => new Promise((r) => requestAnimationFrame(r));
       const was = v.scrollTop;
-      v.dispatchEvent(new Event("touchstart", { bubbles: true }));
-      v.dispatchEvent(new Event("touchend", { bubbles: true }));
+      v.dispatchEvent(Object.assign(new Event("touchstart", { bubbles: true }), { touches: [{ clientY: 400 }] }));
+      v.dispatchEvent(Object.assign(new Event("touchend", { bubbles: true }), { touches: [] }));
       v.querySelector(".row.pref").click();
       v.scrollTop -= 200;
       await frame();
@@ -151,6 +152,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       return [was, v.scrollTop];
     });
     assert.equal(tap[1], tap[0], "a tap's click is no flick");
+    assert.deepEqual(page.errors, []);
     await page.context().close();
   });
 

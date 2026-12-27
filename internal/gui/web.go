@@ -24,6 +24,7 @@ import (
 	"github.com/klauspost/compress/gzhttp"
 	"github.com/klauspost/compress/gzip"
 
+	"github.com/yetone/magpie/internal/duplex"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/proc"
@@ -142,6 +143,7 @@ func StartWeb(addr, version string) (*Web, error) {
 	if box != nil {
 		w.BoxLink = gateway.LazyCatURL() + "/"
 	}
+	rotateWallpaperDir()
 	w.srv = &http.Server{
 		Handler:           webServed(port, key, where, box, Handler(webHost{quit}, startBackend())),
 		ReadHeaderTimeout: 30 * time.Second,
@@ -293,7 +295,7 @@ func webGuard(cookie, key, where string, box boxSignIn, next http.Handler) http.
 	}
 	signIn := func(rw http.ResponseWriter, r *http.Request, back string) {
 		setCookie(rw, r)
-		http.Redirect(rw, r, back, http.StatusSeeOther)
+		http.Redirect(rw, r, webMountPath()+back, http.StatusSeeOther)
 	}
 	// passkeys sign in to the key as pasting it does (passkey.go)
 	pk := &passkeyPage{key: key}
@@ -366,7 +368,7 @@ func webGuard(cookie, key, where string, box boxSignIn, next http.Handler) http.
 			}
 			log.Printf("magpie web: %s signed in with the passkey %q", gateway.PeerText(r), c.Name)
 			setCookie(rw, r)
-			writeJSON(rw, map[string]string{"back": back})
+			writeJSON(rw, map[string]string{"back": webMountPath() + back})
 			return
 		}
 		// A browser can hold more than one cookie of this name (one set
@@ -469,7 +471,8 @@ func webTurnedAwayAt(rw http.ResponseWriter, r *http.Request, back, why, where s
 	if pk != nil && pk.hasAny() {
 		passkey = webPasskeyPart
 	}
-	fmt.Fprintf(rw, webTurnedAwayPage, webLogo(), html.EscapeString(why), webSignInPath, html.EscapeString(where), html.EscapeString(back), passkey)
+	mount := html.EscapeString(webMountPath())
+	fmt.Fprintf(rw, webTurnedAwayPage, webLogo(), html.EscapeString(why), mount, mount+webSignInPath, html.EscapeString(where), html.EscapeString(back), passkey)
 }
 
 // webPasskeyPart is the sign-in page's passkey button, hidden until its
@@ -477,7 +480,7 @@ func webTurnedAwayAt(rw http.ResponseWriter, r *http.Request, back, why, where s
 // what it needs where it can't. The form's back is where it returns to.
 const webPasskeyPart = `<div class="pk"><button type="button" id="pk" class="alt" hidden>Sign in with passkey</button><p id="pkno" class="note" hidden></p><p id="pkerr" class="note err" hidden></p></div>
 <script>(function(){
-var b=document.getElementById('pk'),no=document.getElementById('pkno'),er=document.getElementById('pkerr'),h=location.hostname;
+var b=document.getElementById('pk'),no=document.getElementById('pkno'),er=document.getElementById('pkerr'),h=location.hostname,mount=document.querySelector('form').dataset.mount;
 if(/^[0-9.]+$/.test(h)||h.indexOf(':')>=0||h.charAt(0)==='['||!window.isSecureContext){no.textContent='Passkeys need https at a name: open this page through tailscale serve, a proxy with TLS, or MAGPIE_TLS_CERT.';no.hidden=false;return}
 if(!window.PublicKeyCredential||!navigator.credentials)return;
 function enc(a){a=new Uint8Array(a);var s='';for(var i=0;i<a.length;i++)s+=String.fromCharCode(a[i]);return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')}
@@ -487,12 +490,12 @@ b.hidden=false;
 b.onclick=async function(){
 say('');b.disabled=true;
 try{
-var r=await fetch('` + passkeyOptionsPath + `',{method:'POST'}),o=await r.json();
+var r=await fetch(mount+'` + passkeyOptionsPath + `',{method:'POST'}),o=await r.json();
 if(!r.ok)throw new Error(o.error||r.statusText);
 var c=await navigator.credentials.get({publicKey:{challenge:dec(o.challenge),rpId:h,timeout:o.timeout,userVerification:o.userVerification}});
 if(!c)return;
 var back=document.querySelector('input[name=back]').value;
-r=await fetch('` + passkeySignInPath + `',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:c.id,clientDataJSON:enc(c.response.clientDataJSON),authenticatorData:enc(c.response.authenticatorData),signature:enc(c.response.signature),back:back})});
+r=await fetch(mount+'` + passkeySignInPath + `',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:c.id,clientDataJSON:enc(c.response.clientDataJSON),authenticatorData:enc(c.response.authenticatorData),signature:enc(c.response.signature),back:back})});
 o=await r.json();
 if(!r.ok)throw new Error(o.error||r.statusText);
 location.replace(o.back||'/');
@@ -534,7 +537,7 @@ button:disabled{opacity:.6;cursor:default}
 </style></head>
 <body><main><div class="brand">%s<span>magpie</span></div>
 <div class="card"><h1>Sign in</h1><p class="why">%s</p>
-<form method="post" action="%s"><label for="key">Paste the key, %s:</label><input type="hidden" name="back" value="%s"><div class="row"><input type="password" id="key" name="key" autocomplete="current-password" autofocus required><button type="submit">Sign in</button></div></form>%s</div></main></body></html>`
+<form method="post" data-mount="%s" action="%s"><label for="key">Paste the key, %s:</label><input type="hidden" name="back" value="%s"><div class="row"><input type="password" id="key" name="key" autocomplete="current-password" autofocus required><button type="submit">Sign in</button></div></form>%s</div></main></body></html>`
 
 // webLogo is the brand's bird as index.html draws it, read once from the
 // build's own index.html so the two never differ; "" when it can't be found.
@@ -589,6 +592,20 @@ func PageAt() string {
 	return strings.TrimRight(u.String(), "/")
 }
 
+// webMountPath is the escaped public path a reverse proxy strips before
+// forwarding requests. A redirect must put it back.
+func webMountPath() string {
+	u, err := url.Parse(PageAt())
+	if err != nil {
+		return ""
+	}
+	mount := strings.TrimRight(u.EscapedPath(), "/")
+	if strings.HasPrefix(mount, "//") {
+		return ""
+	}
+	return mount
+}
+
 // LANAddrs are this computer's addresses on the local network, for the
 // links to print when the page is served there: MAGPIE_PUBLIC_URL's host
 // when set (in a container, whose own addresses the network can't reach),
@@ -605,7 +622,26 @@ func LANAddrs() []string {
 // routes, judged by the gateway (onePort) and never by box, and the page
 // and its API behind the allow list and the key, or box's sign-in.
 func webServed(port, key, where string, box boxSignIn, page http.Handler) http.Handler {
-	return closesWhenDraining(onePort(gateway.AllowGuard(gateway.ClientCertGuard(webHandler(port, key, where, box, page)))))
+	return closesWhenDraining(onePort(webSignedIn("magpie_web_"+port, key, box), gateway.AllowGuard(gateway.ClientCertGuard(webHandler(port, key, where, box, page)))))
+}
+
+// webSignedIn: a request carries the page's sign-in as webGuard takes it,
+// a cookie (named cookie) that holds key, or box's sign-in. onePort asks
+// it only to choose where a tab opening an artifact goes; webGuard judges
+// the request again there.
+func webSignedIn(cookie, key string, box boxSignIn) func(*http.Request) bool {
+	return func(r *http.Request) bool {
+		for _, c := range r.CookiesNamed(cookie) {
+			if subtle.ConstantTimeCompare([]byte(c.Value), []byte(key)) == 1 {
+				return true
+			}
+		}
+		if box != nil {
+			why, _ := box(r)
+			return why == ""
+		}
+		return false
+	}
 }
 
 // closesWhenDraining has each reply the page port gives while this
@@ -788,10 +824,13 @@ func ownWeb(w Windows) bool { _, ok := w.(webHost); return ok }
 // allow list and key. So does an artifact's address (/a/<ref>/) while
 // magpie isn't on the network, where the gateway opens it to no other
 // computer: the browser signed in to the page opens it there
-// (webArtifactLinks, #7665).
-func onePort(page http.Handler) http.Handler {
+// (webArtifactLinks, #7665). On the network (the Docker image), a tab
+// signed in to the page (signedIn) opens it there too, with its runtime
+// (webArtifactPages); one with the link alone reads the gateway's shared
+// copy.
+func onePort(signedIn func(*http.Request) bool, page http.Handler) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		if !gateway.ClientPath(r.URL.Path) || strings.HasPrefix(r.URL.Path, gateway.ArtifactPagePath) && !gateway.ArtifactsOpenAway() {
+		if !gateway.ClientPath(r.URL.Path) || strings.HasPrefix(r.URL.Path, gateway.ArtifactPagePath) && (!gateway.ArtifactsOpenAway() || webArtifactTab(r) && signedIn(r)) {
 			page.ServeHTTP(rw, r)
 			return
 		}
@@ -800,7 +839,7 @@ func onePort(page http.Handler) http.Handler {
 			gw.Front().ServeHTTP(rw, r)
 			return
 		}
-		toGateway.ServeHTTP(rw, r)
+		duplex.Serve(toGateway, rw, r)
 	})
 }
 

@@ -26,8 +26,8 @@ const groups = () => ({
 });
 
 const words = {
-  en: { edit: "Edit", save: "Save", off: "glm-5 (off)", up: "Up" },
-  zh: { edit: "编辑", save: "保存", off: "glm-5 (关闭)", up: "上移" },
+  en: { edit: "Edit", save: "Save", off: "glm-5 (off)" },
+  zh: { edit: "编辑", save: "保存", off: "glm-5 (关闭)" },
 };
 
 function serve(lang, posts) {
@@ -72,7 +72,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.goto("http://magpie.test/?view=groups");
       const card = page.locator(".rt-group", { hasText: "Sol" });
       await card.waitFor();
-      assert((await card.locator(".mem").textContent()).includes(w.off), "the card says the member is off");
+      assert((await card.locator(".mem:not(.rt-gsave)").textContent()).includes(w.off), "the card says the member is off");
 
       await card.locator("button", { hasText: w.edit }).click();
       const ed = page.locator(".rt-gedit");

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,9 +29,10 @@ var artifactUploads = newMinuteLimit(artifactUploadMost)
 
 // artifactAssetsCall is a list or a delete, as runtime.js sends it.
 type artifactAssetsCall struct {
-	Token string `json:"t"`
-	Op    string `json:"op"`
-	Ref   string `json:"ref"`
+	Token  string `json:"t"`
+	Op     string `json:"op"`
+	Ref    string `json:"ref"`
+	Cursor string `json:"cursor"`
 }
 
 // artifactAssetError maps the store's refusals onto the codes a page
@@ -53,8 +55,12 @@ func artifactAssetError(w http.ResponseWriter, err error) {
 	}
 }
 
-func artifactAssetJSON(a artifact.Asset) map[string]any {
-	return map[string]any{"id": a.ID, "url": artifact.BlobPath + a.ID, "contentType": a.ContentType, "sizeBytes": a.Size, "createdAt": a.Created.Format(time.RFC3339)}
+// artifactAssetJSON is asset a as the page is told it. Its url is
+// artifact.BlobPath<id> on this computer; for a browser signed in to
+// magpie web it is under the page's own token folder (artifactAssetAt),
+// since Chrome sends a sandboxed frame's images without the sign-in.
+func artifactAssetJSON(r *http.Request, a artifact.Asset) map[string]any {
+	return map[string]any{"id": a.ID, "url": artifactAssetAt(r) + a.ID, "contentType": a.ContentType, "sizeBytes": a.Size, "createdAt": a.Created.Format(time.RFC3339)}
 }
 
 // artifactUpload stores the body as one of the page's assets. The page
@@ -76,7 +82,7 @@ func (s *Server) artifactUpload(w http.ResponseWriter, r *http.Request) {
 		artifactAPIError(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("an asset is at most %d MiB", artifact.MaxAsset>>20))
 		return
 	}
-	if !artifactUploads.allow(a.ID, time.Now()) {
+	if !artifactUploads.allow(a.ID) {
 		artifactAPIError(w, http.StatusTooManyRequests, "rate_limited", fmt.Sprintf("a page uploads at most %d assets a minute", artifactUploadMost))
 		return
 	}
@@ -86,7 +92,7 @@ func (s *Server) artifactUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(artifactAssetJSON(*got))
+	json.NewEncoder(w).Encode(artifactAssetJSON(r, *got))
 }
 
 // artifactAssets lists the page's assets or deletes one.
@@ -112,15 +118,33 @@ func (s *Server) artifactAssets(w http.ResponseWriter, r *http.Request) {
 			artifactAssetError(w, err)
 			return
 		}
-		out := make([]map[string]any, 0, len(list))
-		for _, x := range list {
-			out = append(out, artifactAssetJSON(x))
+		const pageSize = 100
+		offset := 0
+		if c.Cursor != "" {
+			if o, err := strconv.Atoi(c.Cursor); err == nil && o >= 0 {
+				offset = o
+			}
+		}
+		if offset > len(list) {
+			offset = len(list)
+		}
+		end := min(offset+pageSize, len(list))
+		out := make([]map[string]any, 0, end-offset)
+		for _, x := range list[offset:end] {
+			out = append(out, artifactAssetJSON(r, x))
+		}
+		resp := map[string]any{"assets": out, "usage": u}
+		if end < len(list) {
+			resp["next"] = strconv.Itoa(end)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"assets": out, "usage": u})
+		json.NewEncoder(w).Encode(resp)
 	case "delete":
 		// an id, or the url upload and list gave
 		aid := strings.TrimPrefix(c.Ref, artifact.BlobPath)
+		if _, after, ok := strings.Cut(c.Ref, artifactAssetDir); ok {
+			aid = after
+		}
 		deleted, err := artifact.DeleteAsset(a.ID, aid)
 		if err != nil {
 			artifactAssetError(w, err)
@@ -138,8 +162,8 @@ func (s *Server) artifactAssets(w http.ResponseWriter, r *http.Request) {
 // opaque origin, no scripts), so not even an SVG runs at the gateway's
 // own origin; a PDF is left to the browser's viewer.
 func (s *Server) artifactBlob(w http.ResponseWriter, r *http.Request) {
-	if !local(r) || !loopbackHost(r.Host) {
-		http.Error(w, "an artifact's assets open in a browser on this computer, at "+URL(), http.StatusForbidden)
+	if !artifactViewerOK(r) {
+		http.Error(w, "an artifact's assets open in "+artifactViewerWhere(), http.StatusForbidden)
 		return
 	}
 	p, a, err := artifact.BlobFile(r.PathValue("id"))
@@ -147,6 +171,11 @@ func (s *Server) artifactBlob(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	serveAsset(w, r, p, a)
+}
+
+// serveAsset serves asset a, from file p.
+func serveAsset(w http.ResponseWriter, r *http.Request, p string, a *artifact.Asset) {
 	f, err := os.Open(p)
 	if err != nil {
 		http.NotFound(w, r)

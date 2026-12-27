@@ -31,6 +31,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -82,6 +83,7 @@ type CarryResult struct {
 // convertsTo are the agents a session of an agent can be converted for,
 // in the order they are offered.
 var convertsTo = map[string][]string{
+	"kirocrew": {"codex", "claude", "pi"},
 	"claude":   {"codex", "opencode", "grok", "pi", "omp"},
 	"codex":    {"claude", "opencode", "grok", "pi", "omp"},
 	"opencode": {"claude", "codex", "grok", "pi", "omp"},
@@ -100,42 +102,64 @@ var convertsTo = map[string][]string{
 
 // agentThere says whether an agent is installed: its command, or its folder.
 // A var so tests can say. Answers are kept a little while, as the listing
-// asks it of every session on every read.
+// asks it of every session on every read, and only for the places they
+// were looked for in: an answer kept by the agent's name alone was given
+// for another folder, HOME or PATH for up to thereFor (#9593), so one
+// listing offered a carry the next didn't.
 var agentThere = func(agent string) bool {
-	thereMu.Lock()
-	defer thereMu.Unlock()
-	if t, ok := thereAt[agent]; ok && time.Since(t.at) < 30*time.Second {
-		return t.ok
-	}
-	ok := false
+	dir := ""
 	switch agent {
 	case "claude":
-		ok = lookOK("claude") || dirOK(ClaudeDir())
+		dir = ClaudeDir()
 	case "codex":
-		ok = lookOK("codex") || dirOK(CodexDir())
+		dir = CodexDir()
 	case "opencode":
-		// a session is made by OpenCode's own importer
-		ok = lookOK("opencode")
+		// a session is made by OpenCode's own importer: no folder
 	case "grok":
-		ok = lookOK("grok") || dirOK(GrokDir())
+		dir = GrokDir()
 	case "pi":
-		ok = lookOK("pi") || dirOK(PiDir())
+		dir = PiDir()
 	case "omp":
-		ok = lookOK("omp") || dirOK(OmpDir())
+		dir = OmpDir()
+	default:
+		return false
 	}
-	thereAt[agent] = there{ok, time.Now()}
+	home, _ := os.UserHomeDir()
+	where := thereWhere{dir, home, os.Getenv("PATH")}
+	thereMu.Lock()
+	defer thereMu.Unlock()
+	if t, ok := thereAt[agent]; ok && t.where == where && time.Since(t.at) < thereFor {
+		return t.ok
+	}
+	ok := lookOK(agent) || dir != "" && dirOK(dir)
+	thereAt[agent] = there{ok, time.Now(), where}
 	return ok
 }
 
+// thereFor is how long agentThere's answer for one place stands.
+const thereFor = 30 * time.Second
+
+// thereWhere is where agentThere looked: the agent's folder, and the home
+// and PATH its command is found by (lookOK).
+type thereWhere struct{ dir, home, path string }
+
 type there struct {
-	ok bool
-	at time.Time
+	ok    bool
+	at    time.Time
+	where thereWhere
 }
 
 var (
 	thereMu sync.Mutex
 	thereAt = map[string]there{}
 )
+
+// forgetThere lets agentThere's answers go: a new start (Reset) looks again.
+func forgetThere() {
+	thereMu.Lock()
+	clear(thereAt)
+	thereMu.Unlock()
+}
 
 // lookOK says whether a command is installed, found as the Agents page
 // finds an agent's (agent's binAt): on magpie's PATH, else in a folder a
@@ -154,14 +178,25 @@ var (
 )
 
 type carryKey struct {
-	path, to string
-	size     int64
-	mod      time.Time
+	path, to, cwd string
+	crew          [sha256.Size]byte
+	size          int64
+	mod           time.Time
 }
+
+// ErrCarryFolder asks the desktop to pick the project for the new
+// session when Crew's project is remote, absent or has moved.
+var ErrCarryFolder = errors.New("choose an existing project folder to continue this Kiro Crew session")
 
 // CarryOver converts a session for the agent to (one carries offers it
 // with Convert), and says how to open the new one.
 func CarryOver(s Session, to string) (CarryResult, error) {
+	return CarryOverInFolder(s, to, "")
+}
+
+// CarryOverInFolder accepts a local project selected by the desktop
+// picker for Crew. With no selection the current header decides.
+func CarryOverInFolder(s Session, to, folder string) (CarryResult, error) {
 	if !Reads(s.Agent) {
 		return CarryResult{}, ErrNotRead
 	}
@@ -177,7 +212,25 @@ func CarryOver(s Session, to string) (CarryResult, error) {
 	// an OpenCode session's path is its database's and #<id>: the session's
 	// own time stands for its file's
 	key := carryKey{path: s.Path, to: to, mod: s.Last}
-	if st, err := os.Stat(s.Path); err == nil {
+	var items []carryItem
+	var err error
+	if s.Agent == "kirocrew" {
+		h, turns, readErr := kiroCrewCarryItems(s.Path, &key)
+		if readErr != nil {
+			return CarryResult{}, readErr
+		}
+		items = turns
+		s.Cwd = h.LocalProject()
+		if folder != "" {
+			s.Cwd = folder
+		}
+		if !filepath.IsAbs(s.Cwd) || strings.ContainsAny(s.Cwd, "\x00\r\n") || !dirOK(s.Cwd) {
+			return CarryResult{}, ErrCarryFolder
+		}
+		// The same transcript can be opened in different chosen projects.
+		key.cwd = s.Cwd
+		key.mod = time.Time{} // keyed by content, independent of the listing's time
+	} else if st, err := os.Stat(s.Path); err == nil {
 		key.size, key.mod = st.Size(), st.ModTime()
 	} else if s.Agent != "opencode" {
 		return CarryResult{}, err
@@ -189,8 +242,6 @@ func CarryOver(s Session, to string) (CarryResult, error) {
 			return r, nil
 		}
 	}
-	var items []carryItem
-	var err error
 	switch s.Agent {
 	case "claude", "qoder", "qoder-cn":
 		items, err = claudeCarryItems(s.Path)

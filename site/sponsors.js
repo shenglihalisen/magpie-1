@@ -13,7 +13,7 @@
 // the page need not show it.
 export const SPONSORS = [
   { id: "yylx", home: "https://app.yylx.io/register?aff=YETONE" },
-  { id: "apinebula", home: "https://apinebula.ai/ref/Gs54HwyB", readme: "https://apinebula.ai/ref/qmXqFGpr" },
+  { id: "apinebula", home: "https://apinebula.cc/ref/Gs54HwyB", readme: "https://apinebula.ai/ref/qmXqFGpr" },
   { id: "zerotoken", readme: "https://zzq.si/go/22zuh4a" },
   { id: "kimi", readme: "https://www.kimi.ai/code?aff=magpie" },
   { id: "kimi-cn", readme: "https://www.kimi.com/code?aff=magpie" },
@@ -24,5 +24,6 @@ export const SPONSORS = [
   { id: "aigocode", home: "https://www.aigocode.net/invite/MAGPIE?utm_source=magpie&utm_medium=home", readme: "https://www.aigocode.net/invite/MAGPIE?utm_source=magpie&utm_medium=readme" },
   { id: "modelgo", home: "https://modelgo.ai/?utm_source=magpie&utm_medium=sponsorship&utm_content=home&campaign_id=magpie&ad_group_id=home", readme: "https://modelgo.ai/?utm_source=magpie&utm_medium=sponsorship&utm_content=readme&campaign_id=magpie&ad_group_id=readme" },
   { id: "x6ai", readme: "https://console.x6.ai/register?code=gkSc9RGu" },
-  { id: "ccodes", home: "https://www.ccodes.dev/?utm_source=magpie&utm_medium=home", readme: "https://www.ccodes.dev" },
+  { id: "ccodes", home: "https://www.ccodes.dev/?utm_source=magpie&utm_medium=home", homeEnded: "2026-12-26", readme: "https://www.ccodes.dev" },
+  { id: "packyapi", readme: "https://www.packyapi.net/register?aff=VU4a" },
 ];

@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -685,6 +686,74 @@ func TestPluginCheckinOthersSettledForTheDay(t *testing.T) {
 	}
 }
 
+// #9960 (IceCodeNew; new_niu_ma on X): AI Studio's first monthly credits
+// wait on the user picking a billing account and accepting its terms,
+// which a plugin never does for them. Its action_required is not a claim
+// (Checked is false) and not a failure, so the loop, rechecked plugins'
+// too, leaves it for the Beijing day, before noon as after (not
+// provisional); a press asks the vendor again, the user having acted;
+// the next day asks again.
+func TestPluginCheckinActionRequiredWaitsOnTheUser(t *testing.T) {
+	for _, id := range []string{"fakeco", "qoder", "zcode"} {
+		for _, at := range []int{9, 15} { // Beijing hours
+			t.Run(fmt.Sprintf("%s/%02d", id, at), func(t *testing.T) {
+				claudeHome(t)
+				now := time.Date(2026, 12, 12, at, 0, 0, 0, beijing)
+				outcome, calls := CheckinActionRequired, 0
+				p := pluginCheckinCounter(id, &outcome, &calls)
+				run := func(press bool) WorkBuddyCheckin {
+					t.Helper()
+					got := p.checkiner(func() time.Time { return now }).checkinNow(context.Background(), press)
+					if len(got) != 1 {
+						t.Fatalf("at %s: %+v", now, got)
+					}
+					return got[0]
+				}
+				if r := run(false); r.Outcome != CheckinActionRequired || r.Checked() || r.Offline || r.Again || calls != 1 {
+					t.Fatalf("first ask: %+v after %d asks", r, calls)
+				}
+				outcome = CheckinClaimed
+				for _, step := range []time.Duration{31 * time.Minute, wbCheckinRetry, 2 * time.Hour} {
+					now = now.Add(step)
+					if r := run(false); r.Outcome != CheckinActionRequired || r.Again || calls != 1 {
+						t.Fatalf("loop at %s: %+v after %d asks; want action_required kept after 1", now.In(beijing).Format(time.TimeOnly), r, calls)
+					}
+				}
+				// the user acted and pressed: asked at once
+				if r := run(true); r.Outcome != CheckinClaimed || calls != 2 {
+					t.Fatalf("press: %+v after %d asks", r, calls)
+				}
+				outcome = CheckinActionRequired
+				now = time.Date(2026, 12, 13, at, 0, 0, 0, beijing)
+				if run(false); calls != 3 {
+					t.Fatalf("the next day: %d asks, want 3", calls)
+				}
+				// still not done: a press asks again, and gets it again
+				if r := run(true); r.Outcome != CheckinActionRequired || calls != 4 {
+					t.Fatalf("a press before acting: %+v after %d asks", r, calls)
+				}
+			})
+		}
+	}
+}
+
+// A plugin's action_required reaches magpie as it said it, with its
+// message, through the real host, which says it takes the outcome
+// (magpie.checkinActionRequired) for the plugin to feature-detect (#9960).
+func TestPluginCheckinActionRequiredThroughTheHost(t *testing.T) {
+	pluginCheckinSandbox(t, "ck-action")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	rs := CheckInPlugins(ctx, "fakeco")
+	if len(rs) != 1 {
+		t.Fatalf("answers: %+v", rs)
+	}
+	r := rs[0]
+	if r.Outcome != CheckinActionRequired || r.Msg != "pick a billing account and accept the terms at https://fake.example/credits" || r.Checked() || r.Offline {
+		t.Fatalf("ck-action: %+v", r)
+	}
+}
+
 // #3326 (connoryang331): at 00:00:28 Beijing AutoClaw CN, WorkBuddy,
 // CodeArts, Trae CN, MiniMax and Raccoon answered "already in" (done) for
 // accounts whose day's credits were still to claim; magpie kept it as the
@@ -764,10 +833,26 @@ func TestPluginCheckinEarlyDoneAskedAgain(t *testing.T) {
 		outcome, calls := CheckinClaimed, 0
 		// Qoder's is rechecked after a claim, and then answers done
 		p := pluginCheckinCounter("qoder", &outcome, &calls)
+		do := p.accounts[0].do
+		p.accounts[0].do = func(ctx context.Context) WorkBuddyCheckin {
+			r := do(ctx)
+			if r.Outcome == CheckinClaimed {
+				r.Credit, r.Streak = 100, 3
+			}
+			return r
+		}
 		run(p, early, false)
 		outcome = CheckinDone
-		if r := run(p, early.Add(wbCheckinEvery), false); r.Outcome != CheckinDone || r.Again || r.Claimed.IsZero() || calls != 2 {
+		r := run(p, early.Add(wbCheckinEvery), false)
+		if r.Outcome != CheckinDone || r.Again || r.Claimed.IsZero() || calls != 2 {
 			t.Fatalf("done after the claim: %+v after %d asks", r, calls)
+		}
+		// and still says what the claim gave, on the card and as kept
+		if r.Credit != 100 || r.Streak != 3 {
+			t.Fatalf("done after the claim lost its credit: %+v", r)
+		}
+		if k := shownCheckins(pluginCheckinPath())["qoder|ann"]; k.Credit != 100 || k.Streak != 3 {
+			t.Fatalf("kept: %+v", k)
 		}
 	})
 }
@@ -920,5 +1005,29 @@ func TestLoginCheckinsPressOneAccount(t *testing.T) {
 	// another provider's accounts are not marked
 	if q := LoginCheckins("codex", map[string]SubscriptionQuota{a.User: {}})[a.User]; q.Checkins || q.CheckinKey != "" {
 		t.Fatalf("codex: %+v", q)
+	}
+}
+
+// plugins#2220: a captcha's message is said beside the outcome, in place
+// of magpie's "in its own app", so the host holds it to an action
+// message's 300 characters, as plain text: a plugin can't fill the card.
+func TestPluginCheckinMessageHeldToAnActions(t *testing.T) {
+	pluginCheckinSandbox(t, "ck-captcha-long")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	s := settings.Load()
+	s.PluginCheckins = map[string]bool{"fakeco": true}
+	if err := settings.Save(s); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, beijing)
+	loop := pluginCheckiner{now: func() time.Time { return now }, only: func(id string) bool { return PluginCheckinOn(settings.Load(), id) }}
+	rs := loop.checkinNow(ctx, false)
+	if len(rs) != 1 || rs[0].Outcome != CheckinCaptcha || rs[0].By != "plugin:fakeco" {
+		t.Fatalf("answers: %+v", rs)
+	}
+	want := strings.Repeat("claim it at https://example.test/claim ", 20)[:300]
+	if rs[0].Msg != want {
+		t.Fatalf("message (%d characters): %q, want its first 300", len(rs[0].Msg), rs[0].Msg)
 	}
 }

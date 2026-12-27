@@ -91,7 +91,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.waitForFunction((v) => !document.querySelector(v).hasAttribute("aria-busy"), view);
         return sent.filter((x) => x.path === "/api/library/instructions/save");
       };
-      return { ctx, page, posted };
+      return { ctx, page, posted, sent };
     };
     for (const lang of Object.keys(words)) for (const width of [980, 420]) {
       await t.test(`${lang} at ${width}px`, async () => {
@@ -126,13 +126,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // both on, Work for Codex alone: the head names both, Work's row
         // names Codex, and its chips add Claude Code or switch it off
         {
-          const { ctx, page, posted } = await open(lang, width, library(true, ["codex"]));
+          const { ctx, page, posted, sent } = await open(lang, width, library(true, ["codex"]));
           assert.equal((await page.locator(`${view} .lib-reads`).textContent()).trim(), w.both);
           const work = page.locator(`${view} .lib-set`).nth(1);
           assert.deepEqual(await work.locator(".lib-setfor .lib-ag[aria-pressed=\"true\"]").evaluateAll((cs) => cs.map((c) => c.dataset.agent)), ["codex"]);
           assert.equal(await page.locator(`${view} .lib-set`).nth(0).locator(".lib-setfor").count(), 0, "a set for every agent names none");
           await work.click();
-          const chips = page.locator(`${view} .lib-setagents .lib-ag`);
+          const chips = page.locator(`${view} .lib-setagents .lib-ag[data-agent]`);
           await chips.first().waitFor();
           assert.deepEqual(await chips.evaluateAll((cs) => cs.map((c) => c.dataset.agent + ":" + c.getAttribute("aria-pressed"))), ["claude:false", "codex:true"]);
           // the row stays within the page at every width
@@ -151,6 +151,18 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           // a set on can be removed
           const rm = page.locator(`${view} .lib-detail .lib-acts button`, { hasText: w.remove }).first();
           assert.equal(await rm.isDisabled(), false);
+          // on wide windows the row's quick-delete trash button confirms inline
+          if (width >= 980) {
+            await work.hover();
+            await work.locator(".lib-set-rm").click();
+            await work.locator(".lib-set-cancel").click();
+            assert.equal(sent.filter((x) => x.path === "/api/library/instructions/save").length, 2, "Cancel sends nothing");
+            await work.hover();
+            await work.locator(".lib-set-rm").click();
+            await work.locator(".lib-set-sure").click();
+            s = await posted(3);
+            assert.deepEqual(s[2].body, { remove: "work" });
+          }
           await ctx.close();
         }
       });

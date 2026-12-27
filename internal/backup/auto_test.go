@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/profile"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
@@ -283,6 +285,7 @@ func TestAutoBackupHoldsNoSecrets(t *testing.T) {
 	s.GitHubToken, s.LANKey, s.Proxy = "ghp_SYNTHETIC_PRIVATE_TOKEN", "lan-SYNTHETIC-KEY", "http://user:proxy-SYNTHETIC-pass@10.0.0.1:8080"
 	s.PluginProxy = "socks5://user:plugin-SYNTHETIC-pass@10.0.0.2:1080"
 	s.UpdateProxy = "socks5://user:update-SYNTHETIC-pass@10.0.0.3:1080"
+	s.SyncProxy = "socks5://user:sync-SYNTHETIC-pass@10.0.0.4:1080"
 	if err := settings.Save(s); err != nil {
 		t.Fatal(err)
 	}
@@ -316,6 +319,7 @@ func TestAutoBackupHoldsNoSecrets(t *testing.T) {
 	ws.Proxy, ws.ProxyCustom = "", ""
 	ws.PluginProxy, ws.PluginProxyCustom = "", ""
 	ws.UpdateProxy, ws.UpdateProxyCustom = "", ""
+	ws.SyncProxy, ws.SyncProxyCustom = "", ""
 	want.Settings, want.Created, want.App = &ws, time.Time{}, ""
 	raw, _ := json.Marshal(want)
 	var wantBack Bundle
@@ -379,6 +383,41 @@ func TestAutoRestoreRoundTripAndUndo(t *testing.T) {
 	}
 	if ps, _ := profile.Load(); ps["work"].Fields["claude.model"] != "beta/m2" {
 		t.Fatalf("profile after the undo %+v", ps["work"])
+	}
+}
+
+// An automatic backup is this computer's own: putting one back installs the
+// plugins it has that are gone since, with nothing asked, and never in the
+// place of one here.
+func TestAutoRestorePlugins(t *testing.T) {
+	autoHome(t)
+	list := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(settings.Dir(), "plugins.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list(`{"plugins":[{"spec":"gone@1.0.0"},{"spec":"here@1.0.0"}]}`)
+	a, err := AutoTick(t0, "test")
+	if err != nil || a == nil {
+		t.Fatal(a, err)
+	}
+	list(`{"plugins":[{"spec":"here@2.0.0"}]}`)
+	old := addPlugins
+	t.Cleanup(func() { addPlugins = old })
+	var asked []string
+	addPlugins = func(ctx context.Context, es []plugin.Entry) ([]string, map[string]error) {
+		if !plugin.KeepsHere(ctx) {
+			t.Error("a restore may put a plugin in the place of one here")
+		}
+		for _, e := range es {
+			asked = append(asked, e.Spec)
+		}
+		return asked, nil
+	}
+	r, _, err := AutoRestore(a.Name, "test")
+	if err != nil || !slices.Equal(asked, []string{"gone@1.0.0"}) || !slices.Equal(r.Plugins, asked) || r.PluginsSkipped != nil {
+		t.Fatalf("installed %q, %+v, %v; want gone@1.0.0 back", asked, r, err)
 	}
 }
 

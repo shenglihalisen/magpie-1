@@ -105,25 +105,43 @@ while read -r line; do
   n=$((n+1))
   echo "told $line" >> $log
   echo '{"type":"user","uuid":"u'$$'-'$n'","sessionId":"'$sid'","message":{"role":"user","content":"x"}}' >> "$f"
-  case "$line" in *CALLTOOL*)
+  id=; name=mcp__tools__read
+  case "$line" in
+  *"read is mcp__tools__read here."*) id=toolu_B$$_$n ;;
+  *CALLTOOL*) id=toolu_R$$_$n
+    if [ -f `+logs+`/bare.on ]; then name=read; fi ;;
+  esac
+  if [ -n "$id" ]; then
     m=$((m+1))
     echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m'$$'-'$m'","model":"claude-opus-5-5","usage":{"input_tokens":1}}}}'
-    echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_R'$$'_'$n'","name":"mcp__magpie__read"}}}'
+    echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"'$id'","name":"'$name'"}}}'
     echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}}'
     echo '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
+    if [ -f `+logs+`/beside.on ]; then # and the same tool by its bare name
+      echo '{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_X'$$'_'$n'","name":"read"}}}'
+      echo '{"type":"stream_event","event":{"type":"content_block_stop","index":1}}'
+    fi
     echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}}'
     echo '{"type":"stream_event","event":{"type":"message_stop"}}'
-    echo '{"type":"assistant","uuid":"a'$$'-'$m'","sessionId":"'$sid'","message":{"id":"m'$$'-'$m'","role":"assistant","content":[{"type":"tool_use","id":"toolu_R'$$'_'$n'","name":"mcp__magpie__read","input":{}}]}}' >> "$f"
-    echo '{"type":"assistant","uuid":"a'$$'-'$m'","message":{"id":"m'$$'-'$m'","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"toolu_R'$$'_'$n'","name":"mcp__magpie__read","input":{}}]}}'
+    echo '{"type":"assistant","uuid":"a'$$'-'$m'","sessionId":"'$sid'","message":{"id":"m'$$'-'$m'","role":"assistant","content":[{"type":"tool_use","id":"'$id'","name":"'$name'","input":{}}]}}' >> "$f"
+    echo '{"type":"assistant","uuid":"a'$$'-'$m'","message":{"id":"m'$$'-'$m'","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"'$id'","name":"'$name'","input":{}}]}}'
+    if [ $name = read ]; then
+      # no tool of its goes by that name (--tools ""): Claude Code says so
+      # itself and asks the model again, which gives up in words
+      echo '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"<tool_use_error>Error: No such tool available: read. read is disabled for this session, in subagents as well as here.</tool_use_error>","is_error":true,"tool_use_id":"'$id'"}]}}'
+      say "the read tool is not available"
+      continue
+    fi
     # the call's id outside the command substitution: macOS's sh (bash
     # 3.2) reads '$$' in one as $'…' and leaves the pid out
-    call='{"tool_call_id":"toolu_R'$$'_'$n'","name":"read","arguments":{}}'
+    call='{"tool_call_id":"'$id'","name":"read","arguments":{}}'
     got=$(curl --noproxy '*' -s -m 20 -X POST -H 'Content-Type: application/json' --data "$call" "$cb")
+    echo "got $got" >> $log
     case "$got" in *"No tool can be used"*) got=refused ;; *) got=answered ;; esac
-    echo '{"type":"user","uuid":"r'$$'-'$n'","sessionId":"'$sid'","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_R'$$'_'$n'","content":"x"}]}}' >> "$f"
+    echo '{"type":"user","uuid":"r'$$'-'$n'","sessionId":"'$sid'","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"'$id'","content":"x"}]}}' >> "$f"
     say "pid $$ had $had turn $n call $got"
-    continue ;;
-  esac
+    continue
+  fi
   say "pid $$ had $had turn $n"
 done
 `)
@@ -245,6 +263,39 @@ func TestClaudeToolChoiceNoneKeepsTheTools(t *testing.T) {
 	}
 }
 
+// Claude Code's /compact sends the conversation's tools with no
+// tool_choice and asks for a summary in text. The run's model, typed the
+// ask pasted, took it for quoted material and called the client's Bash:
+// the client was handed that call, the reply had no text, and Claude Code
+// failed every compaction of the conversation with "summarization
+// produced empty response" (2026-12-01). The run is told the ask is the
+// user's, and a call it makes anyway is refused here, never shown to the
+// client.
+func TestClaudeCompactionAnswersInWords(t *testing.T) {
+	h := newPrefixHarness(t)
+	ask := "Your task is to create a detailed summary of the conversation so far. CALLTOOL"
+	conv := `[` + rmsg("user", "fix the bug") + `,` + rmsg("assistant", "done") + `,` + rmsg("user", ask) + `]`
+	answer, body := h.ask(`"tools":`+prefixTools+`,`, conv)
+	if !strings.HasSuffix(answer, " call refused") {
+		t.Errorf("the compaction's call was %q, want it refused", answer)
+	}
+	if strings.Contains(body, `"tool_use"`) || strings.Contains(body, "toolu_R") {
+		t.Errorf("the client was shown a call made in its compaction: %.800s", body)
+	}
+	told := false
+	for _, pid := range h.pids() {
+		told = told || strings.Contains(h.log(pid), "This request asks for a summary of the conversation")
+	}
+	if !told {
+		t.Errorf("no run was told the summary is the user's ask")
+	}
+	// a turn of the conversation hands its call to the client, as ever
+	_, body = h.ask(`"tools":`+prefixTools+`,`, `[`+rmsg("user", "read it. CALLTOOL")+`]`)
+	if !strings.Contains(body, `"tool_use"`) || !strings.Contains(body, `"name":"read"`) {
+		t.Errorf("a turn after the compaction was not shown its call: %.800s", body)
+	}
+}
+
 // bbfatx on X: a title or summary a client asks of a conversation
 // between its turns, with tool_choice none or no tools, went to a run of
 // its own, told the conversation whole, and that run, carrying the
@@ -275,13 +326,17 @@ func TestClaudeAsideLeavesTheConversationsRun(t *testing.T) {
 	}
 }
 
+// cutWaits makes cutWait d for the test.
+func cutWaits(t *testing.T, d time.Duration) {
+	was := cutWait.Swap(int64(d))
+	t.Cleanup(func() { cutWait.Store(was) })
+}
+
 // A branch's session is the run's lines as far as the one it is cut
 // after, each its own session's; a line still being written is not there
 // yet, and one never written is an error, not a branch of the whole.
 func TestClaudeCutSessionCopiesAsFarAsTheLine(t *testing.T) {
-	was := cutWait
-	cutWait = 50 * time.Millisecond
-	t.Cleanup(func() { cutWait = was })
+	cutWaits(t, 50*time.Millisecond)
 	dirs := []string{t.TempDir(), t.TempDir()}
 	lines := `{"type":"user","uuid":"a","sessionId":"S"}` + "\n" +
 		`{"type":"assistant","parentUuid":"b","uuid":"b","sessionId":"S","message":{"content":"\"uuid\":\"c\""}}` + "\n" +
@@ -543,9 +598,7 @@ func TestClaudeShelvedSideQuestionAfterAFirstReplyOfWordsKeepsTheReply(t *testin
 // reply's lines, as it would for the line, before it cuts after the
 // earlier line, which would leave the last turn out.
 func TestClaudeCutReplyWaitsForTheReplysLines(t *testing.T) {
-	was := cutWait
-	cutWait = 5 * time.Second
-	t.Cleanup(func() { cutWait = was })
+	cutWaits(t, 5*time.Second)
 	dir := t.TempDir()
 	f := filepath.Join(dir, "S.jsonl")
 	early := `{"type":"user","uuid":"u1","sessionId":"S","message":{"role":"user","content":"hi"}}` + "\n" +
@@ -580,14 +633,12 @@ func TestClaudeCutReplyWaitsForTheReplysLines(t *testing.T) {
 // prompt suggestion and its answer out; a sub-agent's line of the same
 // id (isSidechain) is no line of the reply.
 func TestClaudeCutReplyKeepsTheWholeReply(t *testing.T) {
-	was := cutWait
-	cutWait = 50 * time.Millisecond
-	t.Cleanup(func() { cutWait = was })
+	cutWaits(t, 50*time.Millisecond)
 	dir := t.TempDir()
 	// the shape of a Claude Code 2.1.318 session, trimmed
 	rows := []string{
 		`{"parentUuid":null,"isSidechain":false,"userType":"external","cwd":"/w","sessionId":"S","version":"2.1.318","type":"user","message":{"role":"user","content":"read main.go"},"uuid":"u1","timestamp":"2026-11-03T10:00:00.000Z"}`,
-		`{"parentUuid":"u1","isSidechain":false,"userType":"external","cwd":"/w","sessionId":"S","version":"2.1.318","message":{"id":"msg_01A","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"toolu_01","name":"mcp__magpie__read","input":{"path":"main.go"}}],"stop_reason":null},"requestId":"req_1","type":"assistant","uuid":"a1","timestamp":"2026-11-03T10:00:02.000Z"}`,
+		`{"parentUuid":"u1","isSidechain":false,"userType":"external","cwd":"/w","sessionId":"S","version":"2.1.318","message":{"id":"msg_01A","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"toolu_01","name":"mcp__tools__read","input":{"path":"main.go"}}],"stop_reason":null},"requestId":"req_1","type":"assistant","uuid":"a1","timestamp":"2026-11-03T10:00:02.000Z"}`,
 		`{"parentUuid":"a1","isSidechain":false,"userType":"external","cwd":"/w","sessionId":"S","version":"2.1.318","type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_01","type":"tool_result","content":[{"type":"text","text":"package main"}]}]},"uuid":"r1","timestamp":"2026-11-03T10:00:05.000Z","toolUseResult":[{"type":"text","text":"package main"}]}`,
 		`{"parentUuid":"r1","isSidechain":false,"userType":"external","cwd":"/w","sessionId":"S","version":"2.1.318","message":{"id":"msg_01B","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"thinking","thinking":"short file","signature":"sig"}],"stop_reason":null},"requestId":"req_2","type":"assistant","uuid":"a2","timestamp":"2026-11-03T10:00:06.000Z"}`,
 		`{"parentUuid":"a2","isSidechain":true,"userType":"external","cwd":"/w","sessionId":"S","version":"2.1.318","message":{"id":"msg_01B","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"a sub-agent's"}]},"type":"assistant","uuid":"x1","timestamp":"2026-11-03T10:00:06.500Z"}`,

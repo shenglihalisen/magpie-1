@@ -28,7 +28,7 @@ const models = [
 
 const words = {
   en: { edit: "Edit", save: "Save", add: "Add another model", in: "in Other, Fast lane", filter: "Filter groups and models", none: "No group or model matches “zzz”" },
-  zh: { edit: "编辑", save: "保存", add: "再添加一个模型", in: "已在 Other, Fast lane", filter: "筛选路由组和模型", none: "没有路由组或模型匹配“zzz”" },
+  zh: { edit: "编辑", save: "保存", add: "再添加一个模型", in: "已在 Other, Fast lane", filter: "筛选路由组和模型", none: "没有路由组或模型匹配「zzz」" },
 };
 
 function serve(lang, posts) {
@@ -79,6 +79,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const errors = [], posts = [];
       page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", serve(lang, posts));
+      // the found groups shown, not folded below the user's (group-pin-found.test.cjs)
+      await page.addInitScript(() => localStorage.setItem("magpie.routingFoundOpen", "1"));
       await page.goto("http://magpie.test/?view=groups");
       const card = (id) => page.locator(`.rt-group[data-id="${id}"]`);
       await card("g").waitFor();

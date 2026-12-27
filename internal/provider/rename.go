@@ -77,7 +77,7 @@ func Rename(from, to string) error {
 	if !sub && !slices.Contains(p.Was, from) {
 		p.Was = append(p.Was, from)
 	}
-	mapModelRefs(&f, func(m string) string { return renamedRef(m, from, to) })
+	mapModelRefs(&f, func(m string) string { return renamedRef(m, from, to) }, false)
 	for j, id := range f.Order {
 		if id == from {
 			f.Order[j] = to
@@ -98,6 +98,7 @@ func Rename(from, to string) error {
 	// the vendor's list last fetched goes with it
 	os.Rename(catalog.LivePath(from), catalog.LivePath(to))
 	os.Rename(catalog.LivePath(decisionsID(from)), catalog.LivePath(decisionsID(to)))
+	os.Rename(bedrockPath(from), bedrockPath(to))
 	if err := store(f); err != nil {
 		return err
 	}
@@ -135,7 +136,7 @@ func Rename(from, to string) error {
 // placed members, those turned off, weights, classifiers and picks — as
 // to has it: what a provider's rename (Rename) and a model given another
 // id at its provider (SetModelID) both rewrite.
-func mapModelRefs(f *file, to func(string) string) {
+func mapModelRefs(f *file, to func(string) string, memberOnly bool) {
 	for j := range f.Providers {
 		for k, m := range f.Providers[j].Fallback {
 			f.Providers[j].Fallback[k] = to(m)
@@ -155,6 +156,9 @@ func mapModelRefs(f *file, to func(string) string) {
 		for k, m := range g.Ultra {
 			g.Ultra[k] = to(m)
 		}
+		for k, m := range g.Standard {
+			g.Standard[k] = to(m)
+		}
 		for k, m := range g.Placed {
 			g.Placed[k] = to(m)
 		}
@@ -164,12 +168,44 @@ func mapModelRefs(f *file, to func(string) string) {
 		for k, m := range g.Off {
 			g.Off[k] = to(m)
 		}
-		g.Weights = renamedWeights(g.Weights, to)
+		g.renameWeights(to)
+		g.Caps = renamedWeights(g.Caps, to)
 		g.EffortMaps = renamedEffortMaps(g.EffortMaps, to)
+		g.GroupEfforts = renamedGroupEfforts(g.GroupEfforts, to)
 		g.MapClassifiers(to)
 		g.Pick = to(g.Pick)
 		g.Review = to(g.Review)
+		g.First = renamedFirst(g.First, to, memberOnly)
 	}
+}
+
+// renamedFirst rewrites Group.First ("<provider>/<account-or-key>" or
+// "member:<provider>/<model>[:<effort>]") through to. When memberOnly is
+// true (SetModelID), account pins are left untouched.
+func renamedFirst(first string, to func(string) string, memberOnly bool) string {
+	if first == "" {
+		return ""
+	}
+	if p, m, effort, ok := FirstMember(first); ok {
+		orig := p + "/" + m
+		next := to(orig)
+		if next == orig {
+			return first
+		}
+		return FirstMemberPrefix + WithMemberEffort(next, effort)
+	}
+	if memberOnly {
+		return first
+	}
+	p, acct, ok := strings.Cut(first, "/")
+	if !ok || p == "" || acct == "" {
+		return first
+	}
+	next := to(p + "/" + acct)
+	if next == p+"/"+acct {
+		return first
+	}
+	return next
 }
 
 // renamedRef is a model id ("provider/model", "magpie/provider/model")
@@ -291,6 +327,10 @@ func (r Renames) Same(o Renames) bool {
 		at(r.merged) == at(o.merged)
 }
 
+// Equal is whether o names every id as r does. With no providers.json each
+// read makes renames of its own, so they are never the Same.
+func (r Renames) Equal(o Renames) bool { return r.Same(o) || reflect.DeepEqual(r, o) }
+
 type gaveTo struct {
 	Until time.Time `json:"until"`
 	To    string    `json:"to"`
@@ -331,6 +371,22 @@ func (r Renames) Own(id string, at time.Time) string {
 		return to
 	}
 	return id
+}
+
+// Owners are the providers Own may say a call of id is of, whenever the
+// call was.
+func (r Renames) Owners(id string) []string {
+	to, ok := r.now[id]
+	if !ok {
+		to = id
+	}
+	ids := []string{to}
+	for _, g := range r.gave[id] {
+		if !slices.Contains(ids, g.To) {
+			ids = append(ids, g.To)
+		}
+	}
+	return ids
 }
 
 // ProbeOf is Of for one of magpie's own requests (probelog): one sent
@@ -523,7 +579,7 @@ func renamesOf(ps []Provider, deleted []Deleted) Renames {
 		if p.Hidden {
 			continue
 		}
-		for _, u := range []string{p.Chat, p.Responses, p.Anthropic, p.Gemini, p.Decide} {
+		for _, u := range []string{p.Chat, p.Responses, p.Anthropic, p.Gemini, p.Decide, p.Decisions} {
 			h := HostOf(u)
 			// a provider's id (one stored by hand can have a dot, b.ai)
 			// is that provider's, never a host's

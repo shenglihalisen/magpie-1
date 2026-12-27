@@ -35,7 +35,7 @@ func pencil(home string) *Agent {
 	dir := filepath.Join(home, ".pencil")
 	path := filepath.Join(dir, "models.json")
 	key := "providers." + magpieID
-	wired := func() bool { _, ok := edit.GetJSON(path, key); return ok }
+	wired := func() bool { return edit.HasJSON(path, key) }
 	// magpie's provider with what the user set on it kept, an api of theirs
 	// too (#8316): the file is Pi's and so is the agent that reads it
 	// (pen.dev's CLI 0.3.19 depends on pi-coding-agent), so it is kept as
@@ -43,7 +43,7 @@ func pencil(home string) *Agent {
 	// maxTokens and session-affinity rules are another change)
 	block := theirsKept(path, key, func() any {
 		v := pencilProviderJSON(gateway.URL())
-		piAPIsKept(path, v)
+		piAPIsKept(place{}, path, v)
 		return v
 	}, "models")
 	return &Agent{

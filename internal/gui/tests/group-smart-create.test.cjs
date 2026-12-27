@@ -72,10 +72,13 @@ function serve(lang, posts) {
       const b = body();
       drafting = b;
       posts.push(["draft", b]);
-      // held while the test looks at the busy box (and the first ask of
-      // a text long enough for Stop to land under load)
+      // held while the test looks at the busy box. A draft whose busy
+      // box the test clicks or reads is held until the test lets it go
+      // (posts.release), not for a time: on a loaded runner it landed
+      // first, and the box had drawn the draft in Stop's place
       const first = posts.filter((p) => p[0] === "draft" && p[1].text === b.text).length === 1;
-      await new Promise((res) => setTimeout(res, /slow|again/.test(b.text) || (first && /^big for code/.test(b.text)) ? 3000 : 400));
+      if (/slow|again/.test(b.text) || (first && b.text === "big for code, small for quick questions")) await new Promise((res) => { posts.release = res; });
+      else await new Promise((res) => setTimeout(res, 400));
       if (drafting === b) drafting = null;
       (posts.landed ||= []).push(b);
       if (b.text === "fail") return json({ error: "the model's group was refused 3 times" }, 500);
@@ -160,6 +163,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await box.locator(".rt-gsmart-busy").waitFor({ state: "detached" });
         assert.equal(await text.inputValue(), "big for code, small for quick questions");
         // the stopped reply lands, and is dropped
+        posts.release();
         while (!posts.landed?.length) await page.waitForTimeout(50);
         await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
         assert.equal(await box.locator(".rt-gf").count(), 0, "a stopped draft was shown");
@@ -246,6 +250,49 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     assert.equal(posts.filter((p) => p[0] === "save").length, 0);
     assert.deepEqual(errors, []);
   });
+  // hhhhhhhhhhh on Discord: a draft that failed said why in the status line
+  // only, gone in seconds, and the box looked as if nothing had been asked
+  for (const lang of [...new Set([...LANGS, "ko"])]) {
+    test(`${engine} ${lang}: why a draft failed stays in the box until the next ask`, async (t) => {
+      const { page, errors, posts, say } = await open(t, engine, lang, 420);
+      await page.locator(".rt-gsmartbtn").click();
+      const box = page.locator(".rt-gsmart"), text = box.locator(".rt-gsmart-text"), why = box.locator(".rt-gsmart-why");
+      const words = await say("No draft: {e}", { e: "the model's group was refused 3 times" });
+      if (lang !== "en") assert.doesNotMatch(words, /^No draft/);
+      const failed = async () => {
+        await page.locator("#status", { hasText: "refused 3 times" }).waitFor();
+        await page.evaluate(() => status("")); // as its time running out does
+        assert.deepEqual(await why.allTextContents(), [words]);
+        await inside(page, 420, why);
+      };
+      await text.fill("fail");
+      await box.locator("button.primary").click();
+      await failed();
+      assert.equal(await text.inputValue(), "fail");
+      // the next ask takes it away, and Stop doesn't bring it back
+      await text.fill("slow one");
+      await box.locator("button.primary").click();
+      await box.locator(".rt-gsmart-busy").waitFor();
+      assert.equal(await why.count(), 0);
+      await box.locator("button", { hasText: await say("Stop") }).click();
+      await box.locator("button.primary").waitFor();
+      assert.equal(await why.count(), 0);
+      posts.release();
+      // a change to a draft that failed: the draft is still there, with why
+      await text.fill("big for code");
+      await box.locator("button.primary").click();
+      await box.locator(".rt-gf").waitFor();
+      const more = box.locator(".rt-gsmart-change input");
+      await more.fill("fail");
+      await more.press("Enter");
+      await failed();
+      assert.equal(await box.locator(".rt-gf").count(), 1);
+      await more.fill("cheaper");
+      await more.press("Enter");
+      await page.waitForFunction(() => !document.querySelector(".rt-gsmart-why") && !document.querySelector(".rt-gsmart-busy"));
+      assert.deepEqual(errors, []);
+    });
+  }
   test(`${engine}: the example in the empty box turns to the next, and goes under the first key typed`, async (t) => {
     const { page, errors, say } = await open(t, engine, "zh", 420);
     await page.locator(".rt-gsmartbtn").click();
@@ -284,11 +331,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     await busy.locator(".sec", { hasText: await say("{n}s", { n: 2 }) }).waitFor();
     await box.locator("button", { hasText: await say("Stop") }).click();
     await busy.waitFor({ state: "detached" });
+    posts.release();
     assert.equal(await box.locator(".rt-gsmart-skel").count(), 0);
     // asked again: the box says so
     await text.fill("again");
     await text.press("Enter");
     await busy.locator("span", { hasText: await say("{m}'s answer didn't pass magpie's checks; asking it again…", { m: "A · Small" }) }).waitFor();
+    posts.release();
     // the draft: one key from here, Allow and create has the focus
     const ok = box.locator(".rt-gsmart-ok");
     await ok.waitFor({ timeout: 8000 });

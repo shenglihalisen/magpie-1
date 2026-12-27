@@ -8,11 +8,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
 )
 
 func dshRouteHome(t *testing.T) (home, dir, web string) {
+	t.Helper()
+	home, dir, web = dshHandHome(t)
+	// set up by magpie: its rounds keep only a dsh it set up
+	record("dsh", "model", magpieID+"/deepseek/flash")
+	return home, dir, web
+}
+
+// dshHandHome is dshRouteHome with dsh never set up by magpie.
+func dshHandHome(t *testing.T) (home, dir, web string) {
 	t.Helper()
 	home = t.TempDir()
 	t.Setenv("HOME", home)
@@ -159,8 +169,19 @@ func TestDshMovesOffDeepSeekRow(t *testing.T) {
 	if got := a.Field("model").Get(); got != "magpie/deepseek/pro" {
 		t.Fatalf("before the move: %q", got)
 	}
-	if err := a.Sync(); err != nil {
-		t.Fatal(err)
+	// as the list moves, .env has the key under the name the list asked for
+	// before and the one it asks for after
+	moved := false
+	if err := edit.Filtered(func(p string, data []byte) []byte {
+		if filepath.Base(p) == "cordis.patch.yml" && !moved {
+			moved = true
+			if b, _ := os.ReadFile(env); !strings.Contains(string(b), "\nMAGPIE_API_KEY=") || !strings.Contains(string(b), "\n"+dshKeyRef+"=") {
+				t.Errorf(".env as the list moves:\n%s", b)
+			}
+		}
+		return data
+	}, a.Sync); err != nil || !moved {
+		t.Fatal(moved, err)
 	}
 	b, _ := os.ReadFile(web)
 	s := string(b)
@@ -195,7 +216,7 @@ func TestDshCheckSaysTheModelItStartsOnIsNotInTheRoute(t *testing.T) {
 	if got := a.Field("model").Get(); got != "magpie/deepseek/flash" {
 		t.Fatalf("model: %q", got)
 	}
-	if d := a.Check(); !strings.Contains(d, "deepseek/flash") || !strings.Contains(d, web) || !strings.Contains(d, "Apply again") {
+	if d := a.Check(); !strings.Contains(d, "deepseek/flash") || !strings.Contains(d, web) || !strings.Contains(d, "Reconnect") {
 		t.Fatalf("the model it starts on, the route, and the click that helps are not named: %q", d)
 	}
 	// what magpie writes: the route lists it, and the check is quiet

@@ -2,8 +2,10 @@
 // window's foot, as an iPhone app's (app.css). Five fit; with more, the
 // fifth is More, a menu of the rest, marked while one of them is open
 // (geraldpppppp on X: Agents and the Library were past the edge of a
-// strip that scrolled sideways, and nothing said it did). Imported by
-// layoutNav the first time the page is a phone's.
+// strip that scrolled sideways, and nothing said it did). The pages the
+// picks left out (usefor.js) are in More too, which is there for them
+// alone when five fit. Imported by layoutNav the first time the page is a
+// phone's.
 const nav = $("#nav");
 const more = el("button", "nav-more");
 more.type = "button";
@@ -13,15 +15,20 @@ more.innerHTML = '<svg class="nav-ic" viewBox="0 0 20 20" width="16" height="16"
 const word = el("span");
 more.append(word);
 let over = [];
+// the pages left out by what the user does with magpie (usefor.js, which
+// calls phoneMore as they change)
+const left = () => phoneWeb() && self.useForLeft?.() || [];
+self.phoneMore = fit;
 
 function fit() {
   for (const b of nav.querySelectorAll(".tb-over")) b.classList.remove("tb-over");
   // what the bar has: the pages shown, gateway mode's, a plugin's and
   // the switched-off ones left out (app.js navHides, app.css)
   const pages = phoneWeb() ? [...nav.querySelectorAll(":scope > button[data-view]")].filter((b) => getComputedStyle(b).display !== "none") : [];
-  over = pages.length > 5 ? pages.slice(4) : [];
+  const kept = left().length > 0;
+  over = pages.length + kept > 5 ? pages.slice(4) : [];
   for (const b of over) b.classList.add("tb-over");
-  if (!over.length) more.remove();
+  if (!over.length && !kept) more.remove();
   else if (nav.lastElementChild !== more) nav.append(more);
   // "More" alone is the heatmap's 多; the tab's is its own word
   const said = t("More pages");
@@ -43,7 +50,7 @@ matchMedia(PHONE_NAV).addEventListener?.("change", fit);
 // Library's Skills or Settings' Network is one tap from anywhere
 // (gaubeebangeel on X). It scrolls when it is taller than the window.
 import("./navicons.js").catch(() => {}); // the tabs' marks (navSubIc)
-const STRIPS = { library: "#view-library .lib-tabs", usage: "#usageTab", plugins: "#view-plugins .lib-tabs", settings: "#setTabs" };
+const STRIPS = { agents: "#view-agents .ra-head > .lib-tabs", library: "#view-library .lib-tabs", usage: "#usageTab", plugins: "#view-plugins .lib-tabs", settings: "#setTabs" };
 const subKey = (v) => (v === "settings" ? "set" : "seg");
 // a page's tabs, [id, name, open]: its strip's as drawn, or, for a page not
 // opened yet, the ones it would draw (its tabs hook); counts are left off
@@ -62,8 +69,17 @@ function rows() {
     if (!n.matches("button[data-view]") || n.hidden || n.dataset.replaced) continue;
     if (group) { out.push({ head: group }); group = ""; }
     const v = n.dataset.view;
-    out.push({ v, name: n.textContent.trim(), ic: n.querySelector(".nav-ic") });
+    out.push({ v, name: (n.querySelector(":scope > span[data-t]") || n.querySelector(":scope > span") || n).textContent.trim(), ic: n.querySelector(".nav-ic") });
     for (const [id, name, on] of subsOf(v)) out.push({ v, sub: id, name, on });
+  }
+  const off = left();
+  if (off.length) {
+    out.push({ head: t("More features") });
+    for (const v of off) {
+      const b = nav.querySelector(`:scope > button[data-view="${v}"]`);
+      out.push({ v, off: true, name: b.querySelector(":scope > span").textContent.trim(), ic: b.querySelector(".nav-ic") });
+    }
+    if (!gatewayMode) out.push({ v: "adjust", name: t("Change how I use magpie…") });
   }
   const prefs = $("#prefs");
   if (prefs && !prefs.hidden) {
@@ -94,9 +110,13 @@ more.onclick = () => {
   // where the reader is: the open page's open tab, or the page
   const cur = items.find((r) => r.v === view && r.on) || items.find((r) => r.v === view && !r.sub);
   openProtoMenu(more, items.map((r) => ({ v: key(r), name: r.name, literalName: true })), "",
-    (k) => { const r = items.find((x) => key(x) === k); if (r) go(r.v, r.sub); }, "More pages", "nav-more-menu", "right");
+    (k) => { const r = items.find((x) => key(x) === k); if (r) r.v === "adjust" ? window.useForSheet() : r.off ? self.useForBring(r.v) : go(r.v, r.sub); }, "More pages", "nav-more-menu", "right");
   const box = document.querySelector(".nav-more-menu");
   if (!box) return;
+  // A scroll behind the fixed bar cannot move More. Keep the menu
+  // under the finger until the touch ends or is cancelled.
+  const touch = (e) => { box.touching = Array.from(e.touches).some((t) => box.contains(t.target)); };
+  for (const type of ["touchstart", "touchend", "touchcancel"]) box.addEventListener(type, touch, { capture: true, passive: true });
   const els = [...box.querySelectorAll(".pm-item")];
   let i = 0;
   for (const r of all) {
@@ -110,6 +130,7 @@ more.onclick = () => {
     if (!item) break;
     item.dataset.v = key(r);
     const words = item.querySelector(".pm-words");
+    if (r.off) words.querySelector(".pm-name").classList.add("page-name");
     if (r.sub) {
       item.classList.add("nm-sub");
       const ic = window.navSubIc?.(r.v, { dataset: { [subKey(r.v)]: r.sub } });

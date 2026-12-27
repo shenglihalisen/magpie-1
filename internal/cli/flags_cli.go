@@ -1,14 +1,15 @@
 package cli
 
 import (
-	"fmt"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/claudetui"
 	"github.com/yetone/magpie/internal/codexrelay"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 // knownFlags is every flag a magpie command takes, by its name before any
@@ -17,32 +18,33 @@ import (
 // model to save (#8932: `magpie gateway-key add --readonly` made a
 // full-access key named "--readonly", `magpie provider key <id> --bogus`
 // saved "--bogus" as the API key). TestKnownFlagsCoverParsers fails when
-// a parser compares a word to a flag missing here.
-var knownFlags = map[string]bool{}
-
-func init() {
+// a parser compares a word to a flag missing here. Made when a command
+// first checks its words: a status line or an MCP server never does.
+var knownFlags = sync.OnceValue(func() map[string]bool {
+	m := map[string]bool{}
 	for _, f := range strings.Fields(`
-		--about --access-only --account --accounts --addr --agent --agent-settings --all
-		--amount --as --audience --author --balance --by --cache-reads --cap --card
+		--about --access --access-only --account --accounts --add --addr --agent --agent-settings --all
+		--amount --as --audience --author --auto --balance --by --cache-reads --cap --card
 		--careful --claim --clear --codex --confirm --context --cost --csv --ctx
-		--data-after --days --default --description --effort --efforts --email
+		--data-after --days --default --default-role --description --effort --efforts --email
 		--environment --error --expiring --expiring-remove --file --find --folder
 		--follow --for --force --format --from --full --gateway --gone --help --home
-		--host --images --issuer --json --keep-data --keep-files --key --key-env --lan
-		--last --levels --limit --lines --local --max-chars --max-output --mirror
-		--model --models --multimodal --name --new --no-agent-settings --no-agents
-		--no-backup --no-keys --no-library --no-mcp --no-open --no-provider-picks
+		--host --images --invite --invite-email --invite-link --issuer --json --keep-data --keep-files --key --key-env --lan
+		--last --levels --limit --lines --local --max-chars --max-output --max-uses --mirror
+		--model --models --move-sign-ins --multimodal --name --new --no-agent-settings --no-agents
+		--no-backup --no-keys --no-library --no-mcp --no-open --no-plugins --no-provider-picks
 		--no-sign-ins --no-skills --no-tls --no-usage --no-web --off --only-picked
-		--out --output --over --owner --path --provider-picks --proxy --quiet
-		--read-only --reasoning --reasoning-override --ref --refill --replace-edits
-		--repo --reset --seconds --sessions --settings --show-new --sign-ins --stdin
+		--out --output --over --owner --path --plugins --provider --provider-picks --proxy --quiet
+		--read-only --reasoning --reasoning-override --ref --refill --remove --replace --replace-edits
+		--repo --reset --reset-at --reset-day --role --seconds --seen --sessions --settings --show-new --sign-ins --stdin
 		--stop --stop-at --text --tier --timeout --title --tls-cert --tls-key --to
 		--tokens --ttl --unlisted --version --vision --wait --web --window --workspace
-		--yes
+		--yes --zone
 		-Embedding -a -d -e -f -h -j -key -m -n -o -q -r -v -y`) {
-		knownFlags[f] = true
+		m[f] = true
 	}
-}
+	return m
+})
 
 // isFlag says whether a word is a flag rather than a value: it starts with
 // "-", and is neither "-" alone (stdin, where a command reads it) nor a
@@ -81,7 +83,7 @@ func notFlags(words []string, what string) error {
 // in the library, and a provider's model edits (-id takes one out).
 func passesWords(args []string) bool {
 	switch args[0] {
-	case "mcp", "fast-tools", "claude-mcp-helper", claudetui.Command, codexrelay.Command,
+	case "mcp", "fast-tools", "claude-mcp-helper", claudetui.Command, claudetui.StatusCommand, codexrelay.Command,
 		"statusline", "tool", "tools", agent.DryRunArg:
 		return true
 	case "library", "lib":
@@ -107,7 +109,7 @@ func strayFlag(args []string) string {
 			continue
 		}
 		name, _, _ := strings.Cut(a, "=")
-		if !knownFlags[name] {
+		if !knownFlags()[name] {
 			return a
 		}
 	}

@@ -40,7 +40,7 @@ const lib = (commands) => ({
   dir: `${HOME}/.magpie/library`, backups: `${HOME}/.magpie/backups`, home: HOME,
   agents: [agent("claude", "Claude Code"), agent("codex", "Codex"), agent("gemini", "Gemini CLI"), agent("opencode", "OpenCode"), agent(WSL, "Claude Code (Ubuntu)")],
   instructions: { agents: [] }, servers: [], skills: [], foundServers: [], projects: [], foundSkills: [], problems: [],
-  hooks: [], hookAgents: [], subagents: [], subagentAgents: [], commands, commandAgents: COMMAND_AGENTS,
+  hooks: [], hookAgents: [], subagents: [], subagentAgents: [{ id: "claude" }], commands, commandAgents: COMMAND_AGENTS,
 });
 
 let I18N;
@@ -83,9 +83,16 @@ function server(lang, state, posts) {
 }
 
 // a click where the button is, as the reader's, and what was clicked stays
-// where it was on the screen while the click redraws around it
+// where it was on the screen while the click redraws around it. The
+// pointer comes first: a row's chips fan out under it (library.css), so
+// a press aimed at the stacked hand can land on another chip, or start
+// on one chip and end on another, which clicks the row
 const press = async (page, loc) => {
-  await page.waitForFunction(() => !document.querySelector("#view-library").getAnimations({ subtree: true }).some((a) => a.effect?.getComputedTiming().endTime !== Infinity));
+  const still = () => page.waitForFunction(() => !document.querySelector("#view-library").getAnimations({ subtree: true }).some((a) => a.effect?.getComputedTiming().endTime !== Infinity));
+  await still();
+  const at = await loc.boundingBox();
+  await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2);
+  await still();
   const b = await loc.boundingBox();
   const sel = String(loc);
   await page.mouse.click(b.x + b.width / 2, b.y + b.height / 2);

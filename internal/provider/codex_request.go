@@ -6,15 +6,18 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 
 	"github.com/yetone/magpie/internal/catalog"
@@ -43,14 +46,18 @@ func codexSign(token func(context.Context) (tok, accountID string, err error)) f
 		if accountID != "" {
 			req.Header.Set("chatgpt-account-id", accountID)
 		}
-		req.Header.Set("OpenAI-Beta", "responses=experimental")
+		// no OpenAI-Beta: Codex sends one only on its WebSocket handshake
+		// (responses_websockets, codexSocketHeaders), never over HTTP, and
+		// a header Codex doesn't send marks the request as another client's
 		// the version and the User-Agent name one Codex, never older than
 		// the client whose request this is (its version header, relayed)
 		ver := newerVersion(codexVersion(), req.Header.Get("version"))
-		req.Header.Set("version", ver)
-		if !keepCodexClient(req.Header, ver) {
-			codexClientHeaders(req.Header, ver)
+		if own := keepCodexClient(req.Header, ver); own != "" {
+			ver = own
+		} else {
+			ver = codexClientHeaders(req.Header, ver)
 		}
+		req.Header.Set("version", ver)
 		if body == nil {
 			return nil
 		}
@@ -58,6 +65,9 @@ func codexSign(token func(context.Context) (tok, accountID string, err error)) f
 		sessionHeaders(req.Header, body)
 		if strings.HasSuffix(req.URL.Path, "/responses") {
 			CodexRoutingHint(req.Header, body)
+		}
+		if model := gjson.GetBytes(body, "model"); model.Type == gjson.String {
+			CodexTurnModelHeader(req.Header, req.URL.Path, model.Str)
 		}
 		return nil
 	}
@@ -104,6 +114,42 @@ func CodexRoutingHint(h http.Header, body []byte) {
 	h.Set(CodexRoutingHintHeader, v)
 }
 
+// CodexTurnMetadata is what Codex says of a turn in, a JSON object: a
+// header of the request, and under the same name, in lower case, a string
+// of its body's client_metadata.
+const CodexTurnMetadata = "X-Codex-Turn-Metadata"
+
+// CodexTurnModel is meta, a turn's metadata, naming model as the turn's,
+// every other byte as it was; meta itself when it names no model or that
+// one. Codex names there the model it asked for: one of magpie's by
+// magpie's name, a routing group by the text the user gave it, which
+// ChatGPT is neither asked for nor has any use for.
+func CodexTurnModel(meta, model string) string {
+	have := gjson.Get(meta, "model")
+	if have.Type != gjson.String || have.Str == model || model == "" || have.Index <= 0 || !gjson.Valid(meta) {
+		return meta
+	}
+	name, err := json.Marshal(model)
+	if err != nil {
+		return meta
+	}
+	return meta[:have.Index] + string(name) + meta[have.Index+len(have.Raw):]
+}
+
+// CodexTurnModelHeader is CodexTurnModel on h, the headers of a request to
+// path. Codex's image call asks a drawing model of its own and names the
+// chat's in the metadata, as Codex has it: there one of magpie's names
+// alone, which Codex's own models never look like, is replaced.
+func CodexTurnModelHeader(h http.Header, path, model string) {
+	meta := h.Get(CodexTurnMetadata)
+	if strings.Contains(path, "/images/") && !strings.Contains(gjson.Get(meta, "model").Str, "/") {
+		return
+	}
+	if to := CodexTurnModel(meta, model); to != meta {
+		h.Set(CodexTurnMetadata, to)
+	}
+}
+
 // codexClientHeaders are what every request Codex CLI makes carries,
 // whatever it is for: its originator and its User-Agent, naming Codex of
 // version ver (codex-rs login/src/auth/default_client.rs default_headers,
@@ -115,14 +161,20 @@ func CodexRoutingHint(h http.Header, body []byte) {
 // Which Codex that is is settings.CodexClient's: Codex CLI by default, the
 // Codex app when the user chose it (ouhthuo on X: the backend routes some
 // models by the client's originator).
-func codexClientHeaders(h http.Header, ver string) {
+//
+// It gives the version it said, which the version header of a model's
+// request says too: ver, or as the Codex app on this machine writes that
+// release (codexAppSeen).
+func codexClientHeaders(h http.Header, ver string) string {
 	if CodexClient() == "desktop" {
+		ver, build := codexAppSeen.as(ver)
 		h.Set("originator", codexDesktopOriginator)
-		h.Set("User-Agent", codexDesktopUserAgent(ver))
-		return
+		h.Set("User-Agent", codexDesktopUserAgent(ver, build))
+		return ver
 	}
 	h.Set("originator", "codex_cli_rs")
 	h.Set("User-Agent", codexUserAgent(ver))
+	return ver
 }
 
 // CodexOwnClient says originator and ua, a request's, name one of OpenAI's
@@ -137,9 +189,15 @@ func CodexOwnClient(originator, ua string) bool {
 }
 
 // keepCodexClient keeps the originator and User-Agent of the Codex client
-// whose turn h carries (CodexOwnClient), its version in the User-Agent
-// made ver, the version header's; false, and nothing changed, when the
-// user chose a client in Settings or the turn names none of Codex's.
+// whose turn h carries (CodexOwnClient), and gives the version that client
+// is to say it is: its own, with a pre-release's tag (0.180.0-alpha.5.1),
+// when ver is the same release, else ver, put in the User-Agent too. "",
+// and nothing changed, when the turn names none of Codex's clients or the
+// user chose another one in Settings.
+//
+// feng on Discord: with the Codex app chosen in Settings, the app's own
+// turns went out as magpie's idea of the app, its version without the tag
+// and an app build two months old, where the app itself said both right.
 //
 // AdamLin on Discord: the Codex app's turns on gpt-6.2-sol at max, through
 // magpie's four ChatGPT accounts, ended on 529 server_is_overloaded, and
@@ -148,28 +206,29 @@ func CodexOwnClient(originator, ua string) bool {
 // Desktop", and the backend routes some models by the originator
 // (35aaaa4b9, ouhthuo on X). A turn relayed as it came to the app's own
 // sign-in kept the app's name; one magpie's accounts served did not.
-func keepCodexClient(h http.Header, ver string) bool {
-	if CodexClient() != "" {
-		return false
-	}
+func keepCodexClient(h http.Header, ver string) string {
 	o := strings.TrimSpace(h.Get("originator"))
 	ua := h.Get("User-Agent")
-	if !CodexOwnClient(o, ua) {
-		return false
+	if !CodexOwnClient(o, ua) || CodexClient() == "desktop" && o != codexDesktopOriginator {
+		return ""
 	}
 	rest := ua[len(o)+1:]
 	m := claudeSemverRE.FindStringIndex(rest)
 	if m == nil || m[0] != 0 {
-		return false
+		return ""
 	}
-	end := m[1] // past a pre-release's tag too (0.174.0-alpha.2)
-	for end < len(rest) && rest[end] != ' ' {
-		end++
+	own, system, _ := strings.Cut(rest, " ") // own has a pre-release's tag too
+	if rest[:m[1]] == ver && codexVersionRe.MatchString(own) {
+		ver = own
 	}
 	h.Set("originator", o)
-	h.Set("User-Agent", o+"/"+ver+rest[end:])
-	return true
+	h.Set("User-Agent", strings.TrimSuffix(o+"/"+ver+" "+system, " "))
+	return ver
 }
+
+// codexVersionRe is a version as codex-rs says its own: a release's, or a
+// pre-release's (0.180.0-alpha.5.1).
+var codexVersionRe = lazyre.New(`^\d+\.\d+\.\d+(-[0-9A-Za-z.]{1,40})?$`)
 
 // codexDesktopOriginator is the originator the Codex app gives
 // (set_default_originator, which codex-rs login/src/auth/default_client.rs
@@ -178,20 +237,28 @@ func keepCodexClient(h http.Header, ver string) bool {
 const codexDesktopOriginator = "Codex Desktop"
 
 // codexDesktopBuild is the app's own version, the last part of the
-// User-Agent it sends, from the app's logs (26.1026.10807 is the newest
-// build seen); its codex-rs version is ver.
-const codexDesktopBuild = "26.1026.10807"
+// User-Agent it sends, until an app on this machine has said its own
+// (codexAppSeen): the newest known when this was written, from an app's
+// request (feng on Discord).
+const codexDesktopBuild = "26.1218.51556"
+
+// codexBuildRe finds it in the app's User-Agent, after the version of
+// Codex the app carries.
+var codexBuildRe = lazyre.New(`^Codex Desktop/(\S+) .*\(Codex Desktop; (\d{1,4}\.\d{1,6}\.\d{1,8})\)$`)
+
+// codexAppBuildRe is that version alone.
+var codexAppBuildRe = lazyre.New(`^\d{1,4}\.\d{1,6}\.\d{1,8}$`)
 
 // codexDesktopUserAgent is the User-Agent the Codex app of codex-rs version
-// v sends: "Codex Desktop/0.166.0 (Mac OS 26.6.0; arm64) unknown (Codex
-// Desktop; 26.1026.10807)". The terminal is "unknown" on every system,
-// since the app has none.
-func codexDesktopUserAgent(v string) string {
+// v and the app's own version build sends: "Codex Desktop/0.166.0 (Mac OS
+// 26.6.0; arm64) unknown (Codex Desktop; 26.1026.10807)". The terminal is
+// "unknown" on every system, since the app has none.
+func codexDesktopUserAgent(v, build string) string {
 	ua := codexUserAgent(v)
 	if i := strings.Index(ua, ") "); i >= 0 {
 		ua = ua[:i+2]
 	}
-	return codexDesktopOriginator + strings.TrimPrefix(ua, "codex_cli_rs") + "unknown (" + codexDesktopOriginator + "; " + codexDesktopBuild + ")"
+	return codexDesktopOriginator + strings.TrimPrefix(ua, "codex_cli_rs") + "unknown (" + codexDesktopOriginator + "; " + build + ")"
 }
 
 // codexAccountHeaders are the headers of a call Codex makes about the
@@ -215,75 +282,178 @@ func codexAccountHeaders(accountID string) map[string]string {
 // 7659 from the second on with the headers (#1473). The underscored names
 // older Codex sent go no more, since a proxy may drop a header named with
 // an underscore. A body without a key leaves the session the client named.
+//
+// Codex names both itself, and its key is neither: a subagent goes with its
+// parent's session and key and a thread of its own, and a review Codex runs
+// for itself with a key of its own on the session it reviews
+// (build_session_headers, and prompt_cache_key's own policy, in codex-rs
+// core/src/client.rs). So the ones a Codex sent stay as it sent them, on
+// every account a turn is tried on, and only one it left out is the key.
 func sessionHeaders(h http.Header, body []byte) {
 	h.Del("session_id")
 	h.Del("conversation_id")
-	var v struct {
-		Key string `json:"prompt_cache_key"`
+	key, install := cacheKey(body)
+	if key == "" {
+		return
 	}
-	json.Unmarshal(body, &v)
-	if v.Key != "" {
-		h.Set("session-id", v.Key)
-		h.Set("thread-id", v.Key)
+	// by what Codex puts on every turn, whoever runs it: its name is the
+	// app's in an app, and what the user chose in Settings by now
+	codex := install != "" || h.Get("x-codex-window-id") != "" || h.Get("x-codex-turn-metadata") != ""
+	for _, k := range []string{"session-id", "thread-id"} {
+		if !codex || h.Get(k) == "" {
+			h.Set(k, key)
+		}
 	}
 }
 
 var codexUA struct {
 	sync.Once
-	os string
+	os, arch string
 }
 
 // codexUserAgent is the User-Agent Codex CLI of version v sends:
 // "codex_cli_rs/0.155.1 (Mac OS 26.6.0; arm64) Apple_Terminal/455".
 func codexUserAgent(v string) string {
-	codexUA.Do(func() { codexUA.os = codexOS() })
-	arch := map[string]string{"arm64": "arm64", "amd64": "x86_64"}[runtime.GOARCH]
-	if arch == "" {
-		arch = runtime.GOARCH
-	}
+	codexUA.Do(func() { codexUA.os, codexUA.arch = codexSystem(runtime.GOOS, runtime.GOARCH) })
 	term := map[string]string{"darwin": "Apple_Terminal/455", "windows": "WindowsTerminal"}[runtime.GOOS]
 	if term == "" {
 		term = "xterm-256color"
 	}
-	return "codex_cli_rs/" + v + " (" + codexUA.os + "; " + arch + ") " + term
+	return "codex_cli_rs/" + v + " (" + codexUA.os + "; " + codexUA.arch + ") " + term
 }
 
 var versionRE = lazyre.New(`\d+(\.\d+)+`)
 
-// codexOS names the system as Codex CLI does: "Mac OS 26.6.0",
-// "Windows 10.0.26100", "Linux 6.8.0".
-func codexOS() string {
-	run := func(name string, args ...string) string {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		out, _ := proc.CommandContext(ctx, name, args...).Output()
-		return versionRE.FindString(string(out))
-	}
+// codexRun is what a command prints, trimmed, "" when it fails; a var so
+// tests can fake it.
+var codexRun = func(name string, args ...string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, _ := proc.OutputOf(proc.CommandContext(ctx, name, args...))
+	return strings.TrimSpace(string(out))
+}
+
+// codexRoot is where codexSystem reads a Linux system's files from; a var
+// so tests can give one of their own.
+var codexRoot = "/"
+
+// codexSystem names the system goos and the machine goarch as Codex CLI
+// does in its User-Agent, through the os_info crate (codex-rs
+// login/src/auth/default_client.rs get_codex_user_agent): "Mac OS
+// 26.6.0" on arm64, "Windows 10.0.26100" on x86_64, and on Linux the
+// distribution and its version, "Ubuntu 24.4.0" or "Debian 13.0.0", on
+// the machine `uname -m` names, x86_64 or aarch64 (codexLinuxOS).
+func codexSystem(goos, goarch string) (system, arch string) {
 	three := func(v string) string {
 		for strings.Count(v, ".") < 2 {
 			v += ".0"
 		}
 		return v
 	}
-	switch runtime.GOOS {
+	arch = map[string]string{"arm64": "arm64", "amd64": "x86_64"}[goarch]
+	if arch == "" {
+		arch = goarch
+	}
+	switch goos {
 	case "darwin":
-		if v := run("sw_vers", "-productVersion"); v != "" {
-			return "Mac OS " + three(v)
+		if v := versionRE.FindString(codexRun("sw_vers", "-productVersion")); v != "" {
+			return "Mac OS " + three(v), arch
 		}
-		return "Mac OS"
+		return "Mac OS", arch
 	case "windows":
-		if v := run("cmd", "/c", "ver"); v != "" { // "Microsoft Windows [Version 10.0.26100.4652]"
+		if v := versionRE.FindString(codexRun("cmd", "/c", "ver")); v != "" { // "Microsoft Windows [Version 10.0.26100.4652]"
 			if parts := strings.Split(v, "."); len(parts) > 3 {
 				v = strings.Join(parts[:3], ".")
 			}
-			return "Windows " + v
+			return "Windows " + v, arch
 		}
-		return "Windows"
+		return "Windows", arch
 	}
-	if v := run("uname", "-r"); v != "" {
-		return "Linux " + three(v)
+	// Linux, where os_info's machine is uname's: aarch64 where Go says
+	// arm64. magpie said "Linux 6.8.0", the kernel's release, and arm64,
+	// which no Codex says, so a magpie in Docker named a system for its
+	// ChatGPT accounts that no Codex client has (visamzh on X).
+	if m := codexRun("uname", "-m"); m != "" && !strings.ContainsAny(m, " \t\n") {
+		arch = m
+	} else if goarch == "arm64" {
+		arch = "aarch64"
 	}
-	return "Linux"
+	return codexLinuxOS(codexRoot), arch
+}
+
+// codexLinuxIDs are the names os_info 3.14, the one Codex 0.172 is built
+// with, gives the distributions it knows by etc/os-release's ID.
+var codexLinuxIDs = map[string]string{
+	"almalinux": "AlmaLinux", "alpaquita": "Alpaquita Linux", "alpine": "Alpine Linux",
+	"altlinux": "ALT Linux", "amzn": "Amazon Linux AMI", "aosc": "AOSC OS",
+	"arch": "Arch Linux", "archarm": "Arch Linux", "artix": "Artix Linux",
+	"bluefin": "Bluefin", "cachyos": "CachyOS Linux", "centos": "CentOS",
+	"debian": "Debian", "elementary": "Elementary OS", "fedora": "Fedora",
+	"instantos": "instantOS", "kali": "Kali Linux", "manjaro-arm": "Manjaro",
+	"linuxmint": "Linux Mint", "mariner": "Mariner", "nixos": "NixOS",
+	"nobara": "Nobara Linux", "Uos": "UOS", "opencloudos": "OpenCloudOS",
+	"openEuler": "EulerOS", "ol": "Oracle Linux", "opensuse": "openSUSE",
+	"opensuse-leap": "openSUSE", "opensuse-microos": "openSUSE",
+	"opensuse-tumbleweed": "openSUSE", "pika": "PikaOS",
+	"rhel": "Red Hat Enterprise Linux", "rocky": "Rocky Linux",
+	"sled": "SUSE Linux Enterprise Server", "sles": "SUSE Linux Enterprise Server",
+	"sles_sap": "SUSE Linux Enterprise Server", "ubuntu": "Ubuntu",
+	"ultramarine": "Ultramarine Linux", "void": "Void Linux", "zorin": "Zorin OS",
+}
+
+// codexLinuxOS names the Linux system under root as os_info does from its
+// etc/os-release: the distribution its ID names and its VERSION_ID, made
+// major.minor.patch when it is numbers ("24.04" is "24.4.0", "13"
+// "13.0.0"), else kept as written; Debian with an etc/rpi-issue is
+// Raspberry Pi OS. A distribution os_info doesn't know is "Linux", and a
+// version not given "Unknown". magpie's image is Debian 13, so a magpie
+// in Docker says "Debian 13.0.0", as a Codex in that container would.
+func codexLinuxOS(root string) string {
+	b, _ := os.ReadFile(filepath.Join(root, "etc", "os-release"))
+	key := func(k string) (string, bool) {
+		for _, line := range strings.Split(string(b), "\n") {
+			if v, ok := strings.CutPrefix(line, k+"="); ok {
+				return strings.Trim(v, "\" \t\r"), true
+			}
+		}
+		return "", false
+	}
+	id, _ := key("ID")
+	name, ok := codexLinuxIDs[id]
+	if !ok {
+		return "Linux Unknown"
+	}
+	if id == "debian" {
+		if _, err := os.Stat(filepath.Join(root, "etc", "rpi-issue")); err == nil {
+			name = "Raspberry Pi OS"
+		}
+	}
+	v, _ := key("VERSION_ID")
+	if v == "" {
+		return name + " Unknown"
+	}
+	return name + " " + codexOSVersion(v)
+}
+
+// codexOSVersion is a version as os_info writes it: up to three numbers
+// joined by dots, a missing one 0, else the text as it is.
+func codexOSVersion(v string) string {
+	parts := strings.Split(strings.TrimSpace(v), ".")
+	if len(parts) > 1 && parts[len(parts)-1] == "" {
+		parts = parts[:len(parts)-1] // as Rust's split_terminator, which leaves out a trailing empty part
+	}
+	if len(parts) > 3 {
+		return v
+	}
+	n := []string{"0", "0", "0"}
+	for i, p := range parts {
+		x, err := strconv.ParseUint(p, 10, 64)
+		if err != nil {
+			return v
+		}
+		n[i] = strconv.FormatUint(x, 10)
+	}
+	return strings.Join(n, ".")
 }
 
 // codexPromptsPath is where the instructions of the account's models are
@@ -439,12 +609,22 @@ func codexBodyOf(m map[string]any) []byte {
 		delete(m, "service_tier")
 	}
 	model, _ := m["model"].(string)
+	// the turn's metadata names the model this request asks for, the
+	// member's a group is on, as the header does (codexSign)
+	if cm, _ := m["client_metadata"].(map[string]any); cm != nil {
+		key := strings.ToLower(CodexTurnMetadata)
+		if meta, _ := cm[key].(string); CodexTurnModel(meta, model) != meta {
+			cm = maps.Clone(cm)
+			cm[key] = CodexTurnModel(meta, model)
+			m["client_metadata"] = cm
+		}
+	}
 	if s, ok := m["input"].(string); ok {
 		m["input"] = []any{map[string]any{"type": "message", "role": "user",
 			"content": []any{map[string]any{"type": "input_text", "text": s}}}}
 	}
 	input, _ := m["input"].([]any)
-	input = codexInput(input)
+	input = codexInput(input, codexOwnBody(m))
 	own, _ := m["instructions"].(string)
 	if k, _ := m["prompt_cache_key"].(string); k == "" {
 		if k = conversationKey(own, input); k != "" {
@@ -453,7 +633,9 @@ func codexBodyOf(m map[string]any) []byte {
 	}
 
 	// the client's instructions go first as a developer message, Codex's
-	// in their place — unless they are Codex's, from Codex itself. A
+	// in their place — unless they are Codex's, or Codex sent them: its
+	// own request's (Codex before 0.162) may be the user's
+	// model_instructions_file, which it sends with no prompt beside it. A
 	// Responses Lite turn (Codex 0.165 on) carries its system prompt as
 	// developer items in input and no instructions at all; Codex's added
 	// to it sent the prompt twice, ~4K more input tokens a request
@@ -463,11 +645,14 @@ func codexBodyOf(m map[string]any) []byte {
 		codex = codexInstructions(model)
 	}
 	if strings.TrimSpace(own) != "" {
-		if firstLine(own) == firstLine(codex) {
+		if codexOwnBody(m) || firstLine(own) == firstLine(codex) {
 			codex = own
 		} else {
 			input = append([]any{DeveloperMessage(own)}, input...)
 		}
+	} else if codex != "" && promptInInput(m, input, codex) {
+		codex = ""
+		delete(m, "instructions")
 	}
 	if codex != "" && InstructionsAfterInput(model) {
 		// GPT-6.2 reads top-level instructions after the input, so they
@@ -486,7 +671,14 @@ func codexBodyOf(m map[string]any) []byte {
 	}
 	m["store"] = false
 	m["stream"] = true
-	m["tool_choice"] = "auto"
+	// the client's tool_choice goes as it sent it: made auto, a required
+	// one (accomplish on Discord, with video_read) was answered without a
+	// call and a reply that said auto, and a none let the model call the
+	// tools it was told not to. Codex sends auto, and none for a title;
+	// a request that names none gets auto, as Codex's does
+	if tc, ok := m["tool_choice"]; !ok || tc == nil || tc == "" {
+		m["tool_choice"] = "auto"
+	}
 	declareSearch(m, false)
 	// a call's name the backend refuses, in a history another provider's
 	// model wrote, turned the whole request away (codex_names.go)
@@ -502,11 +694,17 @@ func codexBodyOf(m map[string]any) []byte {
 	}
 
 	// reasoning, and its encrypted content to carry across turns, unless
-	// it is turned off; "ultra" is Codex CLI's name for sending "max"
+	// it is turned off; "ultra" is Codex CLI's name for sending "max",
+	// and "persistent" its name for the backend's "disabled"
+	// (persistent.go), which an agent other than Codex sends as it reads
+	// the level in the account's list
 	reasoning, _ := m["reasoning"].(map[string]any)
 	effort, _ := reasoning["effort"].(string)
-	if effort == "ultra" {
+	switch effort {
+	case "ultra":
 		reasoning["effort"] = "max"
+	case "persistent":
+		reasoning["effort"] = "disabled"
 	}
 	if effort == "none" {
 		delete(m, "include")
@@ -602,12 +800,109 @@ func BoundCallID(id string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// codexOwnBody says m is Codex's own request: Codex puts its install's
+// id in every turn's client_metadata (codex-rs responses_metadata.rs),
+// and no other agent does.
+func codexOwnBody(m map[string]any) bool {
+	meta, _ := m["client_metadata"].(map[string]any)
+	id, _ := meta["x-codex-installation-id"].(string)
+	return id != ""
+}
+
+// promptInInput says m's input already carries the prompt Codex sends:
+// Codex 0.162 on puts it first in the input, a developer message, on every
+// model, Lite or not, with no instructions beside it. codexLite knows it
+// only on a turn that still has Lite's marks: a routing group's never goes
+// with them, and one that came through a provider at a magpie's address
+// (this one's own, or another computer's) lost them on the way (fromLite),
+// so codex's instructions went on top of the same 17,730 characters
+// (sleepy_bin_cat on X).
+//
+// It is known by where it sits, a message of its own before anything the
+// user or the model said, and by what it says: Codex's prompt by its first
+// line, as a client's instructions are; or, in Codex's own request, whose
+// prompt may be the user's model_instructions_file, by Codex's own word for
+// it, its mark (model.base_instructions) or, where the marks are gone (a
+// model or a provider without Lite gets none), its id (codexBaseID). Any
+// other developer message is text of a client's or a user's own
+// (developer_instructions in config.toml can come first, and alone), and
+// Codex's prompt still goes with it: the prompt twice costs tokens, none at
+// all is another agent.
+func promptInInput(m map[string]any, input []any, codex string) bool {
+	own := codexOwnBody(m)
+	for _, raw := range input {
+		it, _ := raw.(map[string]any)
+		if it["type"] == "additional_tools" {
+			continue
+		}
+		if it["role"] != "developer" {
+			return false
+		}
+		text, ok := it["content"].(string)
+		if parts, _ := it["content"].([]any); len(parts) == 1 {
+			p, _ := parts[0].(map[string]any)
+			text, ok = p["text"].(string)
+		}
+		if !ok || text == "" {
+			continue // the context, several parts in one message
+		}
+		if firstLine(text) == firstLine(codex) {
+			return true
+		}
+		if !own {
+			continue
+		}
+		meta, _ := it["internal_chat_message_metadata_passthrough"].(map[string]any)
+		if kinds, _ := meta["content_item_kinds"].([]any); slices.Contains(kinds, any("model.base_instructions")) {
+			return true
+		}
+		ids, _ := m["client_metadata"].(map[string]any)
+		thread, _ := ids["thread_id"].(string)
+		if id, _ := it["id"].(string); thread != "" && id == codexBaseID(thread, text) {
+			return true
+		}
+	}
+	return false
+}
+
+// codexBaseID is the id Codex gives the message with its base instructions
+// in the chat thread: made from the text and the thread, the same on every
+// request (thread-context-ids' id_by_content in codex-rs, since 0.162 on
+// every model). Every other message's id is made from the time.
+func codexBaseID(thread, text string) string {
+	return "msg_" + uuid.NewSHA1(uuid.NewSHA1(uuid.NameSpaceOID, []byte(thread)), []byte(text)).String()
+}
+
+// codexKeptID says Codex's own input item goes with its id, as Codex sends
+// it: Codex 0.179 sends an item's id when it is prefixed ("msg_…", "rs_…",
+// "fc_…", "at_…"; prepare_response_items_for_request in codex-rs
+// core/src/client.rs, ResponseItemId::is_prefixed), and the backend takes
+// it with store false. A reasoning item keeps its id only with its
+// encrypted content: one with none (another vendor's, or a Claude block
+// magpie took out, withoutClaudeSeals) is looked up by its id, which
+// nothing kept, 404 "Item … not found".
+func codexKeptID(it map[string]any) bool {
+	id, _ := it["id"].(string)
+	prefix, suffix, ok := strings.Cut(id, "_")
+	if !ok || prefix == "" || suffix == "" {
+		return false
+	}
+	if it["type"] == "reasoning" {
+		enc, _ := it["encrypted_content"].(string)
+		return enc != ""
+	}
+	return true
+}
+
 // codexInput makes input items fit a request that keeps nothing: no
 // references to stored items, no ids (nor a message's status, which goes
 // with its id), a tool's output without its call
 // kept as a message saying what it was, and no system role, which the
-// backend rejects (developer keeps what it means in its place).
-func codexInput(input []any) []any {
+// backend rejects (developer keeps what it means in its place). own says
+// the input is Codex's own (codexOwnBody): its items keep the ids Codex
+// gave them (codexKeptID), as official Codex sends them; another agent's
+// go without, as before.
+func codexInput(input []any, own bool) []any {
 	calls := map[string]string{} // call id → the type of its output
 	for _, item := range input {
 		it, _ := item.(map[string]any)
@@ -645,14 +940,17 @@ func codexInput(input []any) []any {
 			out = append(out, it)
 			continue
 		}
-		delete(it, "id")
-		// A message's status goes only with its id: without one, the
-		// backend reads it as an input message, which has no status, and
-		// turns the request away 400 "Unknown parameter: 'input[N].status'"
-		// (Doby on Discord: Pi gives each assistant message it sends again
-		// status "completed"). Codex's own reasoning items carry none.
-		if t := it["type"]; t == nil || t == "message" || t == "reasoning" {
-			delete(it, "status")
+		if !own || !codexKeptID(it) {
+			delete(it, "id")
+			// A message's status goes only with its id: without one, the
+			// backend reads it as an input message, which has no status,
+			// and turns the request away 400 "Unknown parameter:
+			// 'input[N].status'" (Doby on Discord: Pi gives each assistant
+			// message it sends again status "completed"). Codex's own
+			// reasoning items carry none.
+			if t := it["type"]; t == nil || t == "message" || t == "reasoning" {
+				delete(it, "status")
+			}
 		}
 		switch t, _ := it["type"].(string); t {
 		case "function_call_output", "custom_tool_call_output", "local_shell_call_output":

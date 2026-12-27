@@ -48,12 +48,19 @@ func StopServing() { stopServing() }
 // model lists kept warm.
 func startBackend() (gw *gateway.Server) {
 	gateway.Window = true // the routing this process serves is shown on its page
+	// a reading made here while another magpie serves (a Usage refresh
+	// beside `magpie serve`) is told to that one, where its rests are
+	gateway.TellOwner()
 	gw = serveGateway()
 	go watchGateway(backendCtx, gatewayWatch)
 	// Claude's way out looked up in this process, for its editor, the
 	// line over Providers and the tray, when another magpie serves the
 	// gateway too (egress.Keep: one at a time with the gateway's)
 	go egress.Keep(backendCtx, provider.ClaudeProxies)
+	// the allowances read in the background as often as Settings › Usage
+	// › Advanced says, off unless set (Axel Burks on Discord), until a
+	// handover (reaching.go)
+	keepReaching(func(ctx context.Context) { provider.KeepQuotasRead(ctx, quotaEveryWake) })
 	// the usage log parsed now, not when the tray panel first asks for
 	// today's calls (CyberCaius)
 	go func() {
@@ -67,6 +74,9 @@ func startBackend() (gw *gateway.Server) {
 	// the compactions magpie made in Codex's threads written as Codex's
 	// own, so a thread goes on when Codex talks to OpenAI itself
 	go agent.KeepCodexRolloutsPortable(backendCtx)
+	// the Antigravity app on Windows, switched into WSL mode, finds the
+	// distro's config.json on magpie as its own row is (Windows only)
+	go agent.KeepAntigravityWSLFollowed(backendCtx)
 	// memory kept here as the app keeps it, magpie web's and magpie serve
 	// --web's backend too (#7399): read from conversations by the one
 	// serving the gateway
@@ -95,7 +105,7 @@ func startBackend() (gw *gateway.Server) {
 		go catalog.KeepFresh()
 		// A signed-in agent's list exists only at the vendor; fill it in the
 		// first time so the picker never shows a stale snapshot.
-		provider.FetchNew(20 * time.Second)
+		provider.FetchNewAtStart(20 * time.Second)
 		// lists an older magpie wrote into agents' files, without what
 		// it has learnt since (context windows, providers added)
 		agent.SyncCatalog()

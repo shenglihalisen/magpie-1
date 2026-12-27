@@ -31,32 +31,33 @@ var thinkingType = []byte(`"thinking"`)
 // came an empty signature where it has none: a stream's content_block_start
 // lines, or a whole reply's content. A line that names no thinking, or that
 // has a signature already (Anthropic's), passes as it came; a reply that
-// isn't a stream is held whole and gone through at the end.
+// isn't a stream is held whole and gone through at the end. A null token
+// count is made a number on the same pass (null_usage.go).
 type sigFieldTidy struct {
 	sse bool
-	buf []byte
+	buf stageBuf
 }
 
 func (t *sigFieldTidy) write(b []byte) []byte {
-	t.buf = append(t.buf, b...)
+	held := t.buf.add(b)
 	if !t.sse {
 		return nil
 	}
-	i := bytes.LastIndexByte(t.buf, '\n')
+	i := lineEnded(held, len(b))
 	if i < 0 {
 		return nil
 	}
-	out := t.lines(t.buf[:i+1])
-	t.buf = append(t.buf[:0], t.buf[i+1:]...)
-	return out
+	return t.lines(t.buf.give(i + 1))
 }
 
 func (t *sigFieldTidy) flush() []byte {
-	b := t.buf
-	t.buf = nil
+	b := t.buf.take()
 	if !t.sse {
 		if out, ok := signedContent(b); ok {
-			return out
+			b = out
+		}
+		if out, ok := numberedReply(b); ok {
+			b = out
 		}
 		return b
 	}
@@ -64,31 +65,33 @@ func (t *sigFieldTidy) flush() []byte {
 }
 
 func (t *sigFieldTidy) lines(b []byte) []byte {
-	if !bodyHasBytes(b, thinkingType) {
-		return append([]byte(nil), b...)
+	thinks, nulls := bodyHasBytes(b, thinkingType), hasNullCount(b)
+	if !thinks && !nulls {
+		return b
 	}
-	var out []byte
-	for len(b) > 0 {
-		line := b
-		if i := bytes.IndexByte(b, '\n'); i >= 0 {
-			line, b = b[:i+1], b[i+1:]
-		} else {
-			b = nil
-		}
+	var out lineEdits
+	for at := 0; at < len(b); {
+		line := nextLine(b[at:])
 		body := bytes.TrimRight(line, "\r\n")
-		data, ok := bytes.CutPrefix(body, []byte("data:"))
-		if !ok || !bodyHasBytes(data, thinkingType) || !bodyHas(data, "content_block_start") {
-			out = append(out, line...)
-			continue
+		if data, ok := bytes.CutPrefix(body, []byte("data:")); ok {
+			data = bytes.TrimSpace(data)
+			var nb []byte
+			ok = false
+			if thinks && bodyHasBytes(data, thinkingType) && bodyHas(data, "content_block_start") {
+				nb, ok = signedStart(data)
+			} else if nulls && hasNullCount(data) {
+				nb, ok = numberedEvent(data)
+			}
+			if ok {
+				out.data(b, at, nb, line[len(body):])
+				at += len(line)
+				continue
+			}
 		}
-		nb, ok := signedStart(bytes.TrimSpace(data))
-		if !ok {
-			out = append(out, line...)
-			continue
-		}
-		out = append(append(append(out, "data: "...), nb...), line[len(body):]...)
+		out.same(line)
+		at += len(line)
 	}
-	return out
+	return out.or(b)
 }
 
 // signedStart is a content_block_start event opening a thinking block with

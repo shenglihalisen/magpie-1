@@ -35,11 +35,18 @@ import (
 // (127.0.0.1 behind Tailscale Serve, one interface's address) is kept
 // while shared too: sharing asks remote callers for a gateway key, and
 // never widens the listener past the address the user chose (#1112).
-func listenAddr() string {
-	if s := settings.Load(); s.LAN && pinnedHost() == "" {
-		return "0.0.0.0:" + Port()
+func listenAddr() string { return listenAddrOf(settings.Load()) }
+
+// listenAddrOf is listenAddr by the settings st.
+func listenAddrOf(st settings.Settings) string {
+	a := os.Getenv("MAGPIE_ADDR")
+	if a == "" {
+		a = settings.SavedAddrOf(st)
 	}
-	return Addr()
+	if st.LAN && pinnedHost() == "" {
+		return "0.0.0.0:" + portOf(a)
+	}
+	return a
 }
 
 // pinnedHost is the host MAGPIE_ADDR names, "" when it isn't set or names
@@ -60,8 +67,11 @@ func pinnedHost() string {
 }
 
 // Port is the gateway's port.
-func Port() string {
-	_, p, err := net.SplitHostPort(Addr())
+func Port() string { return portOf(Addr()) }
+
+// portOf is the port of the gateway's address a.
+func portOf(a string) string {
+	_, p, err := net.SplitHostPort(a)
 	if err != nil {
 		return strconv.Itoa(settings.DefaultPort)
 	}
@@ -169,7 +179,40 @@ func OnNetwork() bool {
 
 // remoteKeyed: requests from another machine are answered, with an enabled
 // gateway key — while the gateway is shared, or listens on the network.
+// A request's own decision is keyedFrom's, which also takes a tunnel on
+// this computer in (TestRemoteKeyedOnlyThroughKeyedFrom); this bare one
+// is for what isn't about one request (the page port's own answers, the
+// tool text naming magpie web's address).
 func remoteKeyed() bool { return settings.Shared().LAN || OnNetwork() }
+
+// keyedFrom: r, from another machine, is answered with an enabled gateway
+// key — while the gateway is shared or listens on the network
+// (remoteKeyed), or r came through a tunnel on this computer while
+// Settings → Network and sharing → Advanced takes tunnels in
+// (tunnelKeyed). Every guard that asks whether a request from elsewhere
+// is answered at all asks this, so none can drift from another.
+func keyedFrom(r *http.Request) bool { return remoteKeyed() || tunnelKeyed(r) }
+
+// tunnelKeyed: r reached the gateway's own port on loopback through a
+// proxy or tunnel on this computer (proxied: cloudflared, Tailscale
+// Funnel, ngrok), and settings take tunnels in (settings.Tunnels; ZhenZhi
+// on Discord: a cloud agent reaching magpie through a Cloudflare Tunnel,
+// without sharing it on the LAN). The gateway still listens on loopback
+// alone. magpie web's page port isn't taken in: it may listen on the
+// network, and what it passes on carries X-Forwarded-For whoever sent
+// it, so a peer on the LAN would come in as a tunnel.
+func tunnelKeyed(r *http.Request) bool {
+	if !settings.Shared().Tunnels || viaPagePort(r) || !proxied(r) {
+		return false
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	ip := net.ParseIP(host)
+	return err == nil && ip != nil && ip.IsLoopback()
+}
+
+// tunnelsOn: settings take a tunnel on this computer in (tunnelKeyed),
+// for what asks it of no one request.
+func tunnelsOn() bool { return settings.Shared().Tunnels }
 
 // PublicHost is PublicURL's host, "" when it isn't set.
 func PublicHost() string {
@@ -392,7 +435,68 @@ func LANURLs() []string {
 // Settings offered http://198.18.0.1 instead of 192.168.110.x (coeo91 on
 // Discord). It goes by the address, not the interface's name: Tailscale's
 // is a utun too, and its address is reached.
-func LANHosts() []string { return lanHostsOf(hostIPs()) }
+//
+// A network this computer makes for its own containers or VMs is left out
+// too (hostOnlyBridge): only they reach it there, never another machine.
+// A Linux host running compose projects has a bridge for each, and the
+// Gateway page listed 172.17.0.1 to 172.31.0.1 and 192.168.16.1 to
+// 192.168.144.1 under Local network after its two real addresses (rgb_cn
+// on X). When those are all it has, they are listed all the same: an
+// address there is better than none.
+func LANHosts() []string { return lanHostsAt(hostAddrs()) }
+
+// lanHostsAt is LANHosts of the interfaces' addresses as.
+func lanHostsAt(as []ifaceAddr) []string {
+	var all, lan []net.IP
+	for _, a := range as {
+		all = append(all, a.IP)
+		if !hostOnlyBridge(a.Name) {
+			lan = append(lan, a.IP)
+		}
+	}
+	if hs := lanHostsOf(lan); len(hs) > 0 {
+		return hs
+	}
+	return lanHostsOf(all)
+}
+
+// hostOnlyBridge: the interface name is one a container or VM runtime
+// gives the network it makes on this computer for its guests, which reach
+// the computer there while nothing else on the LAN does: Docker's default
+// bridge (docker0), a user-defined network's (br- and 12 hex digits of
+// its id; a compose project makes one each) and Swarm's docker_gwbridge,
+// Podman's (cni-podman0, podman0), libvirt's NAT network (virbr0), LXC's,
+// LXD's and Incus's (lxcbr0, lxdbr0, incusbr0), VirtualBox's and VMware's
+// host-only and NAT networks (vboxnet0, vmnet8, and their Windows
+// adapters), a Kubernetes node's pod network (cni0, flannel.1,
+// kube-bridge) and Hyper-V's Default Switch, which is always internal.
+//
+// A bridge the user made for the LAN keeps its address and stays: br0,
+// OpenWrt's br-lan, Proxmox's vmbr0, macOS's bridge0 (Thunderbolt) and
+// bridge100 (Internet Sharing, which other devices do reach), and Hyper-V's
+// other vEthernet adapters, an external switch holding the LAN's address.
+// So are WSL's (vEthernet (WSL…)): a distro reaches Windows there, and
+// Claude Desktop's WSL sessions may be pointed at it (desktopLANURLs).
+func hostOnlyBridge(name string) bool {
+	switch name {
+	case "docker0", "docker_gwbridge", "cni0", "kube-bridge", "vEthernet (Default Switch)":
+		return true
+	}
+	if id, ok := strings.CutPrefix(name, "br-"); ok {
+		return len(id) == 12 && strings.Trim(id, "0123456789abcdef") == ""
+	}
+	for _, p := range []string{"cni-podman", "podman", "virbr", "lxcbr", "lxdbr", "incusbr", "vboxnet", "vmnet", "flannel."} {
+		if n, ok := strings.CutPrefix(name, p); ok && n != "" && strings.Trim(n, "0123456789") == "" {
+			return true
+		}
+	}
+	for _, p := range []string{"VirtualBox Host-Only Network", "VMware Network Adapter VMnet"} {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
 
 // lanHostsOf is LANHosts of the addresses ips.
 func lanHostsOf(ips []net.IP) []string {
@@ -481,6 +585,24 @@ func PublicURLs(urls []string) []string {
 // loopback's left out; a variable for the tests.
 var hostIPs = func() []net.IP {
 	var out []net.IP
+	for _, a := range hostAddrs() {
+		out = append(out, a.IP)
+	}
+	return out
+}
+
+// ifaceAddr is an address on one of this computer's interfaces, and the
+// interface's name.
+type ifaceAddr struct {
+	Name string
+	IP   net.IP
+}
+
+// hostAddrs are the addresses on this computer's interfaces that are up,
+// loopback's left out, each with its interface's name; a variable for the
+// tests.
+var hostAddrs = func() []ifaceAddr {
+	var out []ifaceAddr
 	ifs, _ := net.Interfaces()
 	for _, i := range ifs {
 		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagLoopback != 0 {
@@ -489,7 +611,7 @@ var hostIPs = func() []net.IP {
 		addrs, _ := i.Addrs()
 		for _, a := range addrs {
 			if n, ok := a.(*net.IPNet); ok {
-				out = append(out, n.IP)
+				out = append(out, ifaceAddr{i.Name, n.IP})
 			}
 		}
 	}
@@ -533,7 +655,16 @@ func (s *Server) Relisten() error {
 		}
 		recordListening(s.ln.Addr())
 	}()
-	to := listenAddr()
+	// one read of settings.json decides the move, the port included: a
+	// look that found the file whole, then a read here that caught another
+	// program's write of it (truncated first) moved the gateway to the
+	// defaults' 127.0.0.1:3425, or to the last good generation's place
+	// (#9094 again, ubuntu CI at 4700f8a21a). The write's end wakes
+	// followSavedAddr, which moves it then.
+	to, whole := savedListenAddr()
+	if !whole {
+		return nil
+	}
 	// 0.0.0.0 reads back as [::]: by string it was never the same, and
 	// every look closed and opened the socket again
 	if listensAt(s.ln.Addr(), to) {
@@ -555,7 +686,7 @@ func (s *Server) Relisten() error {
 	// another port (Settings' port changed): the new one is taken up before
 	// the old one lets go, so one the gateway can't have leaves it serving
 	// where it was, unless that is wider than where it goes
-	if _, p, _ := net.SplitHostPort(was); p != Port() {
+	if _, p, _ := net.SplitHostPort(was); p != portOf(to) {
 		ln, err := s.listen(to)
 		if err != nil {
 			if !stay {
@@ -654,16 +785,20 @@ func (s *Server) listenOnceFreed(addr string) (net.Listener, error) {
 // loopback, and a proxy's or tunnel's on loopback — needs an enabled gateway
 // key, and is answered at all only while the gateway is shared or listens on
 // the network (OnNetwork). Loopback clients may still use any token,
-// including a stale named key.
+// including a stale named key, unless a key is asked of them too
+// (KeyHere, localkey.go).
 func lanGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// with mTLS on, another machine's request needs magpie's client
 		// certificate before anything else is looked at, a callback's
 		// token and a gateway key included (mtls.go)
+		// (a voice call's id out of the address first, as every refusal
+		// here logs the path)
+		r = takeVoiceCall(r)
 		if refuseWithoutClientCert(w, r) {
 			return
 		}
-		if ownCallback(r) {
+		if ownCallback(r) || visitorRunOf(r) != nil {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -672,10 +807,21 @@ func lanGuard(next http.Handler) http.Handler {
 		// (wsl.go), is one of this computer's; one given the key in its
 		// path (Claude Science's) has it taken off first
 		r = takeWSLPathKey(r)
+		// and one given the local key in its path, while a key is asked
+		// on this computer too (localkey.go: Codex beside its ChatGPT
+		// sign-in), has it taken off
+		r = takeLocalPathKey(r)
 		// an agent named in the path (AgentPath) is told by it
 		r = takeAgentPath(r)
-		if fromWSL(r) {
+		wslKeyed := fromWSL(r)
+		if wslKeyed {
 			r = asFromLoopback(r)
+		} else if local(r) {
+			// and the WSL key from this computer itself is its token
+			// too: Claude Desktop sends one here and from WSL alike, so
+			// it is a key while one is asked here too (wslKeyHere)
+			wslKeyed = wslKeyHere(r)
+			r = wslKeyOnLoopback(r)
 		}
 		// the allow list comes before the key: one that leaked is of no
 		// use from an address left out of it
@@ -688,75 +834,59 @@ func lanGuard(next http.Handler) http.Handler {
 			writeError(w, provider.Chat, http.StatusForbidden, "magpie doesn't answer a browser that reached it as "+r.Host+" (a web site's name pointed at this computer): call it as localhost or 127.0.0.1, or send an enabled gateway key")
 			return
 		}
-		if remote && !remoteKeyed() {
+		if remote && !keyedFrom(r) {
 			if viaPagePort(r) {
 				log.Printf("refused %s %s on magpie web's page port: magpie isn't shared", r.Method, r.URL.Path)
 				http.Error(w, "this request came to magpie web's page port, which answers the gateway's routes as from another machine (the port may sit behind a proxy or a forward): only while Settings → Network and sharing → Share on local network is on, with an enabled gateway key (Gateway → Gateway keys) sent as Authorization: Bearer <key> or x-api-key. An agent on this computer calls the gateway's own address ("+URL()+") instead, which needs no key", http.StatusForbidden)
 				return
 			}
 			if proxied(r) {
-				log.Printf("refused %s %s through a proxy or tunnel: magpie isn't shared", r.Method, r.URL.Path)
-				http.Error(w, "this request came through a proxy or tunnel (it carries a forwarding header such as X-Forwarded-For or Cf-Connecting-IP), so magpie answers it as one from another machine: only while Settings → Network and sharing → Share on local network is on, with an enabled gateway key (Gateway → Gateway keys) sent as Authorization: Bearer <key> or x-api-key", http.StatusForbidden)
+				seen := forwardSeen(r)
+				log.Printf("refused %s %s through a proxy or tunnel (%s): magpie isn't shared", r.Method, r.URL.Path, seen)
+				http.Error(w, "this request came through a proxy or tunnel (it carries "+seen+"), so magpie answers it as one from another machine. An app whose servers make its model calls, with its client on this computer passing them on, arrives the same way (Trae CN does this for a custom model). It is answered only while Settings → Network and sharing → Share on local network is on, or Advanced → Answer tunnels on this computer is, with an enabled gateway key (Gateway → Gateway keys) sent as Authorization: Bearer <key> or x-api-key", http.StatusForbidden)
+				return
+			}
+			if onWSLNet(r) {
+				log.Printf("refused %s %s from WSL (%s) without magpie's WSL key", r.Method, r.URL.Path, r.RemoteAddr)
+				http.Error(w, wslRefused, http.StatusForbidden)
 				return
 			}
 			http.Error(w, "magpie isn't shared on the local network", http.StatusForbidden)
 			return
 		}
-		// a browser's preflight carries no key, and CORS forbids putting
-		// one on it: a listed origin's could never pass the key check
-		// below, so corsGuard, next, answers it (204 and the headers) with
-		// nothing behind it reached, while the call it asks after still
-		// needs the key (#4931: a preflight from another machine, direct on
-		// the LAN or behind a reverse proxy, was refused 401 for the key it
-		// may not carry, and the browser gave up before the keyed call).
-		// Any other origin's meets the key check as before: corsGuard
-		// passes some on (a page on this computer, the request's own
-		// origin, an app's scheme), and a route that takes OPTIONS
-		// (Codex's relay, the MCP paths) would serve it with no key.
-		if remote && corsPreflight(r) && corsAllowed(r.Header.Get("Origin")) {
+		// an app's own key, pasted into it by the user, is the token that
+		// names the app, from this computer alone (appkey.go)
+		appKey := false
+		if !remote {
+			r, appKey = appKeyed(r)
+		}
+		// what carries a proof of its own in place of a key (keyless)
+		if remote && keyless(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		// the key page itself is the same bytes for everyone, so it is
-		// opened before the key it asks for is typed; its data isn't
-		// magpie's CA, too: public, and fetched before the computer
-		// asking trusts magpie's https:// (https.go)
-		if remote && (keyPageOpen(r) || caFileOpen(r) || chatPageOpen(r)) {
-			next.ServeHTTP(w, r)
-			return
-		}
-		// so is the join page, and its route carries a password, not a
-		// key: the handler judges the password, the browser that sent it
-		// and how often it is tried (join.go)
-		if remote && (joinPageOpen(r) || joinAsked(r)) {
-			next.ServeHTTP(w, r)
-			return
-		}
-		// a link the image server handed out opens with its own token
-		// and no key (imageTokenAsked); the handler judges the token, and
-		// refuses one that opens nothing as a request without a key
-		if remote && imageTokenAsked(r) {
-			next.ServeHTTP(w, r)
-			return
-		}
-		// so does an artifact's page an agent on another computer was
-		// given the address of: its id opens it, read-only, without its
-		// store (artifactPageAsked)
-		if remote && artifactPageAsked(r) {
-			next.ServeHTTP(w, r)
-			return
-		}
-		// a CI job's OIDC token traded for a key carries the token, not a
-		// key: the handler verifies it, and counts one it refuses against
-		// tooManyAuthFails (oidc_keys.go)
-		if remote && oidcExchange(r) {
-			next.ServeHTTP(w, r)
-			return
-		}
-		// a magpie's proof that it holds a key is asked with none: the
-		// handler answers only a key's holder, refuses a browser, and
-		// counts an unknown key against tooManyAuthFails (remote_prove.go)
-		if remote && proveAsked(r) {
+		// this computer's callers, while a key is asked of them too
+		// (localkey.go): the local key, an app's own (appkey.go), an enabled
+		// gateway key, or a route that needs none here; a WSL distro's came
+		// with the WSL key
+		if !remote && !wslKeyed && KeyHere() {
+			if r2, ok := localKeyed(r); ok || appKey {
+				next.ServeHTTP(w, r2)
+				return
+			}
+			if keylessHere(r) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			var ok bool
+			if r, ok = identifyCaller(w, r); !ok {
+				return
+			}
+			if access.Caller(r.Context()).KeyID == "" {
+				log.Printf("refused %s %s from %s: no key, and one is asked on this computer", r.Method, r.URL.Path, PeerText(r))
+				writeError(w, provider.Chat, http.StatusUnauthorized, keyHereRefused(r))
+				return
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -891,7 +1021,7 @@ func ownHost(host string) bool {
 // callerGuard also covers embedded handlers used by the web app and tests.
 func callerGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if access.Caller(r.Context()).KeyID == "" && managedKey(r) && (local(r) || remoteKeyed()) {
+		if access.Caller(r.Context()).KeyID == "" && managedKey(r) && (local(r) || keyedFrom(r)) {
 			var ok bool
 			r, ok = identifyCaller(w, r)
 			if !ok {
@@ -949,7 +1079,7 @@ func identifyCaller(w http.ResponseWriter, r *http.Request) (*http.Request, bool
 	r = keepCodexListAuth(r, ok)
 	r.Header = r.Header.Clone()
 	r.Header.Set("Authorization", "Bearer "+Token)
-	for _, h := range []string{"x-api-key", "x-goog-api-key"} {
+	for _, h := range []string{"X-Api-Key", "X-Goog-Api-Key"} {
 		if r.Header.Get(h) != "" {
 			r.Header.Set(h, Token)
 		}
@@ -973,9 +1103,20 @@ func accountOf(p provider.Provider) string {
 	return p.Account.User
 }
 
-func appendUsage(r *http.Request, rec usage.Record) {
+func appendUsage(r *http.Request, rec usage.Record) { appendUsageWith(r, rec, usage.Extra{}) }
+
+// appendUsageWith is appendUsage for a row with an Extra to tell on its
+// line beside the record (rowExtra).
+func appendUsageWith(r *http.Request, rec usage.Record, x usage.Extra) {
 	if rec.Session == "" {
 		rec.Session = sessionOf(r.Header)
+	}
+	if rec.Session == "" {
+		// an advisor call magpie made, in the session it was made for
+		var native string
+		if rec.Session, native = advisedFor(r); rec.NativeSession == "" {
+			rec.NativeSession = native
+		}
 	}
 	if rec.Subagent == "" {
 		rec.Subagent, rec.ParentAgent = subagentOf(r.Header)
@@ -991,11 +1132,17 @@ func appendUsage(r *http.Request, rec usage.Record) {
 		// a request an MCP tool call made: its row names the model (mcpUse)
 		mcpUseOf(r.Context()).used(rec.Provider, rec.Model)
 	}
+	// the model the ChatGPT backend's header said ran the call
+	// (served_check.go)
+	servedFromHeader(r.Context(), &rec)
+	if x.ViaID == "" && rec.Via != "" {
+		x.ViaID = callerOf(r).viaID
+	}
 	// a relay check reads its calls' rows (relay_check.go)
 	tapUsage(r, rec)
 	// the session's round average on the Sessions page (session_speed.go)
 	sessionPace(r, rec)
-	budget.Append(rec)
+	budget.AppendWith(rec, x)
 }
 
 // lanKeyed marks a request from another machine that carried the key.
@@ -1041,7 +1188,7 @@ func callerKeys(r *http.Request) []string {
 		a = ""
 	}
 	add(a)
-	for _, h := range []string{"x-api-key", "x-goog-api-key"} {
+	for _, h := range []string{"X-Api-Key", "X-Goog-Api-Key"} {
 		add(r.Header.Get(h))
 	}
 	add(r.URL.Query().Get("key"))
@@ -1057,7 +1204,9 @@ func managedKey(r *http.Request) bool {
 // refusedKey says why a caller's key was turned away: none came, or the
 // one that came (its last four characters, and only of a long one) is no enabled
 // gateway key, so a client that drops its key is told apart from a wrong
-// key (#545).
+// key (#545). It says where the keys are: a magpie sending this one's key
+// as a remote-magpie provider shows the text to its user, who has to find
+// them on this computer (EKvan on Discord, after a backup imported here).
 func refusedKey(key string) string {
 	if key == "" {
 		return "no API key was sent: send a magpie gateway key as Authorization: Bearer <key> (or x-api-key)"
@@ -1066,7 +1215,7 @@ func refusedKey(key string) string {
 	if len(key) >= 12 { // a short one isn't named, so as not to give most of it away
 		which = "the API key ending in " + key[len(key)-4:]
 	}
-	return which + " is not an enabled magpie gateway key: it is disabled, removed or mistyped"
+	return which + " is not an enabled magpie gateway key: it is disabled, removed or mistyped (the magpie answering lists its keys under Gateway → Gateway keys)"
 }
 
 // local is a request from this computer: one that reached the gateway on
@@ -1084,8 +1233,14 @@ func local(r *http.Request) bool {
 // forwardHeaders are what a proxy or tunnel adds to a request it passes
 // on: cloudflared (Cf-Connecting-IP, and X-Forwarded-For beside it),
 // ngrok, Tailscale serve and funnel, frp's and Caddy's and nginx's HTTP
-// proxies. An agent calling magpie sends none of them.
-var forwardHeaders = []string{"Forwarded", "X-Forwarded-For", "X-Real-IP", "Cf-Connecting-IP", "True-Client-IP", "Tailscale-User-Login"}
+// proxies. An agent calling magpie sends none of them. Each tunnel's own
+// mark is here too, beside the caller's address it may leave out:
+// Cloudflare's Cf-Ray and Cdn-Loop, Tailscale Funnel's
+// Tailscale-Funnel-Request (a Funnel request has no Tailscale-User-Login,
+// its caller isn't on the tailnet), a proxy's X-Forwarded-Host and the
+// Via every HTTP proxy may add.
+var forwardHeaders = []string{"Forwarded", "X-Forwarded-For", "X-Real-IP", "Cf-Connecting-IP", "True-Client-IP", "Tailscale-User-Login",
+	"Cf-Ray", "Cdn-Loop", "Tailscale-Funnel-Request", "X-Forwarded-Host", "Via"}
 
 // proxied: the request came to loopback through a proxy or tunnel on this
 // computer (#1022, znjhahaha: a Cloudflare Tunnel to 127.0.0.1:3425), so it
@@ -1098,6 +1253,27 @@ func proxied(r *http.Request) bool {
 		return false
 	}
 	return slices.ContainsFunc(forwardHeaders, func(h string) bool { return r.Header.Get(h) != "" })
+}
+
+// forwardSeen names the forwarding headers a proxied request carries,
+// each with its value (cut at 64 bytes), so a refusal says what it saw:
+// a user with no proxy of their own learns which header came, and from
+// what (#3439, #5073: Trae CN's custom models are called from Trae's
+// servers and replayed here by its client, with X-Forwarded-For set to
+// an address on Trae's side). It never decides anything.
+func forwardSeen(r *http.Request) string {
+	var seen []string
+	for _, h := range forwardHeaders {
+		v := r.Header.Get(h)
+		if v == "" {
+			continue
+		}
+		if len(v) > 64 {
+			v = strings.ToValidUTF8(v[:64], "") + "…"
+		}
+		seen = append(seen, h+": "+v)
+	}
+	return strings.Join(seen, ", ")
 }
 
 func trustProxy() bool {

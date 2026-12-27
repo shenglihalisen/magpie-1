@@ -191,6 +191,49 @@ func TestLibraryProjectCmd(t *testing.T) {
 	refused("rm", ".")
 }
 
+// magpie library project skill take-over (jasonidae on X): the project's
+// own skill, listed under it, becomes the library's for this project
+// alone, by its path or its name: magpie's link where its folder was, for
+// the agents here that read that folder in a project, and no agent's
+// user-wide.
+func TestLibraryProjectSkillTakeOverCmd(t *testing.T) {
+	proj := projectSandbox(t)
+	h, _ := os.UserHomeDir()
+	if out, err := projectOut(t, "add", "."); err != nil {
+		t.Fatal(err, out)
+	}
+	own := filepath.Join(proj, ".claude/skills/mine")
+	if err := os.MkdirAll(own, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(own, "SKILL.md"), []byte("---\nname: mine\ndescription: Mine\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := projectOut(t, "skills", "."); err != nil || !strings.Contains(out, ".claude/skills/mine") || !strings.Contains(out, "skill take-over") {
+		t.Errorf("the project's own skill isn't listed: %v\n%s", err, out)
+	}
+	for _, args := range [][]string{{"skill", "take-over", ".", "nope"}, {"skill", "take-over", ".", "mine", "--yes"}, {"skill", "take-over", "."}} {
+		if out, err := projectOut(t, args...); err == nil {
+			t.Errorf("%v was taken:\n%s", args, out)
+		}
+	}
+	out, err := projectOut(t, "skill", "take-over", ".", "mine")
+	if err != nil || !strings.Contains(out, "mine → claude") {
+		t.Fatalf("take-over: %v\n%s", err, out)
+	}
+	if !linkTo(t, own, "mine") {
+		t.Error(".claude/skills/mine isn't magpie's link")
+	}
+	for _, p := range []string{filepath.Join(h, ".claude/skills/mine"), filepath.Join(h, ".agents/skills/mine")} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Errorf("%s is there: %v", p, err)
+		}
+	}
+	if out, err := projectOut(t, "skill", "take-over", ".", ".claude/skills/mine"); err == nil {
+		t.Errorf("taken over twice:\n%s", out)
+	}
+}
+
 // --keep-files takes the project off the list and leaves what magpie
 // placed there, as the page's "keep its skills" box does.
 func TestLibraryProjectRmKeep(t *testing.T) {
@@ -209,8 +252,8 @@ func TestLibraryProjectRmKeep(t *testing.T) {
 }
 
 func TestLibraryProjectHelp(t *testing.T) {
-	for _, args := range [][]string{{"library", "project", "--help"}, {"library", "projects", "-h"}} {
-		if !helpAsked(args) || !strings.Contains(helpFor(args), "project skill add <dir>") {
+	for _, args := range [][]string{{"library", "project", "--help"}, {"library", "projects", "-h"}, {"library", "project", "skill", "take-over", "--help"}} {
+		if !helpAsked(args) || !strings.Contains(helpFor(args), "project skill add <dir>") || !strings.Contains(helpFor(args), "project skill take-over <dir> <path|name>") {
 			t.Errorf("%v: %q", args, helpFor(args))
 		}
 	}
@@ -277,6 +320,60 @@ func TestLibraryProjectInstructionsCmd(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(proj, "AGENTS.md")); !os.IsNotExist(err) {
 		t.Errorf("AGENTS.md is still there: %v", err)
+	}
+}
+
+// magpie library project instructions <dir> with … (yue_chen_0218 on X):
+// another project takes the text and follows a change to it, and none
+// leaves it the text as its own.
+func TestLibraryProjectInstructionsWithCmd(t *testing.T) {
+	proj := projectSandbox(t)
+	other := filepath.Join(filepath.Dir(proj), "api")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	must := func(args ...string) string {
+		t.Helper()
+		out, err := projectOut(t, args...)
+		if err != nil {
+			t.Fatalf("library project %v: %v\n%s", args, err, out)
+		}
+		return out
+	}
+	agents := func(dir string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	must("add", ".")
+	must("add", other)
+	if out, err := projectOut(t, "instructions", ".", "with", filepath.Join(filepath.Dir(proj), "nope")); err == nil {
+		t.Errorf("a folder that is no project was taken:\n%s", out)
+	}
+	must("instructions", ".", "text", "Use", "pnpm.")
+	if out := must("instructions", ".", "with", "../api"); !strings.Contains(out, "shared with") {
+		t.Errorf("with:\n%s", out)
+	}
+	must("instructions", other, "text", "Use", "bun.")
+	if got := agents(proj); !strings.Contains(got, "\nUse bun.\n") {
+		t.Errorf("AGENTS.md here = %q", got)
+	}
+	var v struct {
+		With []string `json:"with"`
+	}
+	if err := json.Unmarshal([]byte(must("instructions", ".", "--json")), &v); err != nil {
+		t.Fatal(err)
+	}
+	if len(v.With) != 1 || v.With[0] != other {
+		t.Errorf("--json with = %v", v.With)
+	}
+	must("instructions", ".", "with", "none")
+	must("instructions", ".", "text", "Use", "deno.")
+	if got := agents(other); !strings.Contains(got, "\nUse bun.\n") {
+		t.Errorf("api's AGENTS.md after none = %q", got)
 	}
 }
 

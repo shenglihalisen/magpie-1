@@ -38,6 +38,10 @@ type planQuotaSource struct {
 	sure bool
 }
 
+func miniMaxChinaWalletKey(host, key string) bool {
+	return (host == "api.minimaxi.com" || host == "api.minimax.cn") && strings.HasPrefix(key, "sk-api-")
+}
+
 func planQuotaSourceOf(p Provider) (planQuotaSource, bool) {
 	for _, base := range []string{p.Chat, p.Anthropic, p.Responses} {
 		coding := strings.Contains(base, "/api/coding/")
@@ -62,6 +66,9 @@ func planQuotaSourceOf(p Provider) (planQuotaSource, bool) {
 			// a pay-as-you-go key has none, and no card
 			return planQuotaSource{"https://api.commandcode.ai/alpha/billing/credits", true, readCommandCodePlan, false}, true
 		case "api.minimaxi.com", "api.minimax.cn", "api.minimax.io":
+			if miniMaxChinaWalletKey(hostOf(base), p.Key) {
+				continue
+			}
 			// a Coding Plan key (sk-cp-…) is told its windows; a
 			// pay-as-you-go key isn't, and gets no card (#387).
 			// api.minimax.cn is MiniMax China's host since mmx-cli
@@ -300,6 +307,13 @@ func readCommandCodePlan(b []byte) (string, []QuotaWindow, error) {
 // month before its reset): with no span it read as a rate cap to
 // Allowance.CapUsed, and a key at 90% of its month renewing in two days
 // was kept for last instead of spent first (#8594).
+//
+// The reply tells no amounts. Go's docs do (opencode.ai/docs/go): "The
+// 5-hour limit is 20% of your monthly allowance", "The weekly limit is
+// 50%". Without it a month was taken to hold thirty five-hours, not five,
+// so a key half through its five hours was taken to have a sixth of what
+// it had, and Use before expiry kept it behind one whose month ends later
+// (asterwyx on X).
 func readOpenCodeGo(b []byte) (string, []QuotaWindow, error) {
 	type window struct {
 		Percent  *float64 `json:"percent"`
@@ -315,12 +329,13 @@ func readOpenCodeGo(b []byte) (string, []QuotaWindow, error) {
 	for _, x := range []struct {
 		key, name string
 		span      time.Duration
-	}{{"rolling", "5 hours", 5 * time.Hour}, {"weekly", "7 days", 7 * 24 * time.Hour}, {"monthly", "Month", 30 * 24 * time.Hour}} {
+		part      float64
+	}{{"rolling", "5 hours", 5 * time.Hour, .2}, {"weekly", "7 days", 7 * 24 * time.Hour, .5}, {"monthly", "Month", 30 * 24 * time.Hour, 1}} {
 		w, ok := r.Usage[x.key]
 		if !ok || w.Percent == nil {
 			continue
 		}
-		q := QuotaWindow{Name: x.name, Used: *w.Percent, Span: x.span}
+		q := QuotaWindow{Name: x.name, Used: *w.Percent, Span: x.span, part: x.part}
 		if t, err := time.Parse(time.RFC3339, w.ResetsAt); err == nil && *w.Percent > 0 {
 			q.ResetsAt = &t
 		}
@@ -358,6 +373,10 @@ func OpenCodeGoAllowanceForTest(reply []byte, now time.Time) Allowance {
 // subscription. search.hourly, when present beside a plan window, is shown
 // aside so it does not gate model routing. A usage-based-only key has no
 // active limit and returns no windows (no card).
+//
+// The plan's own windows come back bit by bit ("nextRegenPercent",
+// "tickPercent"): nextRegenAt and nextTickAt are the next bit, not a reset
+// of the whole, so they are marked Rolls and no pace is told of them.
 func readSyntheticPlan(b []byte) (string, []QuotaWindow, error) {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(b, &raw); err != nil {
@@ -409,7 +428,7 @@ func readSyntheticPlan(b []byte) (string, []QuotaWindow, error) {
 	switch {
 	case r.PlanWeeklyLimit != nil && r.PlanWeeklyLimit.PercentRemaining != nil:
 		used := clampPct(100 - *r.PlanWeeklyLimit.PercentRemaining)
-		w := QuotaWindow{Name: "7 days", Span: 7 * 24 * time.Hour, Used: used}
+		w := QuotaWindow{Name: "7 days", Span: 7 * 24 * time.Hour, Used: used, Rolls: true}
 		if used > 0 {
 			w.ResetsAt = parseTime(r.PlanWeeklyLimit.NextRegenAt)
 		}
@@ -420,7 +439,7 @@ func readSyntheticPlan(b []byte) (string, []QuotaWindow, error) {
 			if !l.Limited {
 				used = clampPct((*l.Max - *l.Remaining) / *l.Max * 100)
 			}
-			w := QuotaWindow{Name: "5 hours", Span: 5 * time.Hour, Used: used}
+			w := QuotaWindow{Name: "5 hours", Span: 5 * time.Hour, Used: used, Rolls: true}
 			if used > 0 {
 				w.ResetsAt = parseTime(l.NextTickAt)
 			}
@@ -428,7 +447,7 @@ func readSyntheticPlan(b []byte) (string, []QuotaWindow, error) {
 		}
 		if l := r.WeeklyTokenLimit; l != nil && l.PercentRemaining != nil {
 			used := clampPct(100 - *l.PercentRemaining)
-			w := QuotaWindow{Name: "7 days", Span: 7 * 24 * time.Hour, Used: used}
+			w := QuotaWindow{Name: "7 days", Span: 7 * 24 * time.Hour, Used: used, Rolls: true}
 			if used > 0 {
 				w.ResetsAt = parseTime(l.NextRegenAt)
 			}
@@ -691,7 +710,7 @@ func KimiCodeSearch(p Provider) string {
 //
 // A plan on Kimi's monthly allowance (lidazi2016 on Discord) is also, or
 // only, told as shares in usages, as kimi-code reads them
-// (packages/oauth/src/managed-usage.ts, usage-format.ts):
+// (packages/account/src/managed-usage.ts):
 //
 //	"usages":{"limit_5h":{"used_ratio":0.4372,"reset_time":"…"},
 //	  "limit_7d":{…},"limit_month_total":{…},"limit_month_code":{…}}
@@ -700,7 +719,13 @@ func KimiCodeSearch(p Provider) string {
 // share of it (kimi-code) or, on the membership of 2026-09, the coding
 // allowance itself with no total beside it (GCMP's kimiUsage.ts), so it
 // is the month only when limit_month_total isn't there. A window told
-// both ways is taken from usages, as kimi-code does. Each share is read
+// both ways is taken from usages, as kimi-code does, but for a share
+// stuck at 0: Kimi counts some accounts right and tells their shares as 0
+// all the while, a spent window too (MoonshotAI/kimi-code#3908, #3951), so
+// a 0 beside a count of the same window that isn't 0 is the count's. Some
+// plans have no weekly limit any more (Jiabubu on Discord): usages that
+// name no limit_7d have no week, whatever usage says, as kimi-code, which
+// doesn't read usage at all, shows them. Each share is read
 // under its camelCase name too, a reset as text or epoch seconds or
 // milliseconds (EchoBird's fixture), and a limits[] window counted in
 // weeks or months by its length. A booster wallet (加油包) is its
@@ -802,8 +827,11 @@ func readKimiCode(b []byte) (string, []QuotaWindow, error) {
 			out = append(out, w)
 		}
 	}
-	if w, ok := window(r.Usage, "7 days", 7*24*time.Hour); ok {
-		out = append(out, w)
+	share := func(key string) row {
+		if d := r.Usages[key]; d != nil {
+			return d
+		}
+		return r.Usages[camel(key)]
 	}
 	shares := []QuotaWindow{}
 	for _, k := range []struct {
@@ -811,10 +839,7 @@ func readKimiCode(b []byte) (string, []QuotaWindow, error) {
 		span      time.Duration
 	}{{"limit_5h", "5 hours", 5 * time.Hour}, {"limit_7d", "7 days", 7 * 24 * time.Hour},
 		{"limit_month_total", "Month", 30 * 24 * time.Hour}, {"limit_month_code", "Month", 30 * 24 * time.Hour}} {
-		d := r.Usages[k.key]
-		if d == nil {
-			d = r.Usages[camel(k.key)]
-		}
+		d := share(k.key)
 		ratio, ok := num(d["used_ratio"])
 		if !ok {
 			ratio, ok = num(d["usedRatio"])
@@ -824,6 +849,22 @@ func readKimiCode(b []byte) (string, []QuotaWindow, error) {
 			continue
 		}
 		shares = append(shares, QuotaWindow{Name: k.name, Span: k.span, Used: max(0, min(100, ratio*100)), ResetsAt: resetOf(d)})
+	}
+	if w, ok := window(r.Usage, "7 days", 7*24*time.Hour); ok && (len(shares) == 0 || share("limit_7d") != nil) {
+		out = append(out, w)
+	}
+	for i, s := range shares {
+		if s.Used > 0 {
+			continue
+		}
+		// the count's reset is the same moment to a second or two; another
+		// is a window that has begun anew, where 0 is right
+		if j := slices.IndexFunc(out, func(w QuotaWindow) bool {
+			return w.Span == s.Span &&
+				(s.ResetsAt == nil || w.ResetsAt == nil || s.ResetsAt.Sub(*w.ResetsAt).Abs() <= time.Minute)
+		}); j >= 0 {
+			shares[i].Used, shares[i].ResetsAt = out[j].Used, out[j].ResetsAt
+		}
 	}
 	if len(shares) > 0 {
 		out = slices.DeleteFunc(out, func(w QuotaWindow) bool {
@@ -869,7 +910,7 @@ func readKimiCode(b []byte) (string, []QuotaWindow, error) {
 }
 
 // kimiBooster reads Kimi Code's booster wallet (加油包, "Extra usage"),
-// as kimi-code's parseBoosterWallet does (packages/oauth/src/
+// as kimi-code's parseBoosterWallet does (packages/account/src/
 // managed-usage.ts): a balance of type BOOSTER whose amount and
 // amountLeft are cents times 10^6, amountLeft missing meaning none is
 // left; the currency is the monthly limit's or used figure's, else USD.
@@ -1030,8 +1071,14 @@ func planKeyWindows(ctx context.Context, p Provider, src planQuotaSource, key st
 	plan, ws, err = planWindows(ctx, src, key)
 	// a key refused is refused as a team's too
 	if zhipu := strings.HasSuffix(src.url, "/api/monitor/usage/quota/limit"); zhipu && (err != nil || len(ws) == 0) && !zhipuKeyRefusedErr(err) {
-		if tplan, tws, terr := zhipuKeyTeamWindows(ctx, src.url, key, p.ZhipuTeam); terr == nil && len(tws) > 0 {
+		tplan, tws, terr := zhipuKeyTeamWindows(ctx, src.url, key, p.ZhipuTeam)
+		if terr == nil && len(tws) > 0 {
 			return tplan, tws, true, nil
+		}
+		if u, ok := terr.(zhipuTeamUnknown); ok {
+			// no plan of its own, and whether it is on a team's couldn't
+			// be told: unknown, not "no plan" (#10141)
+			err = u.after(err)
 		}
 	} else if zhipu && err == nil {
 		// a person's plan's booster packs; a team's plan has none
@@ -1060,7 +1107,7 @@ func PlanQuotas(ctx context.Context) []SubscriptionQuota {
 	c.Lock()
 	// with allowances read only when asked, the cards stand as they were
 	// last read till the user asks (#1518)
-	if !again && c.data != nil && (time.Since(c.at) < time.Minute || heldRead(ctx)) {
+	if !again && c.data != nil && (time.Since(c.at) < time.Minute || servedKept(ctx)) {
 		defer c.Unlock()
 		return c.data
 	}
@@ -1087,6 +1134,7 @@ func PlanQuotas(ctx context.Context) []SubscriptionQuota {
 			// each key told at its own plan's source: a GLM Coding Plan
 			// key beside a pay-as-you-go one (KeyAccount.Plan)
 			q := p.atKeyPlan(k.Plan)
+			q.Key = k.Key
 			src, ok := planQuotaSourceOf(q)
 			if !ok {
 				continue
@@ -1140,10 +1188,11 @@ func PlanQuotas(ctx context.Context) []SubscriptionQuota {
 				noteKeyAllowance(k, ws, time.Now())
 				if strings.HasSuffix(j.src.url, "/api/monitor/usage/quota/limit") && !team { // Zhipu, Z.ai
 					// the plan's term and its resets (#1191), asked together
-					root := zcodeRoot(j.src.url)
+					// asked through the key's proxy, as its windows were
+					root, via := zcodeRoot(j.src.url), j.p.Via(ctx)
 					resets := make(chan *ResetCredits, 1)
-					go func() { resets <- zhipuPersonalResets(ctx, root, j.key) }()
-					q.Until, q.Renew = zhipuTerm(ctx, root, j.key)
+					go func() { resets <- zhipuPersonalResets(via, root, j.key) }()
+					q.Until, q.Renew = zhipuTerm(via, root, j.key)
 					q.Resets = <-resets
 				}
 			}
@@ -1228,13 +1277,36 @@ func TakesZhipuTeam(p Provider) bool {
 // zhipuKeyTeamWindows is a GLM key's windows on a team's GLM Coding Plan:
 // the quota asked with type=2 where ZCode asks it (bigmodel.cn, api.z.ai),
 // with the team's organization and project in the headers: those the user
-// gave the provider, else those of a ZCode account's team key magpie holds
-// (a key pasted alone is asked without them, which is a guess: ZCode
-// always sends them).
+// gave the provider, else those of a ZCode account's team key magpie holds,
+// else the team projects the key's own account lists (zhipuFoundTeam,
+// #10141). Last, a key is asked without them, which is a guess: ZCode
+// always sends them. err is a zhipuTeamUnknown when whether the key is on
+// a team's plan couldn't be told.
 func zhipuKeyTeamWindows(ctx context.Context, quotaURL, key string, team *ZhipuTeam) (plan string, ws []QuotaWindow, err error) {
-	// the key's own host first (open.bigmodel.cn, as CC Switch asks it),
-	// then where ZCode asks it
-	for _, root := range zhipuTeamRoots(quotaURL) {
+	roots := zhipuTeamRoots(quotaURL)
+	org, project := zhipuTeamOf(key)
+	if team != nil && team.Org != "" && team.Project != "" {
+		org, project = team.Org, team.Project
+	}
+	if org != "" && project != "" {
+		return zhipuTeamAsk(ctx, roots, quotaURL, key, &ZhipuTeam{org, project})
+	}
+	// one of the two typed in narrows what is looked up to it
+	plan, ws, err = zhipuFoundTeamWindows(ctx, roots, quotaURL, key, team)
+	if len(ws) > 0 {
+		return plan, ws, nil
+	}
+	if gplan, gws, gerr := zhipuTeamAsk(ctx, roots, quotaURL, key, nil); gerr == nil && len(gws) > 0 {
+		return gplan, gws, nil
+	}
+	return "", nil, err
+}
+
+// zhipuTeamAsk asks a team's quota at each of roots in turn: the key's own
+// host first (open.bigmodel.cn, as CC Switch asks it), then where ZCode
+// asks it. team nil asks with no team headers.
+func zhipuTeamAsk(ctx context.Context, roots []string, quotaURL, key string, team *ZhipuTeam) (plan string, ws []QuotaWindow, err error) {
+	for _, root := range roots {
 		if plan, ws, err = zhipuKeyTeamAt(ctx, root, quotaURL, key, team); err == nil && len(ws) > 0 {
 			return
 		}
@@ -1251,6 +1323,9 @@ func zhipuTeamRoots(quotaURL string) []string {
 	return []string{own}
 }
 
+// zhipuKeyTeamAt asks a team's quota at root, with the team's headers when
+// team names both. An error that tells nothing of the plan (the network,
+// a 429 or 5xx, a reply that isn't JSON) is a zhipuPassing.
 func zhipuKeyTeamAt(ctx context.Context, root, quotaURL, key string, team *ZhipuTeam) (string, []QuotaWindow, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, root+"/api/monitor/usage/quota/limit?type=2", nil)
 	if err != nil {
@@ -1259,25 +1334,30 @@ func zhipuKeyTeamAt(ctx context.Context, root, quotaURL, key string, team *Zhipu
 	req.Header.Set("Authorization", key)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Accept-Language", "en-US,en")
-	org, project := zhipuTeamOf(key)
 	if team != nil && team.Org != "" && team.Project != "" {
-		org, project = team.Org, team.Project
-	}
-	if org != "" {
-		for k, v := range zcodeTeamHeaders(quotaURL, org, project) {
+		for k, v := range zcodeTeamHeaders(quotaURL, team.Org, team.Project) {
 			req.Header.Set(k, v)
 		}
 	}
 	res, err := Keyed(http.DefaultClient).Do(req)
 	if err != nil {
-		return "", nil, err
+		return "", nil, zhipuPassing{err}
 	}
 	defer res.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= 500 {
+		return "", nil, zhipuPassing{fmt.Errorf("%s", res.Status)}
+	}
 	if res.StatusCode >= 300 {
 		return "", nil, fmt.Errorf("%s", res.Status)
 	}
+	if !json.Valid(b) {
+		return "", nil, zhipuPassing{fmt.Errorf("%s: the reply isn't JSON", res.Status)}
+	}
 	_, ws, err := readZhipuPlan(b)
+	if code, _, ok := zhipuEnvelope(b); err != nil && ok && code != 1113 && zhipuCodeStatus(code) == http.StatusTooManyRequests {
+		err = zhipuPassing{err}
+	}
 	return "GLM Coding Team", ws, err
 }
 

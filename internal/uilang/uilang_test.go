@@ -1,6 +1,9 @@
 package uilang
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // Pick follows the setting, and with "system" (or none) the system's
 // language, as the GUI page's sysLocale does (#301).
@@ -16,6 +19,9 @@ func TestPick(t *testing.T) {
 		{"system", "", "en"},
 		{"system", "ja-JP", "ja"},
 		{"", "de_AT.UTF-8", "de"},
+		{"system", "ko-KR", "ko"},
+		{"", "ko_KR.UTF-8", "ko"},
+		{"ko", "en-US", "ko"},
 		{"system", "zh-Hant-TW", "zh-TW"},
 		{"", "zh_HK", "zh-TW"},
 		{"system", "zh-Hans-HK", "zh"},
@@ -32,10 +38,13 @@ func TestPick(t *testing.T) {
 	if got := Env(func(k string) string { return env[k] }); got != "zh_CN.UTF-8" {
 		t.Errorf("Env skips C: %q", got)
 	}
-	if got := firstAppleLang("(\n    \"zh-Hans-CN\",\n    \"en-US\"\n)\n"); got != "zh-Hans-CN" {
-		t.Errorf("firstAppleLang: %q", got)
-	}
-	if got := firstAppleLang("(\n    en,\n    \"zh-Hans\"\n)\n"); got != "en" {
-		t.Errorf("firstAppleLang unquoted: %q", got)
+	for out, want := range map[string]string{
+		"(\n    \"zh-Hans-CN\",\n    \"en-US\"\n)\n": "zh-Hans-CN en-US",
+		"(\n    en,\n    \"zh-Hans\"\n)\n":           "en zh-Hans",
+		"(\n)\n":                                     "",
+	} {
+		if got := strings.Join(appleLangs(out), " "); got != want {
+			t.Errorf("appleLangs(%q): %q, want %q", out, got, want)
+		}
 	}
 }

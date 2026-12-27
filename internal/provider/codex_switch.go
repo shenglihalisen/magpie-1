@@ -57,6 +57,12 @@ import (
 // process without the agent package.
 var ClaudeThroughMagpie = func() bool { return false }
 
+// ClaudeFolderThroughMagpie is ClaudeThroughMagpie for the Claude Code of
+// the config folder dir (CLAUDE_CONFIG_DIR): whether its settings.json
+// sends its requests to magpie's gateway. Set by the agent package; false
+// until then.
+var ClaudeFolderThroughMagpie = func(dir string) bool { return false }
+
 // claudeOnGateway says whether agent is Claude Code sending its requests
 // to the gateway, which serves them from magpie's accounts (not
 // SwitchOnly): its own sign-in is then the user's alone, and nothing
@@ -108,7 +114,7 @@ func codexLookEvery(u map[string]SubscriptionQuota) time.Duration {
 			return codexNearOutEvery
 		}
 	}
-	return loginSwitchEvery
+	return piLookEvery(u)
 }
 
 // codexIdleAfter is how long no Codex session file has been written for
@@ -141,7 +147,7 @@ func codexDue(now, next time.Time, idle bool) bool {
 // accounts, given every (codexLookEvery), and whether that is for Codex
 // being idle: only an account not near out waits the longer while idle.
 func codexEveryAt(every time.Duration, now time.Time) (time.Duration, bool) {
-	if every >= loginSwitchEvery && codexIdle(now) {
+	if every >= loginSwitchEvery && codexIdle(now) && !piHasActiveAccount() {
 		return codexIdleLookEvery, true
 	}
 	return every, false
@@ -315,6 +321,13 @@ func usedPast(q SubscriptionQuota, share float64, now time.Time) bool {
 	return false
 }
 
+// claudeUsedUp says a Claude account is used up: Claude Code said it hit
+// its limit (out), or a window of its reading q is at 100% (its "Extra
+// usage" window too: it is spending overage). Codex's never is here.
+func claudeUsedUp(agent string, out, known bool, q SubscriptionQuota, now time.Time) bool {
+	return agent == "claude" && (out || known && q.Error == "" && usedPast(q, 100, now))
+}
+
 // NextLogin is the account agent should be signed in to instead of the
 // one it is on: the account magpie moved it off, once that has room again
 // (back); else, when the one it is on is spent, the first of its other
@@ -324,11 +337,13 @@ func usedPast(q SubscriptionQuota, share float64, now time.Time) bool {
 // not read yet is read then (readSpare). ok is false when the agent should
 // stay.
 func NextLogin(ctx context.Context, agent string) (from, to string, back, ok bool) {
-	if leftAlone(agent) {
+	if leftAlone(agent) || claudeApart(agent) {
 		return "", "", false, false // magpie has no say in its sign-in, or was told to leave it be
 	}
-	if agent == "codex" && !codexAutoSwitchOn() {
-		return "", "", false, false // #8542: the user keeps the account to the picker
+	if !autoSwitchOn(agent) {
+		// the user keeps the account to the picker: Codex (#8542), Claude
+		// Code used up on one account first (xiaoyumuxi on Discord)
+		return "", "", false, false
 	}
 	if agent == "claude" && claudeTokenInUse() != "" {
 		// on a setup-token the user switched it to, whose allowance can't
@@ -431,9 +446,14 @@ func NextLogin(ctx context.Context, agent string) (from, to string, back, ok boo
 	// one the user signed the agent in to themselves stays while it is
 	// spent: moved off at once, their sign-in was undone at the next look
 	// (hey_akie on X). Found with room, it is moved on as any other once
-	// it runs out (sign_in_chosen.go)
-	if !keep && choseSignIn(agent, from) {
-		if !known || q.Error != "" || out || q.Held || usedPast(q, share, now) || capped(from, q) {
+	// it runs out (sign_in_chosen.go). A Claude account used up (a window
+	// at 100%, or Claude Code said it hit its limit) is moved on to one
+	// with room all the same: Claude Code answers nothing on it but "You've
+	// hit your limit", or spends its extra usage, and the user signed in
+	// to it when every account was out was left there a week after another
+	// had room again (the owner). A Codex account goes on on its credits.
+	if !keep && choseSignIn(agent, from) && !claudeUsedUp(agent, out, known, q, now) {
+		if !known || q.Error != "" || q.Held || usedPast(q, share, now) || capped(from, q) {
 			return "", "", false, false
 		}
 		forgetChosenSignIn(agent)
@@ -647,6 +667,9 @@ func readSpare(ctx context.Context, l Login) (SubscriptionQuota, bool) {
 // (NextLogin), and answers the account it signed it in to, "" when it
 // stayed.
 func SwitchWhenSpent(ctx context.Context, agent string) (string, error) {
+	if claudeApart(agent) {
+		return "", nil // no sign-in of Claude Code's to move (claude_isolated.go)
+	}
 	// a sign-in the user made since the last look is theirs (noteSignIn)
 	noteSignIn(agent)
 	from, to, back, ok := NextLogin(ctx, agent)
@@ -676,6 +699,7 @@ func SwitchWhenSpent(ctx context.Context, agent string) (string, error) {
 		log.Printf("%s: %s has used %g%% or more of its allowance; signed it in to %s", agent, from, share, to)
 		if agent == "codex" {
 			codexAppSwitched(true, true)
+			noteCodexContinue(from, to, time.Now())
 		}
 	}
 	if agent == "codex" {
@@ -827,6 +851,9 @@ func KeepOnAnAccountWithRoom(ctx context.Context) {
 				continue
 			}
 			lookAtSignIn(ctx, agent)
+		}
+		if readCodex {
+			lookAtPiSignIn(ctx)
 		}
 		// a sign-in made in Claude Code itself, or a proxy picked since,
 		// takes its account's proxy too (#1807)
