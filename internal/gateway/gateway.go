@@ -893,6 +893,8 @@ type Server struct {
 	// #4166)
 	thoughtMu    sync.Mutex
 	thoughtClean map[string]int
+	// wbguard is the WorkBuddy health, pacing and identity ledger.
+	wbguard workBuddyGuardState
 }
 
 // New makes a gateway.
@@ -9639,7 +9641,7 @@ func (s *Server) forward(ctx context.Context, p provider.Provider, to provider.P
 }
 
 // forwardOnce is one request to the provider, as forward makes it.
-func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provider.Protocol, path string, body []byte, in http.Header) (*http.Response, error) {
+func (s *Server) forwardOnceUpstream(ctx context.Context, p provider.Provider, to provider.Protocol, path string, body []byte, in http.Header) (*http.Response, error) {
 	reqCtx := ctx
 	ctx = s.metered(p.Via(ctx), p, "")
 	body = deepseekToolPatterns(p, to, body)
@@ -10113,6 +10115,10 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 	}
 	if to == provider.Anthropic {
 		s.fitUserBetas(p, req.Header)
+	}
+	if isWorkBuddy(p) {
+		body = s.wbguardPrepareIdentity(p, req, body)
+		provider.SetBody(req, body)
 	}
 	sent := len(body)
 	// to another magpie, against a body it kept before (remote_dict.go)

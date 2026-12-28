@@ -2452,6 +2452,14 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 	now := time.Now()
 	d := fallbackCooldown
 	why := failureOf(c, status, body)
+	if strings.EqualFold(header.Get("X-Magpie-WBGuard"), "local") {
+		// The WorkBuddy guard already owns this account's health, soft
+		// ladder, breaker and pool-wide probe lease.  Its local 429 is an
+		// admission decision, not a vendor refusal: do not double-rest the
+		// account or advance the generic gateway backoff.  The candidate
+		// loop may still move on to another account for this request.
+		return Rest{Why: why, Status: status, By: "off", Until: now}
+	}
 	if c.retryDeclined && remoteSessionCap(c.p, status, body) {
 		// Existing conversations can still use the key (#10166).
 		return Rest{Why: why, Status: status, By: "off", Until: now}

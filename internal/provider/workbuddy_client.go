@@ -41,7 +41,10 @@ func workBuddyClientHeaders(h map[string]string, session string) {
 		}
 	}
 
-	conversation := workBuddyConversationID(session)
+	conversation := h["x-conversation-id"]
+	if conversation == "" {
+		conversation = workBuddyConversationID(session)
+	}
 	message := workBuddyHex(32)
 	request := workBuddyHex(32)
 	trace := workBuddyHex(32)
