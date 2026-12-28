@@ -1598,36 +1598,104 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 // only its own accounts changed, so a host never writes another's newer
 // token away with what it read before. The change itself is synchronous;
 // the lock is waited for, and the write made, without holding the event
-// loop. A lock held longer than AUTH_LOCK_STALE was left by a host that
-// died. Changes within this host take the file lock one at a time
-// (authQueue), so they don't poll against each other.
+// loop. The lock is a lease (strict renewal §3.4): it names its holder,
+// and only a holder that is gone is taken from — a live one is waited
+// for, however slow its write, where a merely old lock was anyone's and
+// two hosts wrote at once. Changes within this host take the file lock
+// one at a time (authQueue), so they don't poll against each other.
+// Self-contained: this file's sections are read in slices (tests run the
+// auth section alone), so it borrows nothing from later in the file.
 const AUTH_LOCK_STALE = 10 * 1000
+
+// lockHolderName is where the pid a lock names means something: this
+// machine's (the pod's) hostname. An empty one never matches, so a host
+// that can't name itself waits out others' locks by age alone.
+let lockHostName
+function lockHolderName() {
+  if (lockHostName === undefined) {
+    try {
+      lockHostName = os.hostname()
+    } catch {
+      lockHostName = ""
+    }
+  }
+  return lockHostName
+}
+
+// lockHolderAlive is whether the holder a lock names (h) still runs: true,
+// false, or undefined when that can't be told here (a lock from another
+// host, an old magpie's lock without one, an unaskable pid). A live holder
+// is never taken from.
+function lockHolderAlive(h) {
+  if (!Number.isInteger(h?.pid)) return undefined
+  if (h.host !== undefined && h.host !== lockHolderName()) return undefined
+  try {
+    process.kill(h.pid, 0)
+    return true
+  } catch (e) {
+    return e?.code === "EPERM" // someone else's process
+  }
+}
+
+// takeLockOver removes the lock while it still holds raw, and says whether
+// it did. One process at a time (the .take file): two that judged one lock
+// at once could each remove it, the second the lock the first had just
+// made its own.
+function takeLockOver(lock, raw) {
+  const guard = lock + ".take"
+  try {
+    fs.writeFileSync(guard, "", { flag: "wx", mode: 0o600 })
+  } catch {
+    try {
+      if (Date.now() - fs.statSync(guard).mtimeMs > 10 * 1000) fs.unlinkSync(guard)
+    } catch {}
+    return false
+  }
+  try {
+    if (fs.readFileSync(lock, "utf8") !== raw) return false
+    fs.unlinkSync(lock)
+    return true
+  } catch {
+    return false
+  } finally {
+    try {
+      fs.unlinkSync(guard)
+    } catch {}
+  }
+}
 
 async function lockAuth() {
   const lock = authPath + ".lock"
   fs.mkdirSync(path.dirname(authPath), { recursive: true })
-  let tries = 0
-  for (const start = Date.now(); ; ) {
+  const me = JSON.stringify({ pid: process.pid, host: lockHolderName(), at: Date.now(), n: process.pid + "-" + Math.random().toString(36).slice(2) })
+  for (let start = Date.now(), wait = 5; ; wait = Math.min(wait * 2, 200)) {
     try {
-      fs.closeSync(fs.openSync(lock, "wx", 0o600))
+      fs.writeFileSync(lock, me, { flag: "wx", mode: 0o600 })
       return () => {
         try {
-          fs.unlinkSync(lock)
+          if (fs.readFileSync(lock, "utf8") === me) fs.unlinkSync(lock)
         } catch {}
       }
     } catch (e) {
-      if (e?.code !== "EEXIST" && e?.code !== "EPERM" && e?.code !== "EACCES") throw e
+      if (!["EEXIST", "EPERM", "EACCES"].includes(e?.code)) throw e
     }
-    let old = false
+    let raw = null
+    let h = null
+    let age = 0
     try {
-      old = Date.now() - fs.statSync(lock).mtimeMs > AUTH_LOCK_STALE
+      raw = fs.readFileSync(lock, "utf8")
+      age = Date.now() - fs.statSync(lock).mtimeMs
+      h = JSON.parse(raw)
     } catch {}
-    if (old || Date.now() - start > 2 * AUTH_LOCK_STALE) {
-      try {
-        fs.unlinkSync(lock)
-      } catch {}
+    if (raw !== null) {
+      const held = lockHolderAlive(h)
+      // a holder this host can't ask about (another machine's pod, an old
+      // magpie's empty lock) is judged by its age, as before
+      const old = (Number.isInteger(h?.pid) ? Date.now() - h.at : age) > AUTH_LOCK_STALE
+      if ((held === false || (held === undefined && old)) && takeLockOver(lock, raw)) continue
     }
-    await sleep(Math.min(50, 5 + 5 * tries++))
+    if (Date.now() - start > 60 * 1000) throw new Error("plugin-auth.json is held by another live process of magpie's; not written now")
+    await sleep(wait)
   }
 }
 
@@ -1905,8 +1973,16 @@ function makeClient() {
               // signed in to again, it keeps the new sign-in
               if (had && (!(key in all) || signInsOf(key) !== s.signIns)) return false
               if (JSON.stringify(all[key]) === JSON.stringify(body)) return false
+              // a WorkBuddy sign-in is fenced: the writer names the
+              // generation it read (expectGen), and one that read an older
+              // sign-in loses instead of writing its older tokens over a
+              // newer save (strict renewal §3.3)
+              const wb = providerOf(key) === "workbuddy" || providerOf(key) === "workbuddy-ai"
+              const gen = Number.isInteger(all[key]?.tokenGen) ? all[key].tokenGen : 0
+              if (wb && Number.isInteger(opts?.expectGen) && Number.isInteger(all[key]?.tokenGen) && all[key].tokenGen !== opts.expectGen)
+                throw Object.assign(new Error("a newer sign-in was saved meanwhile"), { code: "E_GEN_CONFLICT" })
               again = key in all
-              all[key] = body
+              all[key] = wb ? { ...body, tokenGen: gen + 1 } : body
             })
           } catch (e) {
             // told to the plugin, which may keep it and save it again or
@@ -4738,7 +4814,15 @@ async function renewLocked(provider, key, a, was) {
   try {
     kept = await changeAuth((all) => {
       if (changed(all[key], was)) return false
-      all[key] = { ...was, ...fields, type: "oauth" }
+      // a WorkBuddy sign-in is fenced by its generation: what this host
+      // read must still be what the file holds, and the file's count goes
+      // up with this save — a slower renewal's save loses here rather
+      // than overwriting a newer token (strict renewal §3.3)
+      const wb = providerOf(key) === "workbuddy" || providerOf(key) === "workbuddy-ai"
+      const gen = Number.isInteger(all[key]?.tokenGen) ? all[key].tokenGen : 0
+      if (wb && Number.isInteger(was?.tokenGen) && gen !== was.tokenGen)
+        throw Object.assign(new Error("a newer sign-in was saved while it was renewed"), { code: "E_GEN_CONFLICT" })
+      all[key] = { ...was, ...fields, type: "oauth", ...(wb ? { tokenGen: gen + 1 } : {}) }
     })
   } catch (e) {
     unsaved.set(key, { secret: secretOf(was), fields })
