@@ -56,20 +56,8 @@ func (s *Server) workBuddyGuard() (*wbguard.Guard, error) {
 		// or to a global proxy.  Direct is available only through an
 		// explicit operator opt-in (MAGPIE_WB_ALLOW_DIRECT=1).
 		var pool []wbguard.EgressEndpoint
-		seen := map[string]bool{}
 		if ps, e := provider.Stored(); e == nil {
-			for _, p := range ps {
-				if !isWorkBuddy(p) {
-					continue
-				}
-				for _, v := range p.AccountProxies {
-					v = strings.TrimSpace(v)
-					if v != "" && !seen[v] {
-						seen[v] = true
-						pool = append(pool, wbguard.EgressEndpoint{URL: v, Capacity: 1})
-					}
-				}
-			}
+			pool = workBuddyEgressPool(ps)
 		}
 		allowDirect := strings.TrimSpace(os.Getenv("MAGPIE_WB_ALLOW_DIRECT")) == "1"
 		if err := g.SetEgressPool(pool, allowDirect); err != nil {
@@ -79,6 +67,27 @@ func (s *Server) workBuddyGuard() (*wbguard.Guard, error) {
 		s.wbguard.g = g
 	})
 	return s.wbguard.g, s.wbguard.err
+}
+
+// workBuddyEgressPool reads the per-account proxies saved in providers.json.
+// Stored providers have no Account (Account is json:"-"), so isWorkBuddy
+// cannot be used here: match the WorkBuddy provider IDs directly.
+func workBuddyEgressPool(ps []provider.Provider) []wbguard.EgressEndpoint {
+	var pool []wbguard.EgressEndpoint
+	seen := map[string]bool{}
+	for _, p := range ps {
+		if p.ID != "workbuddy" && p.ID != provider.WorkBuddyAIID {
+			continue
+		}
+		for _, v := range p.AccountProxies {
+			v = strings.TrimSpace(v)
+			if v != "" && !seen[v] {
+				seen[v] = true
+				pool = append(pool, wbguard.EgressEndpoint{URL: v, Capacity: 1})
+			}
+		}
+	}
+	return pool
 }
 
 func wbguardEnvInt(name string) int {
