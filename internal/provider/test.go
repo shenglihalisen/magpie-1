@@ -73,6 +73,17 @@ type Result struct {
 	// each model's: the editor narrows a key's own models by it
 	// (RainsFlyToDead on X).
 	Refused bool `json:"refused,omitempty"`
+	// Deep: this result came from NVIDIA's long inference test, which
+	// checks a locally computed answer (nvidia_deep.go).
+	Deep bool `json:"deep,omitempty"`
+	// FinishReason, PromptChars and OutputChars are filled by the long
+	// NVIDIA test for the result's detail line.
+	FinishReason string `json:"finishReason,omitempty"`
+	PromptChars  int    `json:"promptChars,omitempty"`
+	OutputChars  int    `json:"outputChars,omitempty"`
+	// Hint is an optional suggestion shown after a result, translated by
+	// the GUI (nvidiaShortHintKey).
+	Hint string `json:"hint,omitempty"`
 }
 
 // Test sends the smallest possible request to each endpoint the vendor
@@ -1727,6 +1738,32 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 	defer res.Body.Close()
 	r.Status = res.StatusCode
 	if res.StatusCode >= 200 && res.StatusCode < 300 {
+		// NVIDIA's long inference test reads the whole reply and checks
+		// its answer against the ground truth (nvidia_deep.go)
+		if exp, ok := nvidiaDeepExpectation(ctx); ok {
+			r.OK, r.Error, r.FinishReason, r.OutputChars = nvidiaDeepVerdict(res.Body, streams(body), exp)
+			return r
+		}
+		// NVIDIA's short test reads the whole reply only to say when it
+		// had no final answer (reasoning only, or cut at its limit), so
+		// the editor can suggest the long inference test
+		if p.IsNVIDIADeepTest() && proto == Chat && strings.HasSuffix(url, "/chat/completions") {
+			raw, rerr := io.ReadAll(io.LimitReader(res.Body, 4<<20))
+			if rerr == nil && streams(body) {
+				if msg, failed := streamAnswer(bytes.NewReader(raw)); failed {
+					r.Error = msg
+					if ctx.Err() == context.DeadlineExceeded {
+						r.Error = fmt.Sprintf("no answer in %s", time.Since(start).Round(time.Second))
+					}
+					return r
+				}
+			}
+			if rerr == nil {
+				r.Hint = nvidiaNormalTestHint(raw, streams(body))
+			}
+			r.OK = true
+			return r
+		}
 		// a stream is answered 200 before the model has said anything, and
 		// can still fail in it: read on to its first word or its error
 		if streams(body) {
@@ -1746,6 +1783,9 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 	// (Provider.Explain): a ChatGPT API account OpenAI won't let share its
 	// plan said only OpenAI's words on every model's test (zyh6036 on X)
 	r.Error = p.Explain(APIError(b, res.Status), res.StatusCode, b)
+	if _, ok := nvidiaDeepExpectation(ctx); ok && nvidiaIsMaintenance(r.Error) {
+		r.Error = "NVIDIA 维护中：" + r.Error
+	}
 	if p.IsPlugin() && res.StatusCode == http.StatusServiceUnavailable && res.Header.Get("Retry-After") != "" && strings.Contains(strings.ToLower(r.Error), "queued") {
 		// asked not to wait (FallbackHeader), a plugin says its vendor's
 		// queue at once. A model in a queue is served, and an agent's

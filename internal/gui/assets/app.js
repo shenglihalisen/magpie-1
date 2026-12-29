@@ -11000,6 +11000,8 @@ function addFormModels(ex) {
   // with Fetch models, under the field together where it is narrow
   const btns = el("span", "add-models-acts");
   btns.append(go, testButton({ id: "" }, t("Test models"), t("Send a tiny request to each model agents see, to find the ones that don't answer"), () => import("./formtests.js").then(() => addFormTest(draw), statusErr)));
+  if (draft.preset === "nvidia" || /integrate\.api\.nvidia\.com/i.test(draft.chat || ""))
+    btns.append(testButton({ id: "" }, t("Long inference test"), t("Send a fresh long reasoning prompt to each NVIDIA model to check real inference, for NVIDIA maintenance at night"), () => import("./formtests.js").then(() => addFormTest(draw, null, true), statusErr)));
   row.append(ex, btns);
   const out = el("div", "models add-models-list");
   out.hidden = true;
@@ -11236,6 +11238,13 @@ function modelTestWhy(p) {
 
 const modelTests = {};
 
+// nvidiaP: NVIDIA NIM (the preset or its hosted endpoint), the only
+// provider with the long inference test for its nightly maintenance
+const nvidiaP = (p) => p?.preset === "nvidia" || /integrate\.api\.nvidia\.com/i.test(p?.chat || "");
+// hintSaid / deepTag: a test result's optional hint and its long-test tag
+const hintSaid = (x) => x?.hint ? " · " + t(x.hint) : "";
+const deepTag = (x) => x?.deep ? " · " + t("long inference") : "";
+
 const testsOn = {};
 async function provTest(id, body) {
   // of: the form asked for, a new one's (id none) as it is open
@@ -11348,7 +11357,7 @@ function renderModels(p) {
     // the API it was asked on said, where the answer says (01huadalang:
     // 右键选择测试只能测试出是不是通的，不能说什么协议是通的)
     const via = x?.protocol ? apiLabel(x.protocol) : "";
-    c.title = (c.title && id + "\n") + (!x ? t("Testing…") : x.byKey || (x.queued ? queuedSaid(x) : x.ok ? t(via ? "Answered via {api} in {took}" : "Answered in {took}", { api: via, took: ledTook(x.ms) }) : (via ? via + " · " : "") + testSaid(x)));
+    c.title = (c.title && id + "\n") + (!x ? t("Testing…") : x.byKey || (x.queued ? queuedSaid(x) : x.ok ? t(via ? "Answered via {api} in {took}" : "Answered in {took}", { api: via, took: ledTook(x.ms) }) + hintSaid(x) + deepTag(x) : (via ? via + " · " : "") + testSaid(x)));
   };
   // a chip's right-click tests that model alone (yonghe); off, saying why, where it can't be (ARNO)
   const noTest = modelTestWhy(p);
@@ -11391,6 +11400,7 @@ function renderModels(p) {
       if (again) return;
       const acts = [noTest ? { name: "Test this model", icon: PLAY_ICON, off: true, why: noTest, run() {} }
         : { name: "Test this model", icon: PLAY_ICON, run: () => testOne(id) }];
+      if (nvidiaP(p) && !noTest && !decidesModel(p, id)) acts.push({ name: "Long-test this model", icon: PLAY_ICON, tip: t("Send a fresh long reasoning prompt to each NVIDIA model to check real inference, for NVIDIA maintenance at night"), run: () => testDeepOne(id) });
       // asked as Codex or Claude Code asks, for a relay that serves only
       // them (耍赖天都爱 on Discord); Claude Code's once it has come
       // through magpie, its headers being the ones it came with
@@ -12135,6 +12145,23 @@ function renderModels(p) {
     } catch (e) { delete modelTests[p.id]; testErr(e); }
     draw();
   });
+  // NVIDIA's long inference test: a fresh long reasoning prompt per model,
+  // checked against the answer computed here (provider.TestNVIDIADeep)
+  const testDeep = nvidiaP(p) && !noTest ? testButton(p, t("Long inference test"), t("Send a fresh long reasoning prompt to each NVIDIA model to check real inference, for NVIDIA maintenance at night"), async () => {
+    let ids = servedIds(p).filter((id) => p.decideTest || !decidesModel(p, id));
+    if (!ids.length) ids = mediaOn(p, "drawIds", "hiddenDrawers");
+    if (!ids.length) { status(t("Pick a model first."), "err"); return; }
+    const got = modelTests[p.id] = {};
+    for (const id of ids) got[id] = null;
+    draw();
+    try {
+      const r = await provTest(p.id, { ...asTyped(), test: ids, deep: true });
+      r.results.forEach((x, i) => { got[ids[i]] = x; });
+      await import("./formtests.js");
+      testsSaid(ids, r.results);
+    } catch (e) { delete modelTests[p.id]; testErr(e); }
+    draw();
+  }) : null;
   // one model, the others' results kept
   // on one of its accounts or keys, where it has several: the result says which (tmr11235 on X)
   const testOne = async (id, as, account) => {
@@ -12145,8 +12172,22 @@ function renderModels(p) {
       const r = await provTest(p.id, { ...asTyped(), test: [id], as, account });
       const x = got[id] = r.results[0];
       const api = x.protocol ? apiLabel(x.protocol) : "", took = ledTook(x.ms), model = id, error = testSaid(x);
-      status((x.queued ? model + ": " + queuedSaid(x) : x.ok ? t(api ? "{model} answered via {api} in {took}" : "{model} answered in {took}", { model, api, took })
+      status((x.queued ? model + ": " + queuedSaid(x) : x.ok ? t(api ? "{model} answered via {api} in {took}" : "{model} answered in {took}", { model, api, took }) + hintSaid(x)
         : t(api ? "{model} didn't answer via {api}: {error}" : "{model} didn't answer: {error}", { model, api, error })) + (p.testPicks && x.account ? " · " + shownText(p, x.account) : ""), x.queued ? "" : x.ok ? "ok" : "err");
+    } catch (e) { delete got[id]; testErr(e); }
+    draw();
+  };
+  // NVIDIA's long inference test on one model, the others' results kept
+  const testDeepOne = async (id, as, account) => {
+    const got = modelTests[p.id] = modelTests[p.id] || {};
+    got[id] = null;
+    draw();
+    try {
+      const r = await provTest(p.id, { ...asTyped(), test: [id], as, account, deep: true });
+      const x = got[id] = r.results[0];
+      const api = x.protocol ? apiLabel(x.protocol) : "", took = ledTook(x.ms), model = id, error = testSaid(x);
+      status((x.ok ? t(api ? "{model} answered via {api} in {took}" : "{model} answered in {took}", { model, api, took }) + deepTag(x)
+        : t(api ? "{model} didn't answer via {api}: {error}" : "{model} didn't answer: {error}", { model, api, error })) + (p.testPicks && x.account ? " · " + shownText(p, x.account) : ""), x.ok ? "ok" : "err");
     } catch (e) { delete got[id]; testErr(e); }
     draw();
   };
@@ -12163,6 +12204,7 @@ function renderModels(p) {
   foot.append(add, addOne, refresh);
   if (noTest) { testAll.disabled = true; testAll.title = testAll.dataset.tip = noTest; }
   foot.append(testAll);
+  if (testDeep) foot.append(testDeep);
   foot.append(rename);
   // a plugin's list that failed is its defaults, not the vendor's
   if (p.listOff) {} // the ids added are the list
