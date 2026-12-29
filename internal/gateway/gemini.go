@@ -589,6 +589,8 @@ func geminiText(raw json.RawMessage) string {
 // text and images. Left unread, the model never saw what the tool read and
 // made it up (#1038).
 func functionResponseParts(parts []gPart, text *string) (images, files []Part) {
+	var said growing
+	blank := strings.TrimSpace(*text) == ""
 	for _, p := range parts {
 		var part Part
 		switch {
@@ -597,10 +599,12 @@ func functionResponseParts(parts []gPart, text *string) (images, files []Part) {
 		case p.FileData != nil:
 			part = Part{MediaType: p.FileData.MimeType, URL: p.FileData.FileURI}
 		case p.Text != "" && !p.Thought:
-			if strings.TrimSpace(*text) != "" {
-				*text += "\n\n"
+			between := ""
+			if !blank {
+				between = "\n\n"
 			}
-			*text += p.Text
+			*text = said.add(*text, between, p.Text)
+			blank = blank && strings.TrimSpace(p.Text) == ""
 			continue
 		default:
 			continue
@@ -1003,7 +1007,7 @@ func renderGemini(res Result, model string) []byte {
 func grounding(parts []Part) map[string]any {
 	var queries []string
 	chunks := []map[string]any{}
-	seen := map[string]bool{}
+	seen, asked := map[string]bool{}, map[string]bool{}
 	searched := false
 	for _, p := range parts {
 		if p.Kind != Search {
@@ -1011,7 +1015,8 @@ func grounding(parts []Part) map[string]any {
 		}
 		searched = true
 		for _, q := range strings.Split(p.Text, "; ") {
-			if q = strings.TrimSpace(q); q != "" && !slices.Contains(queries, q) {
+			if q = strings.TrimSpace(q); q != "" && !asked[q] {
+				asked[q] = true
 				queries = append(queries, q)
 			}
 		}

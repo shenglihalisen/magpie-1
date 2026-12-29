@@ -1,9 +1,12 @@
 package gateway
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"mime"
+	"net/http"
 	"path"
 	"slices"
 	"strings"
@@ -37,18 +40,172 @@ func isAudio(p Part) bool {
 	return p.Kind == File && strings.HasPrefix(strings.ToLower(p.MediaType), "audio/")
 }
 
+// mediaTypeOf returns the normalized MIME type (lowercased, trimmed, without
+// parameters such as ";charset=...") of a Part.MediaType string.
+func mediaTypeOf(raw string) string {
+	mt, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(raw)), ";")
+	return strings.TrimSpace(mt)
+}
+
 // isPDF is whether p is a PDF the client gave.
 func isPDF(p Part) bool {
-	if p.Kind != File {
+	return p.Kind == File && mediaTypeOf(p.MediaType) == "application/pdf"
+}
+
+// officeMediaTypes are the Office and OpenDocument MIME types that an
+// office-capable Chat plugin (capabilities.input.office=true) can receive as
+// inline Chat file parts instead of attachmentText.
+var officeMediaTypes = map[string]bool{
+	"application/vnd.openxmlformats-officedocument.wordprocessingml.document":   true,
+	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":         true,
+	"application/vnd.openxmlformats-officedocument.presentationml.presentation": true,
+	"application/msword":                              true,
+	"application/vnd.ms-excel":                        true,
+	"application/vnd.ms-powerpoint":                   true,
+	"application/vnd.oasis.opendocument.text":         true,
+	"application/vnd.oasis.opendocument.spreadsheet":  true,
+	"application/vnd.oasis.opendocument.presentation": true,
+}
+
+// officeExtMediaTypes maps Office file extensions to MIME types as a fallback
+// when mime.TypeByExtension returns empty (e.g. minimal containers without
+// /etc/mime.types).
+var officeExtMediaTypes = map[string]string{
+	".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+	".doc":  "application/msword",
+	".xls":  "application/vnd.ms-excel",
+	".ppt":  "application/vnd.ms-powerpoint",
+	".odt":  "application/vnd.oasis.opendocument.text",
+	".ods":  "application/vnd.oasis.opendocument.spreadsheet",
+	".odp":  "application/vnd.oasis.opendocument.presentation",
+}
+
+// isOffice is whether p is an Office/OpenDocument file the client gave.
+func isOffice(p Part) bool {
+	return p.Kind == File && officeMediaTypes[mediaTypeOf(p.MediaType)]
+}
+
+// takesOffice is whether the model p serves as model is one its source says
+// takes Office documents (Entry.Inputs, as takesPDF reads it): only such a
+// plugin model is sent an inline Office file as a Chat file part
+// (Request.officeOn).
+func takesOffice(id, model string) bool {
+	for _, e := range provider.Served() {
+		if e.Group == "" && e.Provider.ID == id && e.Model == model {
+			return slices.Contains(e.Inputs, "office")
+		}
+	}
+	return false
+}
+
+// chatOfficeOn is whether an inline Office file goes as a Chat file part to a
+// model of p's that takes Office input on proto (Request.officeOn). Limited to
+// Chat plugins and remote magpies whose model list explicitly advertises
+// magpie_chat_office so third-party Chat endpoints keep attachmentText (#934).
+func chatOfficeOn(p provider.Provider, proto provider.Protocol, model string) bool {
+	if proto != provider.Chat {
 		return false
 	}
-	mt, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(p.MediaType)), ";")
-	return mt == "application/pdf"
+	return p.IsPlugin() || p.RemoteChatOffice(model)
+}
+
+// entryChatOffice reports whether this magpie can safely receive inline Office
+// files as Chat Completions file parts for e (advertised as magpie_chat_office
+// to other magpies), mirroring entryChatPDF.
+func entryChatOffice(e provider.Entry, members func(string) []provider.Member, hasOffice func(id, model string) bool) bool {
+	if e.Group == "" {
+		if e.Provider == nil {
+			return false
+		}
+		return providerChatOffice(*e.Provider, e.Model, slices.Contains(e.Inputs, "office"))
+	}
+	if members == nil || hasOffice == nil {
+		return false
+	}
+	for _, m := range members(e.ID) {
+		if providerChatOffice(m.Provider, m.Model, hasOffice(m.Provider.ID, m.Model)) {
+			return true
+		}
+	}
+	return false
+}
+
+func providerChatOffice(p provider.Provider, model string, hasOffice bool) bool {
+	if !hasOffice {
+		return false
+	}
+	if p.IsPlugin() {
+		return true
+	}
+	if p.IsRemoteMagpie() {
+		return p.RemoteChatOffice(model)
+	}
+	return !slices.Contains(p.Relayed(model), provider.Chat)
+}
+
+// chatHasInlineOffice reports whether a Chat Completions JSON body contains a
+// user message with a Chat file part carrying inline Office document data.
+func chatHasInlineOffice(body []byte) bool {
+	if !bytes.Contains(body, []byte(`"file_data"`)) {
+		return false
+	}
+	var req struct {
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if json.Unmarshal(body, &req) != nil {
+		return false
+	}
+	for _, m := range req.Messages {
+		if m.Role != "user" || len(m.Content) == 0 || m.Content[0] != '[' {
+			continue
+		}
+		var parts []struct {
+			Type string `json:"type"`
+			File *struct {
+				FileData string `json:"file_data"`
+				Filename string `json:"filename"`
+			} `json:"file"`
+		}
+		if json.Unmarshal(m.Content, &parts) != nil {
+			continue
+		}
+		for _, pt := range parts {
+			if pt.Type != "file" || pt.File == nil || strings.TrimSpace(pt.File.FileData) == "" {
+				continue
+			}
+			fd := strings.TrimSpace(pt.File.FileData)
+			if strings.HasPrefix(strings.ToLower(fd), "data:") {
+				if meta, _, ok := strings.Cut(fd[len("data:"):], ","); ok {
+					if officeMediaTypes[mediaTypeOf(meta)] {
+						return true
+					}
+				}
+			} else if ext := strings.ToLower(path.Ext(pt.File.Filename)); officeExtMediaTypes[ext] != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// chatOfficePart is an inline Office file as a Chat Completions file part.
+func chatOfficePart(p Part) map[string]any {
+	return map[string]any{
+		"type": "file",
+		"file": map[string]any{
+			"file_data": &joinedText{"data:" + mediaTypeOf(p.MediaType) + ";base64,", p.Data},
+		},
+	}
 }
 
 // takesPDF is whether the model p serves as model is one its source says
-// takes PDF (Entry.Inputs, as takesAudio reads it): only such a plugin
-// model is sent an inline PDF as a Chat file part (Request.pdfOn).
+// takes PDF (Entry.Inputs, as takesAudio reads it): only such a plugin or
+// remote-magpie model is sent an inline PDF as a Chat file part (Request.pdfOn).
 func takesPDF(id, model string) bool {
 	for _, e := range provider.Served() {
 		if e.Group == "" && e.Provider.ID == id && e.Model == model {
@@ -59,12 +216,101 @@ func takesPDF(id, model string) bool {
 }
 
 // chatPDFOn is whether an inline PDF goes as a Chat file part to a model of
-// p's that takes PDF on proto (Request.pdfOn). Limited to Chat plugins:
+// p's that takes PDF on proto (Request.pdfOn). Limited to Chat plugins and
+// remote magpies whose model list explicitly advertises magpie_chat_pdf:
 // third-party Chat endpoints' file part support is uneven (#934), while a
-// Chat-only plugin declares capabilities.input.pdf specifically for the Chat
-// route it serves.
-func chatPDFOn(p provider.Provider, proto provider.Protocol) bool {
-	return proto == provider.Chat && p.IsPlugin()
+// Chat-only plugin declares capabilities.input.pdf for the Chat route it
+// serves and a remote magpie only sets magpie_chat_pdf when its own backend
+// safely handles Chat file parts.
+func chatPDFOn(p provider.Provider, proto provider.Protocol, model string) bool {
+	if proto != provider.Chat {
+		return false
+	}
+	return p.IsPlugin() || p.RemoteChatPDF(model)
+}
+
+// entryChatPDF reports whether this magpie can safely receive inline PDFs as
+// Chat Completions file parts for e (advertised as magpie_chat_pdf to other
+// magpies). Regular third-party Chat upstreams that relay Chat requests raw
+// return false (#934). hasPDF looks up whether a non-group member model takes
+// PDF input (built once per /v1/models response to avoid rescanning).
+func entryChatPDF(e provider.Entry, members func(string) []provider.Member, hasPDF func(id, model string) bool) bool {
+	if e.Group == "" {
+		if e.Provider == nil {
+			return false
+		}
+		return providerChatPDF(*e.Provider, e.Model, slices.Contains(e.Inputs, "pdf"))
+	}
+	if members == nil || hasPDF == nil {
+		return false
+	}
+	for _, m := range members(e.ID) {
+		if providerChatPDF(m.Provider, m.Model, hasPDF(m.Provider.ID, m.Model)) {
+			return true
+		}
+	}
+	return false
+}
+
+func providerChatPDF(p provider.Provider, model string, hasPDF bool) bool {
+	if !hasPDF {
+		return false
+	}
+	if p.IsPlugin() {
+		return true
+	}
+	if p.IsRemoteMagpie() {
+		return p.RemoteChatPDF(model)
+	}
+	// Backends that do not relay Chat raw (e.g. Gemini-, Anthropic-, or
+	// Responses-only providers and subscriptions) always translate inbound
+	// Chat file parts via parseChat into their native PDF representation.
+	return !slices.Contains(p.Relayed(model), provider.Chat)
+}
+
+// translatedFromRemoteMagpie reports whether r arrived from another magpie
+// that translated a non-Chat client request (e.g. Gemini, Anthropic, or
+// Responses) onto the current endpoint.
+func translatedFromRemoteMagpie(r *http.Request) bool {
+	api := callerOf(r).api
+	return api != "" && api != provider.Chat
+}
+
+// chatHasInlinePDF reports whether a Chat Completions JSON body contains a
+// user message with a Chat file part carrying inline data (file_data).
+func chatHasInlinePDF(body []byte) bool {
+	if !bytes.Contains(body, []byte(`"file_data"`)) {
+		return false
+	}
+	var req struct {
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if json.Unmarshal(body, &req) != nil {
+		return false
+	}
+	for _, m := range req.Messages {
+		if m.Role != "user" || len(m.Content) == 0 || m.Content[0] != '[' {
+			continue
+		}
+		var parts []struct {
+			Type string `json:"type"`
+			File *struct {
+				FileData string `json:"file_data"`
+			} `json:"file"`
+		}
+		if json.Unmarshal(m.Content, &parts) != nil {
+			continue
+		}
+		for _, pt := range parts {
+			if pt.Type == "file" && pt.File != nil && strings.HasPrefix(strings.ToLower(strings.TrimSpace(pt.File.FileData)), "data:application/pdf") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // chatPDFPart is an inline PDF as a Chat Completions file part.

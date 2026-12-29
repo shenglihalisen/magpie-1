@@ -10,8 +10,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/yetone/magpie/internal/proc"
 )
 
 // snapshotCap is the most a snapshot says: it is in every turn's prompt
@@ -119,9 +117,7 @@ func Snapshot(dir string) string {
 func gitLine(dir string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	cmd := proc.CommandContext(ctx, "git", "-C", dir, "status", "--porcelain=v1", "--branch", "--untracked-files=normal")
-	cmd.Env = gitEnv()
-	out, err := proc.OutputOf(cmd)
+	out, err := gitOutput(ctx, dir, "status", "--porcelain=v1", "--branch", "--untracked-files=normal")
 	if err != nil {
 		return ""
 	}

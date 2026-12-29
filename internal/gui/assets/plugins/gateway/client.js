@@ -32,7 +32,16 @@ const wireOpen = new Set(); // recent-call ids whose HTTP headers are open
 let callsPage = 20;
 let callsShown = callsPage;
 
+// What the page was last drawn from. A change made on another page (a
+// provider's models, on Providers) puts its own reply in providers before
+// the reader is back here, so the list a read replaces no longer says what
+// this page shows (iola1999, #11509).
+let drawnFrom = null; // { list, says, hid }
+// what it says beside the list: in which language, and with the keys or not
+const pageSays = () => locale + (gwKeysShown() ? " keys" : "");
+
 function renderGatewayLoading() {
+  drawnFrom = null;
   const page = $("#view-gateway");
   page.classList.add("loading");
   page.setAttribute("aria-busy", "true");
@@ -97,6 +106,24 @@ function renderGatewayView() {
   // a gateway that hides the Agents page (a container, --gateway, On)
   // lists other computers' agents here, under the keys they call with
   if (gatewayHides("agents")) remoteAgentsAt($("#gatewayKeysBlock"));
+  drawnFrom = providers && { list: providers, says: pageSays(), hid: !!prefs?.requestTextHidden };
+}
+
+// followGateway draws the page again when something on it changed since it
+// was drawn, and when only the calls did, only them (an account's last
+// sign-in check isn't on it). It says whether all of it was drawn.
+function followGateway() {
+  const was = drawnFrom;
+  const rest = (p) => JSON.stringify({ ...p, gateway: { ...p.gateway, calls: 0 } }, (k, v) => (k === "seen" ? undefined : v));
+  if (!was || was.says !== pageSays() || was.list !== providers && rest(was.list) !== rest(providers)) {
+    renderGatewayView();
+    return true;
+  }
+  const hid = !!prefs?.requestTextHidden;
+  const calls = was.hid !== hid || JSON.stringify(was.list.gateway.calls) !== JSON.stringify(providers.gateway.calls);
+  drawnFrom = { ...was, list: providers, hid };
+  if (calls && !gatewayHeld(renderActivity)) renderActivity();
+  return false;
 }
 
 // Gateway keys are wanted while shared, and by a web page listed in
@@ -119,7 +146,7 @@ function renderGatewayOwn() {
   $("#gwOwnHead").hidden = !f;
   if (!f) {
     box.replaceChildren();
-    if (!prefs) loadSettings().then(() => view === "gateway" && providers && box.isConnected && renderGatewayView(), () => {});
+    if (!prefs) loadPrefs().then(() => view === "gateway" && providers && box.isConnected && renderGatewayView(), () => {});
     return;
   }
   const rows = f.schema ? magpie.ui.form(f.schema, f.config, async (change) => {
@@ -374,6 +401,12 @@ function renderGatewayLan() {
   choice.setAttribute("role", "group");
   choice.setAttribute("aria-label", t("Share on local network"));
   head.append(el("div", "name grow", t("Share on local network")), choice);
+  // on by MAGPIE_ADDR, not by this switch: held, as Settings holds it
+  // and says why, which a finger can't hover for: a tap says it at the foot
+  if (prefs?.onNetwork && !prefs.lan) {
+    head.title = lanHeld(prefs, choice);
+    head.onpointerup = (e) => { if (e.pointerType === "touch") status(head.title); };
+  }
   box.append(head);
   const list = el("div", "gw-urls");
   const line = (label, url) => {
@@ -562,9 +595,12 @@ const langs4 = () => [["shell", snipWin() ? "PowerShell" : "Shell"], ["curl", "c
 // id brackets ([1m]) that zsh would glob; a comma would make PowerShell
 // pass a list.
 const plainWord = /^[\w%+=:./-]+$/;
-const shQuote = (s) => (plainWord.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`);
+// in '…' fish takes \' for a quote and \\ for one \, where sh doesn't: such a \
+// goes outside the quotes, as every ' does
+const shIn = (s) => s.replace(/'|\\(?=['\\]|$)/g, "'\\$&'");
+const shQuote = (s) => (plainWord.test(s) ? s : `'${shIn(s)}'`);
 // in "…" for a header's spaces, unless it holds what bash expands there
-const shHeader = (s) => (/[$`"\\!]/.test(s) ? `'${s.replaceAll("'", `'\\''`)}'` : `"${s}"`);
+const shHeader = (s) => (/[$`"\\!]/.test(s) ? `'${shIn(s)}'` : `"${s}"`);
 const psQuote = (s) => (plainWord.test(s) ? s : `'${s.replace(/['‘’‚‛]/g, "$&$&")}'`);
 // "…" as the C runtime splits a command line: \" for a quote, and the
 // backslashes before one doubled
@@ -582,7 +618,7 @@ function curlSnippet({ url, headers, body }) {
   // the shell has is still put in there; a key would have to hold both.)
   if (snipWin() && headers.some((h) => h.includes('"'))) return `@'\n${body}\n'@ | curl.exe --%${g} ${winArg(url)} ${headers.map((h) => `-H ${winArg(h)}`).join(" ")} --data-binary "@-"`;
   if (snipWin()) return `@'\n${body}\n'@ | curl.exe${g} ${psQuote(url)} \`\n${headers.map((h) => `  -H ${psHeader(h)} \``).join("\n")}\n  --data-binary "@-"`;
-  return `curl${g} ${shQuote(url)} \\\n${headers.map((h) => `  -H ${shHeader(h)} \\`).join("\n")}\n  -d '${body.replaceAll("'", `'\\''`).replaceAll("\n", "\n      ")}'`;
+  return `curl${g} ${shQuote(url)} \\\n${headers.map((h) => `  -H ${shHeader(h)} \\`).join("\n")}\n  -d '${shIn(body).replaceAll("\n", "\n      ")}'`;
 }
 
 function envSnippet(vars) {
@@ -632,6 +668,49 @@ function connectDeciders() {
     if (typeof d?.id !== "string" || !d.provider || have.has(d.id)) continue;
     have.add(d.id);
     out.push({ id: d.id, name: d.name || d.id, provider: { id: d.provider, name: d.providerName || d.provider, icon: d.icon } });
+  }
+  return out;
+}
+
+// A small highlighter for the four snippet dialects: strings, comments,
+// keywords, numbers, calls, and the env vars and flags shells care about.
+const KEYWORDS = {
+  python: /^(from|import|def|return|await|async|for|in|if|else|None|True|False)$/,
+  node: /^(import|from|const|let|await|async|new|return|function|export|default)$/,
+  shell: /^(export|curl)$/,
+  curl: /^(curl|curl\.exe)$/,
+};
+function highlight(code, lang) {
+  const re = lang === "node"
+    ? /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)|(\/\/.*)|(\b\d+(?:\.\d+)?\b)|([A-Za-z_$][\w$]*)(?=\s*\()|([A-Za-z_$][\w$]*)|(\s+|.)/g
+    : /("(?:[^"\\]|\\.)*"|'[^']*')|(#.*)|(\b\d+(?:\.\d+)?\b(?=[,\s\]}]))|(-{1,2}[A-Za-z][\w-]*)|([A-Z][A-Z0-9_]+)(?==)|([A-Za-z_][\w.]*)(?=\s*\()|([A-Za-z_][\w.]*)|(\\\n|`\n)|(\s+|.)/g;
+  const out = document.createDocumentFragment();
+  const kw = KEYWORDS[lang] || KEYWORDS.shell;
+  let m;
+  while ((m = re.exec(code))) {
+    // an unquoted value after "=" is a string too; found here, as a
+    // lookbehind in the pattern is a syntax error before Safari 16.4 (#220)
+    if (lang !== "node" && !m[1] && code[m.index - 1] === "=") {
+      const v = /\S+/y;
+      v.lastIndex = m.index;
+      const s = v.exec(code);
+      if (s) {
+        out.append(el("span", "tk-s", s[0]));
+        re.lastIndex = m.index + s[0].length;
+        continue;
+      }
+    }
+    let cls = "";
+    if (lang === "node") {
+      if (m[1]) cls = "s"; else if (m[2]) cls = "c"; else if (m[3]) cls = "n";
+      else if (m[4]) cls = kw.test(m[4]) ? "k" : "f"; else if (m[5] && kw.test(m[5])) cls = "k";
+    } else {
+      if (m[1]) cls = "s"; else if (m[2]) cls = "c"; else if (m[3]) cls = "n"; else if (m[4]) cls = "o";
+      else if (m[5]) cls = "v"; else if (m[6]) cls = kw.test(m[6]) ? "k" : "f"; else if (m[7] && kw.test(m[7])) cls = "k";
+      else if (m[9]) cls = "o";
+    }
+    if (cls) out.append(el("span", "tk-" + cls, m[0]));
+    else out.append(m[0]);
   }
   return out;
 }
@@ -794,7 +873,12 @@ let modelQuery = "";
 // read, so no switch shows a state it doesn't know.
 let agentsOff = null;
 function readAgentsOff() {
-  api("agents-off").then((r) => { agentsOff = r; if (view === "gateway") renderGatewayModels(); }).catch(() => {});
+  api("agents-off").then((r) => {
+    // the same again: the list stays as it is drawn
+    if (JSON.stringify(r) === JSON.stringify(agentsOff)) return;
+    agentsOff = r;
+    if (view === "gateway" && drawnFrom) renderGatewayModels();
+  }).catch(() => {});
 }
 async function setAgentsOff(ids, off) {
   if (!ids.length) return;
@@ -1221,22 +1305,23 @@ magpie.plugin("gateway", (ctx) => {
     },
     // opened from another page that had the list: drawn from it at once,
     // not left as empty cards until the new one is in (#123)
+    // One drawn before follows what other pages changed since: the models
+    // of a provider, and an agent's picked model, which holds its switch
     draft() {
-      if (!$("#gateway").childElementCount) renderGatewayView();
+      if (!followGateway()) readAgentsOff();
     },
-    // The page is looked at and left open: coming back to the window
-    // redraws it only when something on it changed, and when only the calls
-    // did, only them (an account's last sign-in check isn't on it).
-    render(was) {
-      const json = (a) => JSON.stringify(a, (k, v) => (k === "seen" ? undefined : v));
-      const same = (a, b) => json(a) === json(b);
-      if (was && !$("#view-gateway").classList.contains("loading") && same({ ...was, gateway: { ...was.gateway, calls: 0 } }, { ...providers, gateway: { ...providers.gateway, calls: 0 } })) {
-        if (!same(was.gateway.calls, providers.gateway.calls) && !gatewayHeld(renderActivity)) renderActivity();
-      } else renderGatewayView();
+    // the page is looked at and left open: coming back to the window
+    // redraws only what changed
+    render() {
+      followGateway();
       // other computers' agents are asked again when drawn the same too
       if (gatewayHides("agents")) remoteAgentsAt($("#gatewayKeysBlock"));
       // and what each key has used of its limits, read on open only before
       refreshGatewayKeys();
+    },
+    // the language changed while the page is open
+    relang() {
+      if (providers && drawnFrom) renderGatewayView();
     },
     // the recent calls again, a page of them (the setting changed)
     calls() {

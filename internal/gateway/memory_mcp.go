@@ -336,7 +336,10 @@ func memoryCallerOf(r *http.Request, rawMeta json.RawMessage) memoryCaller {
 				name = ""
 			}
 			root := strings.TrimSpace(r.Header.Get(MemoryProjectRootHeader))
-			if len(root) > 4096 || strings.ContainsAny(root, "\r\n") {
+			// kept with the project, which a computer looks at later and this
+			// one's memories are synced to others: on Windows a look at a
+			// path on a stranger's computer sends it the user's sign-in
+			if len(root) > 4096 || strings.ContainsAny(root, "\r\n") || uncpath.OnWindows(root) != "" {
 				root = ""
 			}
 			// A path-only project has no repository identity to share. Keep it
@@ -385,6 +388,9 @@ func memoryAgent(id string) string {
 		return "codex"
 	}
 	if l == "" || l == "magpie" || l == "other" || l == "go-http-client" || usage.IsLibrary(l) {
+		return ""
+	}
+	if agentKept(id) != id {
 		return ""
 	}
 	return id
@@ -748,6 +754,9 @@ func projectFilesNote(c memoryCaller, m *memory.Memory) string {
 	}
 	var found []string
 	for _, root := range c.project.Roots {
+		if uncpath.Refusal(root) != "" {
+			continue // as memory's own projectHere: not looked at
+		}
 		for _, f := range projectInstructionFiles {
 			if fi, err := os.Stat(filepath.Join(root, filepath.FromSlash(f))); err == nil && !fi.IsDir() {
 				found = append(found, f)

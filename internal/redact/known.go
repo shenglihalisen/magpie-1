@@ -380,7 +380,7 @@ func (o Options) coversUnsourcedKind(kind string) bool {
 // model's score and secret checks.
 func (o Options) pickKnown(s string, i int, k knownValue, srcs []knownSource, sourced bool) (knownPick, bool) {
 	if !sourced {
-		if !o.coversUnsourcedKind(k.kind) {
+		if !o.coversUnsourcedKind(k.kind) || k.kind == "PASSWORD" && !passwordAt(s, i, i+len(k.v)) {
 			return knownPick{}, false
 		}
 		by := knownByUnknown
@@ -404,6 +404,11 @@ func (o Options) pickKnown(s string, i int, k knownValue, srcs []knownSource, so
 			active = o.coversModelSource(s, i, k, src)
 		}
 		if !active {
+			continue
+		}
+		// Discard an old false hit before ranking: another finder may
+		// explicitly mask this same value under a different label.
+		if src.kind == "PASSWORD" && src.by != knownByYours && src.by != knownByPlugin && !passwordAt(s, i, i+len(k.v)) {
 			continue
 		}
 		p := knownPick{v: k.v, kind: src.kind, cat: src.cat, rank: o.knownRank(src.kind), by: src.by, score: src.score}
@@ -436,6 +441,11 @@ func (o Options) coversModelSource(s string, i int, k knownValue, src knownSourc
 		// value, or by a magpie before codeName took it) went as
 		// {{SECRET_…}} wherever the user wrote it after (Eiv92wa
 		// on X)
+		return false
+	}
+	if sc < ruleFound && src.kind == "SECRET" && fileMode(k.v) {
+		// a listing's mode, as modelTakes lets go: a magpie before it
+		// had drwxr-xr-x@ masked in every ls -la (DeepStock, #11458)
 		return false
 	}
 	return true
@@ -603,6 +613,9 @@ func knownSpans(s string, o Options) []span {
 					continue
 				}
 				if scored && sc < ruleFound && k.kind == "SECRET" && codeName(k.v) && !credentialAt(s, i) {
+					continue
+				}
+				if scored && sc < ruleFound && k.kind == "SECRET" && fileMode(k.v) {
 					continue
 				}
 			}

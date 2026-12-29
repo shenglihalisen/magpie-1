@@ -17,7 +17,8 @@ import (
 // Codex's catalog lists it on gpt-6.3-astra alone, and Codex offers it on
 // every provider it asks on Responses but Bedrock and Vertex; magpie offers
 // it the same: at OpenAI's own API and a relay or custom URL asking it on
-// Responses (a ChatGPT account's list says it already), and nowhere else:
+// Responses (a ChatGPT account's list says it already), and in no other
+// provider's own levels:
 // not GPT-6.2 Astra, a Sol or Terra, a relay asking it on Chat or
 // Anthropic's Messages only, Copilot, Bedrock or Vertex.
 func TestPersistentOnAstraOnly(t *testing.T) {
@@ -42,14 +43,14 @@ func TestPersistentOnAstraOnly(t *testing.T) {
 	withUltra := append(slices.Clone(levels), "ultra")
 	s := settings.Load()
 	openai := Provider{ID: "openai", Responses: "https://api.openai.com/v1", Chat: "https://api.openai.com/v1"}
-	if e := entryFor(openai, catalog.Model{ID: "gpt-6.3-astra", Efforts: levels}, s); !slices.Equal(e.Efforts, append(slices.Clone(withUltra), "persistent")) {
+	if e := entryFor(openai, catalog.Model{ID: "gpt-6.3-astra", Efforts: levels}, &s); !slices.Equal(e.Efforts, append(slices.Clone(withUltra), "persistent")) {
 		t.Fatalf("openai/gpt-6.3-astra: %v", e.Efforts)
 	}
 	// the reporter's: a relay asked on Responses and Anthropic's Messages,
 	// with Auto as its API; and one on Responses alone
 	relay := Provider{ID: "relay", Responses: "https://relay.example/v1", Anthropic: "https://relay.example"}
 	for _, p := range []Provider{relay, {ID: "custom", Responses: "https://llm.example.com/v1"}} {
-		if e := entryFor(p, catalog.Model{ID: "gpt-6.3-astra", Efforts: levels}, s); !slices.Equal(e.Efforts, append(slices.Clone(withUltra), "persistent")) {
+		if e := entryFor(p, catalog.Model{ID: "gpt-6.3-astra", Efforts: levels}, &s); !slices.Equal(e.Efforts, append(slices.Clone(withUltra), "persistent")) {
 			t.Errorf("%s/gpt-6.3-astra: %v", p.ID, e.Efforts)
 		}
 		// the levels the provider editor offers to keep, and the
@@ -73,7 +74,7 @@ func TestPersistentOnAstraOnly(t *testing.T) {
 		{Provider{ID: "bedrock", Preset: "bedrock-mantle", Responses: "https://bedrock-mantle.us-east-1.api.aws/v1"}, "gpt-6.3-astra"},
 		{Provider{ID: "vertex", Preset: VertexPreset, Chat: "https://aiplatform.googleapis.com/v1"}, "gpt-6.3-astra"},
 	} {
-		if e := entryFor(c.p, catalog.Model{ID: c.id, Efforts: levels}, s); !slices.Equal(e.Efforts, withUltra) {
+		if e := entryFor(c.p, catalog.Model{ID: c.id, Efforts: levels}, &s); !slices.Equal(e.Efforts, withUltra) {
 			t.Errorf("%s/%s: %v", c.p.ID, c.id, e.Efforts)
 		}
 	}
@@ -84,17 +85,83 @@ func TestPersistentOnAstraOnly(t *testing.T) {
 	if err := settings.Save(set); err != nil {
 		t.Fatal(err)
 	}
-	if e := entryFor(relay, catalog.Model{ID: "gpt-6.3-astra", Efforts: levels}, set); !slices.Equal(e.Efforts, withUltra) {
+	if e := entryFor(relay, catalog.Model{ID: "gpt-6.3-astra", Efforts: levels}, &set); !slices.Equal(e.Efforts, withUltra) {
 		t.Errorf("relay/gpt-6.3-astra on Messages: %v", e.Efforts)
 	}
-	if e := entryFor(openai, catalog.Model{ID: "gpt-6.3-astra"}, s); len(e.Efforts) != 0 {
+	if e := entryFor(openai, catalog.Model{ID: "gpt-6.3-astra"}, &s); len(e.Efforts) != 0 {
 		t.Errorf("openai/gpt-6.3-astra with no levels: %v", e.Efforts)
 	}
 	// a ChatGPT account's: as the backend lists it, once
 	codex := Provider{ID: "codex", Account: &Account{Agent: "codex"}}
 	own := append(slices.Clone(withUltra), "persistent")
-	if e := entryFor(codex, catalog.Model{ID: "gpt-6.3-astra", Efforts: own}, s); !slices.Equal(e.Efforts, own) {
+	if e := entryFor(codex, catalog.Model{ID: "gpt-6.3-astra", Efforts: own}, &s); !slices.Equal(e.Efforts, own) {
 		t.Fatalf("codex/gpt-6.3-astra: %v", e.Efforts)
+	}
+}
+
+// yuushabu_buyinn on X: DeepSeek had Persistent in Codex and Copilot's and
+// Devin's GPT-6.3 Astra didn't. Codex is offered it (PersistentToo, which
+// codexcat turns into the level) on an Astra from 6.3 on at an account that
+// isn't ChatGPT's or at a plugin, and on a group of such; its levels stay as
+// its list has them, so no other agent sees it and the gateway sends its
+// strongest. Not another model there, one whose levels aren't known, a
+// ChatGPT account's, a key's provider's (its own levels say) or another
+// magpie's.
+func TestPersistentStandIn(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+
+	levels := []string{"low", "medium", "high", "xhigh", "max"}
+	copilot := Provider{ID: "copilot", Responses: "https://api.githubcopilot.example", Account: &Account{Agent: "copilot"}}
+	devin := PluginForTest("devin", "devin")
+	// a plugin's list comes with its sign-in, not from the lists fetched
+	devin.Account.models = func() []catalog.Model {
+		return []catalog.Model{{ID: "gpt-6-3-astra", Efforts: levels}, {ID: "gpt-6-astra", Efforts: levels}}
+	}
+	codex := Provider{ID: "codex", Responses: "https://chatgpt.example", Account: &Account{Agent: "codex"}}
+	relay := Provider{ID: "relay", Chat: "https://relay.example/v1"}
+	magpie := Provider{ID: "home", Preset: RemoteMagpiePreset, Responses: "https://home.example/v1"}
+	for _, p := range []Provider{copilot, codex, relay, magpie} {
+		if err := catalog.SaveLive(p.ID, p.Base(Responses), []catalog.Model{
+			{ID: "gpt-6.3-astra", Efforts: levels}, {ID: "gpt-6.2-astra", Efforts: levels}, {ID: "gpt-6.3-sol", Efforts: levels}, {ID: "gpt-6.4-astra"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	none := func(string) []Member { return nil }
+	for _, c := range []struct {
+		p     Provider
+		model string
+		want  bool
+	}{
+		{copilot, "gpt-6.3-astra", true}, {devin, "gpt-6-3-astra", true}, {devin, "gpt-6-astra", false},
+		{copilot, "gpt-6.2-astra", false}, {copilot, "gpt-6.3-sol", false}, {copilot, "gpt-6.4-astra", false},
+		{codex, "gpt-6.3-astra", false}, {relay, "gpt-6.3-astra", false}, {magpie, "gpt-6.3-astra", false},
+	} {
+		var m catalog.Model
+		CodexTiers(&m, Entry{ID: c.p.ID + "/" + c.model, Provider: &c.p, Model: c.model}, none)
+		if m.PersistentToo != c.want {
+			t.Errorf("%s/%s: PersistentToo %v, efforts %v", c.p.ID, c.model, m.PersistentToo, c.p.Efforts(c.model))
+		}
+	}
+	if copilot.HasPersistent("gpt-6.3-astra") {
+		t.Error("Copilot's Astra lists persistent itself: it would be sent as Codex sends it")
+	}
+	for _, c := range []struct {
+		members []Member
+		want    bool
+	}{
+		{[]Member{{Provider: copilot, Model: "gpt-6.3-astra"}, {Provider: devin, Model: "gpt-6-3-astra"}}, true},
+		{[]Member{{Provider: relay, Model: "gpt-6.3-astra"}, {Provider: copilot, Model: "gpt-6.3-sol"}}, false},
+	} {
+		var m catalog.Model
+		CodexTiers(&m, Entry{ID: "group/g", Group: "g"}, func(string) []Member { return c.members })
+		if m.PersistentToo != c.want {
+			t.Errorf("a group of %s and %s: PersistentToo %v", c.members[0].Provider.ID, c.members[1].Provider.ID, m.PersistentToo)
+		}
 	}
 }
 
@@ -188,7 +255,7 @@ func TestPersistentGivenByHand(t *testing.T) {
 		if got := p.Known(model); !slices.Equal(got, given) {
 			t.Errorf("%s: Known %v", ref, got)
 		}
-		if e := entryFor(p, catalog.Model{ID: model, Efforts: levels}, settings.Load()); !slices.Equal(e.Efforts, given) {
+		if e := entryFor(p, catalog.Model{ID: model, Efforts: levels}, settings.Ref()); !slices.Equal(e.Efforts, given) {
 			t.Errorf("%s in the agents' lists: %v", ref, e.Efforts)
 		}
 	}
@@ -235,7 +302,7 @@ func TestPersistentGivenByHand(t *testing.T) {
 	}
 	s := settings.Load()
 	s.ModelEfforts = map[string][]string{"codex/gpt-6.3-astra": {"high", "persistent"}}
-	if e := entryFor(codex, catalog.Model{ID: "gpt-6.3-astra", Efforts: given}, s); !slices.Equal(e.Efforts, []string{"high", "persistent"}) {
+	if e := entryFor(codex, catalog.Model{ID: "gpt-6.3-astra", Efforts: given}, &s); !slices.Equal(e.Efforts, []string{"high", "persistent"}) {
 		t.Errorf("a ChatGPT account's Astra kept at high and Persistent: %v", e.Efforts)
 	}
 }

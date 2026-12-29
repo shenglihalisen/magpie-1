@@ -129,7 +129,10 @@ func zenFreeTools(r *Request) *zenTools {
 		}
 		up := zenWireName(own, taken)
 		taken[up] = true
-		to[own], z.back[up] = up, own
+		to[own] = up
+		if provider.NameBack(own) {
+			z.back[up] = own
+		}
 		return up
 	}
 	for i, t := range tools {
@@ -380,6 +383,7 @@ func zenRound(z *zenTools, ask round) round {
 		out := make(chan Event, 16)
 		go func() {
 			defer close(out)
+			defer brokeOn(ctx.Done(), "a reply of OpenCode Zen's", out)
 			f := &zenReply{z: z}
 			send := func(ev Event) {
 				select {

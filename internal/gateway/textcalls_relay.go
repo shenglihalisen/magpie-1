@@ -58,6 +58,7 @@ type responsesTextCalls struct {
 
 	pending string
 	held    string
+	holds   growing // where held is joined
 	holding bool
 	native  bool            // the reply made a call itself
 	called  map[string]bool // the tools it called
@@ -216,6 +217,19 @@ func (t *responsesTextCalls) doneText(s string) []byte {
 	return out
 }
 
+// heldPart is the held text's part of item, a message, nil when it has
+// none there. partIdx is as the provider said it, one below zero too.
+func (t *responsesTextCalls) heldPart(item map[string]any) map[string]any {
+	content, _ := item["content"].([]any)
+	if t.partIdx < 0 || t.partIdx >= len(content) {
+		return nil
+	}
+	if part, _ := content[t.partIdx].(map[string]any); part != nil && part["type"] == "output_text" {
+		return part
+	}
+	return nil
+}
+
 // itemText rewrites the held message item's part's text to s.
 func (t *responsesTextCalls) itemText(s string) []byte {
 	if t.itemDone == nil {
@@ -225,12 +239,10 @@ func (t *responsesTextCalls) itemText(s string) []byte {
 	ne := t.itemDone
 	if decodeNumbers(eventData(t.itemDone), &e) == nil {
 		if item, _ := e["item"].(map[string]any); item != nil {
-			if content, _ := item["content"].([]any); len(content) > t.partIdx {
-				if part, _ := content[t.partIdx].(map[string]any); part != nil && part["type"] == "output_text" {
-					part["text"] = s
-					if nb := reData(t.itemDone, e); nb != nil {
-						ne = nb
-					}
+			if part := t.heldPart(item); part != nil {
+				part["text"] = s
+				if nb := reData(t.itemDone, e); nb != nil {
+					ne = nb
 				}
 			}
 		}
@@ -291,7 +303,7 @@ func (t *responsesTextCalls) event(ev []byte) []byte {
 		s := t.pending + said
 		t.pending = ""
 		if t.holding {
-			t.held += s // held is never empty here, so a string of its own
+			t.held = t.holds.add(t.held, "", s) // held is never empty here, so a string of its own
 			return nil
 		}
 		if at, tail := textCallAt(s); at >= 0 {
@@ -463,12 +475,9 @@ func (t *responsesTextCalls) rewritten(ev, data []byte, s string, items []map[st
 		if m == nil || m["id"] != t.itemID {
 			continue
 		}
-		content, _ := m["content"].([]any)
-		if len(content) > t.partIdx {
-			if part, _ := content[t.partIdx].(map[string]any); part != nil && part["type"] == "output_text" {
-				part["text"] = s
-				changed = true
-			}
+		if part := t.heldPart(m); part != nil {
+			part["text"] = s
+			changed = true
 		}
 		break
 	}
@@ -574,6 +583,7 @@ func (t *responsesTextCalls) whole(b []byte) []byte {
 type gemHold struct {
 	pending string
 	held    string
+	joined  growing // where held is joined
 	holding bool
 	native  bool            // the candidate made a call itself
 	called  map[string]bool // the tools it called
@@ -584,6 +594,8 @@ type geminiTextCalls struct {
 	sse   bool
 	buf   []byte
 	holds map[int]*gemHold
+
+	places *relayPlaces
 }
 
 func (t *geminiTextCalls) hold(i int) *gemHold {
@@ -592,6 +604,7 @@ func (t *geminiTextCalls) hold(i int) *gemHold {
 	}
 	if t.holds[i] == nil {
 		t.holds[i] = &gemHold{}
+		t.places.saw(len(t.holds))
 	}
 	return t.holds[i]
 }
@@ -689,7 +702,7 @@ func (t *geminiTextCalls) candidates(ch map[string]any) bool {
 				s := h.pending + was
 				h.pending = ""
 				if h.holding {
-					h.held += s
+					h.held = h.joined.add(h.held, "", s)
 					changed = true
 					continue
 				}

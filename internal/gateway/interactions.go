@@ -731,7 +731,8 @@ type ixWriter struct {
 	started bool     // the stream's 200 and first events are written
 	failed  bool     // an error was said
 
-	steps    []map[string]any // each step, whole (the reply's steps when not streaming)
+	steps    []map[string]any // each step, whole; of a stream only what the open one's kind is
+	said     growing          // the text the open step takes more of
 	open     int              // the step still taking deltas, -1 for none
 	calls    bool             // the reply asks for a function's result
 	reason   string           // Gemini's finishReason
@@ -771,7 +772,7 @@ func (x *ixWriter) Write(p []byte) (int, error) {
 	if !x.sse || x.status >= 300 {
 		return len(p), nil
 	}
-	for {
+	for more := lineEnded(x.buf, len(p)) >= 0; more; {
 		i := bytes.IndexByte(x.buf, '\n')
 		if i < 0 {
 			break
@@ -952,6 +953,9 @@ func (x *ixWriter) output() {
 // start closes the open step and opens step.
 func (x *ixWriter) start(step map[string]any) {
 	x.stop()
+	if n := len(x.steps); x.stream && n > 0 {
+		x.steps[n-1] = nil // said, and read no more
+	}
 	x.open = len(x.steps)
 	whole := map[string]any{}
 	for k, v := range step {
@@ -970,11 +974,20 @@ func (x *ixWriter) delta(d map[string]any) {
 		return
 	}
 	s := x.steps[x.open]
+	if x.stream {
+		// said as it comes, and of its steps only a signature is asked
+		// again (thought): a stream isn't kept
+		if d["type"] == "thought_signature" {
+			s["signature"] = true
+		}
+		x.event("step.delta", map[string]any{"index": x.open, "delta": d})
+		return
+	}
 	switch d["type"] {
 	case "text":
 		content, _ := s["content"].([]map[string]any)
 		if n := len(content); n > 0 && content[n-1]["type"] == "text" {
-			content[n-1]["text"] = content[n-1]["text"].(string) + d["text"].(string)
+			content[n-1]["text"] = x.said.add(content[n-1]["text"].(string), "", d["text"].(string))
 		} else {
 			content = append(content, map[string]any{"type": "text", "text": d["text"]})
 		}
@@ -992,7 +1005,7 @@ func (x *ixWriter) delta(d map[string]any) {
 		summary, _ := s["summary"].([]map[string]any)
 		text := d["content"].(map[string]any)["text"].(string)
 		if n := len(summary); n > 0 {
-			summary[n-1]["text"] = summary[n-1]["text"].(string) + text
+			summary[n-1]["text"] = x.said.add(summary[n-1]["text"].(string), "", text)
 		} else {
 			summary = append(summary, map[string]any{"type": "text", "text": text})
 		}
@@ -1005,9 +1018,6 @@ func (x *ixWriter) delta(d map[string]any) {
 			args = map[string]any{}
 		}
 		s["arguments"] = args
-	}
-	if x.stream {
-		x.event("step.delta", map[string]any{"index": x.open, "delta": d})
 	}
 }
 
@@ -1082,6 +1092,7 @@ func (x *ixWriter) finish() {
 		// an error in Google's shape, as the Gemini route said it
 		if ct := x.header.Get("Content-Type"); ct != "" {
 			x.w.Header().Set("Content-Type", ct)
+			notAPage(x.w.Header())
 		}
 		if x.started {
 			msg := topGet(x.buf, "error").Get("message").String()

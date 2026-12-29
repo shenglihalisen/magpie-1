@@ -7,6 +7,7 @@ import (
 	"os"
 	"unsafe"
 
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/redact"
 	"github.com/yetone/magpie/internal/shelf"
 	"github.com/yetone/magpie/internal/usage"
@@ -183,6 +184,10 @@ type captureResponseWriter struct {
 	live *liveRow
 }
 
+// under is the writer beneath, for what is to be found there (namesUntold).
+// It is no Unwrap: what is held here is not to be written past.
+func (c *captureResponseWriter) under() http.ResponseWriter { return c.ResponseWriter }
+
 func (w *captureResponseWriter) Write(p []byte) (int, error) {
 	w.live.observe(p)
 	w.body.add(p)
@@ -276,7 +281,7 @@ func (s *spool) write(b []byte) bool {
 		if pattern == "" {
 			pattern = "magpie-archive-*"
 		}
-		f, err := os.CreateTemp("", pattern)
+		f, err := appdir.CreateTemp("", pattern)
 		if err != nil {
 			s.fail()
 			return false

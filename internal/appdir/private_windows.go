@@ -31,6 +31,10 @@ func KeepPrivate() {
 	}
 	_ = shutOut(cfg)
 	_ = shutOut(cache)
+	// nor may anyone move a folder these are in away, and put another with
+	// settings of theirs in its place
+	holdAbove(cfg)
+	holdAbove(cache)
 }
 
 // whereIs is the folder dir links to, or dir.
@@ -64,24 +68,7 @@ func makePrivate(dir string) error {
 	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 		return err
 	}
-	me, err := userSID()
-	if err != nil {
-		return err
-	}
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + me.String() + ")")
-	if err != nil {
-		return err
-	}
-	p, err := windows.UTF16PtrFromString(dir)
-	if err != nil {
-		return err
-	}
-	sa := &windows.SecurityAttributes{SecurityDescriptor: sd}
-	sa.Length = uint32(unsafe.Sizeof(*sa))
-	if err := windows.CreateDirectory(p, sa); err != nil {
-		return &os.PathError{Op: "mkdir", Path: dir, Err: err}
-	}
-	return nil
+	return mkdirPrivate(dir)
 }
 
 // remote is whether dir is on another computer, which has accounts of its
@@ -152,41 +139,58 @@ func everyone(sid *windows.SID) bool {
 // shutOut takes from dir, and from all that is in it, what it has from the
 // folder above it for everyone. It changes nothing when that is nothing,
 // so what the user gives by hand after stays.
-func shutOut(dir string) error {
-	if mine, err := isMine(dir); err != nil || !mine {
+func shutOut(dir string) error { return closeTo(dir, false) }
+
+// closeTo leaves path to its user and the accounts they named: a folder
+// (shutOut), or one file, which loses all it lets everyone do, whoever
+// gave them that.
+func closeTo(path string, file bool) error {
+	acl, err := closedACL(path, file)
+	if err != nil || acl == nil {
 		return err
 	}
-	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	// protected: the folder above has no more say, and what is in path and
+	// had its permissions from there has them from path now
+	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil)
+}
+
+// closedACL is what closeTo gives path, nil when everyone has nothing
+// there already.
+func closedACL(path string, file bool) (*windows.ACL, error) {
+	if mine, err := isMine(path); err != nil || !mine {
+		return nil, err
+	}
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	acl, _, err := sd.DACL()
 	if err != nil || acl == nil {
-		return err // no permissions kept here
+		return nil, err // no permissions kept here
 	}
 	me, err := userSID()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var deny, allow [][]byte
 	open := false
 	for i := range uint32(acl.AceCount) {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if err := windows.GetAce(acl, i, &ace); err != nil {
-			return err
+			return nil, err
 		}
 		b := append([]byte(nil), unsafe.Slice((*byte)(unsafe.Pointer(ace)), ace.Header.AceSize)...)
 		switch ace.Header.AceType {
 		case windows.ACCESS_ALLOWED_ACE_TYPE:
 			sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
-			if ace.Header.AceFlags&windows.INHERITED_ACE != 0 {
-				if everyone(sid) {
-					open = true
-					continue
-				}
-				if ours(sid, me) {
-					continue // given below
-				}
+			given := ace.Header.AceFlags&windows.INHERITED_ACE == 0
+			if everyone(sid) && (file || !given) {
+				open = true
+				continue
+			}
+			if ours(sid, me) && (file || !given) {
+				continue // given below
 			}
 			allow = append(allow, b)
 		case windows.ACCESS_DENIED_ACE_TYPE:
@@ -196,31 +200,28 @@ func shutOut(dir string) error {
 		}
 	}
 	if !open {
-		return nil
+		return nil, nil
 	}
-	base, err := windows.SecurityDescriptorFromString("D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + me.String() + ")")
+	flags := "OICI"
+	if file {
+		flags = ""
+	}
+	base, err := windows.SecurityDescriptorFromString("D:(A;" + flags + ";FA;;;SY)(A;" + flags + ";FA;;;BA)(A;" + flags + ";FA;;;" + me.String() + ")")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	full, _, err := base.DACL()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for i := range uint32(full.AceCount) {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if err := windows.GetAce(full, i, &ace); err != nil {
-			return err
+			return nil, err
 		}
 		allow = append(allow, append([]byte(nil), unsafe.Slice((*byte)(unsafe.Pointer(ace)), ace.Header.AceSize)...))
 	}
-	closed, err := newACL(append(deny, allow...))
-	if err != nil {
-		return err
-	}
-	// protected: the folder above has no more say, and what is in dir and
-	// had its permissions from there has them from dir now
-	return windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, closed, nil)
+	return newACL(append(deny, allow...))
 }
 
 // newACL is the list of aces, each its folder's own now.

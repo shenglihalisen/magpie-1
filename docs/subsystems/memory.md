@@ -119,8 +119,14 @@ still judges by `fromBrowser`.
   computer's. A `dir:` project is kept under `dir:remote:<key id>:`, apart
   from this computer's folders and other keys'. Its root is a folder there
   (`elsewhere`): a relative `project` isn't looked for here, nor its
-  instruction files (`TestMemoryMCPRemoteProjectHeaders`, #8880). Without
-  the headers it saves globally or names a project by its key.
+  instruction files (`TestMemoryMCPRemoteProjectHeaders`, #8880). A root on
+  a stranger's computer (`\\host.example\share`, `uncpath`) isn't kept,
+  whatever this system is, as memories sync to the user's Windows
+  computers, which would send that host the user's sign-in; one kept
+  before, synced or restored is never looked at (`projectHere`,
+  `projectFilesNote`; `TestMemoryMCPKeepsNoFolderOnAStrangersComputer`,
+  `TestDigestLooksAtNoFolderOnAStrangersComputer`). Without the headers it
+  saves globally or names a project by its key.
 
 - The Library offers it in the market as `magpie-memory`
   ([market.go](../../internal/library/market.go)), run as
@@ -557,7 +563,15 @@ further (`State.Since`), unless a range is picked.
   answers only with room (#6731).
   A reply cut with nothing said at a picked level is asked once more
   with thinking off, at 4096 and temperature 0, unless the model is
-  remembered as unable to go without. Each try waits `sideWait` (120s)
+  remembered as unable to go without. Nobody else is asked it at the
+  picked level first: the gateway goes to no other key, account or group
+  member for that cut (`gateway.CutAskedLower`), since each spent a whole
+  reply limit on reasoning too, a paid fallback's included. Once the ask
+  with thinking off answered, the later requests of the same reading or
+  tidy begin there (`memdistill.WithRound`, `Lower`, `Lowered`); the next
+  reading or tidy begins at the picked level again (JJasonSun, #11807;
+  `TestSideCallCutAsksNoOtherMember`, `TestSideCallRoundStaysLowered`,
+  `TestRoundIsOneReadingOrTidy`). Each try waits `sideWait` (120s)
   for the vendor (`gateway.SideDeadline`); a try that runs out counts as
   cut at a picked level, and fails the call, naming the wait, with
   thinking off (slowness is not taken as thinking). Run, the nightly tidy

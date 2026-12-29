@@ -178,7 +178,8 @@ func KeepClaudeWindowsWarm(ctx context.Context, send func(ctx context.Context, c
 func claudeWarmer(send func(ctx context.Context, configDir string) error) codexWarmer {
 	return codexWarmer{path: claudeWarmPath(), now: time.Now, usage: claudeWarmUsage, send: warmClaudeLogin(send),
 		expect: claudeWindowsExpected, warmed: claudeWarmedNow, unread: claudeReadsHeld, held: claudeHeldFull, ownAt: claudeWarmAtOf,
-		zone: warmZone(settings.ClockClaudeWarm, settings.ClockClaudeWarmOf), pause: warmSpacing}
+		zone: warmZone(settings.ClockClaudeWarm, settings.ClockClaudeWarmOf), pause: warmSpacing,
+		quiet: warmQuiet(settings.ClockClaudeQuiet, func(s settings.Settings) string { return s.ClaudeWarmQuiet })}
 }
 
 // claudeReadsHeld is whether no reading follows a warm-up by itself:
@@ -195,7 +196,7 @@ func claudeWarmAtOf() map[string]string {
 // its 5-hour window at, "off" for none; false when it follows settings'
 // ClaudeWarmAts.
 func ClaudeWarmAtOf(user string) (string, bool) {
-	at, ok := settings.Shared().ClaudeWarmAtOf[strings.ToLower(strings.TrimSpace(user))]
+	at, ok := settings.Ref().ClaudeWarmAtOf[strings.ToLower(strings.TrimSpace(user))]
 	return at, ok
 }
 

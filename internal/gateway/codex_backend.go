@@ -80,8 +80,11 @@ func (s *Server) codexBackend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// the pool's accounts and their model lists say they are this Codex, or
-	// newer: the backend serves a model only to a client that knows it
-	provider.SawCodexClient(r.Header)
+	// newer: the backend serves a model only to a client that knows it. A
+	// key's that was given to someone else speaks for its own turn alone
+	if ownersClient(access.Caller(r.Context())) {
+		provider.SawCodexClient(r.Header)
+	}
 	rest := strings.TrimPrefix(r.URL.Path, CodexPath)
 	// a turn of Codex's own is read to codexBodyLimit, one for a magpie
 	// model held to the limit of every other route once it is named
@@ -172,6 +175,14 @@ func (s *Server) codexBackend(w http.ResponseWriter, r *http.Request) {
 			// (codexSuggestionsTo), the model asked kept for the trace
 			if to := codexSuggestionsTo(r, agentOf(r), kind, model); to != "" {
 				r = withSuggestionsAsked(r, model)
+				body, model = withModel(body, to), to
+			} else if to, why := s.codexSuggestionsBeside(r, agentOf(r), kind, model, model, body); to != "" {
+				// none set: the model asked for, from the provider the
+				// conversation is on, or the stand-in for it, the model
+				// asked kept for the trace
+				if why != "" {
+					r = withMemoryMoved(r, model, why)
+				}
 				body, model = withModel(body, to), to
 			}
 			// a subagent on one of Codex's own models, put on the model
@@ -267,6 +278,7 @@ func (s *Server) codexBackend(w http.ResponseWriter, r *http.Request) {
 			// a compaction another provider sealed: the sign-in can't
 			// read it, and nothing here can compact it but its writer
 			if cp, foreign := foreignToSignin(body); foreign {
+				hideName(r.Context(), cp.Who)
 				writeError(w, provider.Responses, 400, checkpointError(model, cp))
 				return
 			}
@@ -358,6 +370,7 @@ func (s *Server) codexBackend(w http.ResponseWriter, r *http.Request) {
 		// on codex-auto-review answered 400 invalid_encrypted_content)
 		if cp, foreign := foreignToSignin(body); foreign {
 			if !compactionAside(kind, model) {
+				hideName(r.Context(), cp.Who)
 				writeError(w, provider.Responses, 400, checkpointError(model, cp))
 				return
 			}
@@ -502,7 +515,7 @@ func sealedTaskError(model, lead, earlier string) string {
 // it; on, a thread still sealing its tasks is on V2 all the same: begun
 // before it was on, or held there by Codex's own features.multi_agent_v2.
 func sealedWayOut() string {
-	if settings.Shared().CodexAgentsV1 {
+	if settings.Ref().CodexAgentsV1 {
 		return ` "Codex subagents on any model" is on in Codex's settings on magpie's Agents page, but this thread runs Codex's multi-agent V2, whose tasks are sealed: it began before the setting was turned on, or Codex's own features.multi_agent_v2 is on in its config. Start a new thread, with features.multi_agent_v2 off.`
 	}
 	return ` For subagents on any model while the lead is on a ChatGPT model, turn on "Codex subagents on any model" in Codex's settings on magpie's Agents page and start a new thread: the lead then hands its subagents their tasks as text.`
@@ -563,8 +576,8 @@ func (s *Server) sealedReaders(cands []candidate, pl planned, sealers []string) 
 		}
 	}
 	cands, pl.order = kept, order
-	pl.held = slices.DeleteFunc(slices.Clone(pl.held), func(c candidate) bool { return !s.sealedReader(c.p, c.model, sealers) })
-	pl.capped = slices.DeleteFunc(slices.Clone(pl.capped), func(c candidate) bool { return !s.sealedReader(c.p, c.model, sealers) })
+	pl.held = lessThose(pl.held, func(c *candidate) bool { return !s.sealedReader(c.p, c.model, sealers) })
+	pl.capped = lessThose(pl.capped, func(c *candidate) bool { return !s.sealedReader(c.p, c.model, sealers) })
 	// the accounts whose list lacks the model, which a native compaction's
 	// writer is taken back from (checkpointReaders), are narrowed alike
 	var unlisted []candidate
@@ -716,10 +729,9 @@ func leadFirst(scope, parent string, cands []candidate, pl planned) ([]candidate
 			return cands, pl, ""
 		}
 	}
-	for i, c := range cands {
-		if i > 0 && c.sameVendor(st.who, st.model) {
-			cands = append(append([]candidate{c}, cands[:i]...), cands[i+1:]...)
-			pl.order = append(append([]Weighed{pl.order[i]}, pl.order[:i]...), pl.order[i+1:]...)
+	for i := 1; i < len(cands); i++ {
+		if c := &cands[i]; c.sameVendor(st.who, st.model) {
+			cands, pl.order = firstTo(cands, i), firstTo(pl.order, i)
 			return cands, pl, c.rest
 		}
 	}
@@ -969,17 +981,17 @@ func compactOn(r *http.Request, model string) *provider.Provider {
 	// refused at its cap (compactCapped), not spent past it
 	now := time.Now()
 	for i, o := range others {
-		if !resting(candidate{p: o, model: model, rest: o.ID}) && !revoked(o) && capHeld(o, o, model, now) == nil {
+		if !(&candidate{p: o, model: model, rest: o.ID}).rests() && !revoked.Out(&o) && capHeld(&o, &o, model, now) == nil {
 			return &others[i]
 		}
 	}
 	for i, o := range others {
-		if !resting(candidate{p: o, model: model, rest: o.ID}) && !revoked(o) {
+		if !(&candidate{p: o, model: model, rest: o.ID}).rests() && !revoked.Out(&o) {
 			return &others[i]
 		}
 	}
 	for i, o := range others {
-		if !revoked(o) {
+		if !revoked.Out(&o) {
 			return &others[i]
 		}
 	}
@@ -1001,22 +1013,23 @@ func compactOn(r *http.Request, model string) *provider.Provider {
 func (s *Server) compactCapped(ctx context.Context, on *provider.Provider, model string, body []byte, sealed bool) (string, time.Time, bool) {
 	c := candidate{p: *on, model: model, rest: on.ID}
 	s.nearCap.check.Lock()
-	used, ahead, near := s.nearCapOf(c, time.Now())
+	used, ahead, near := s.nearCapOf(&c, time.Now())
 	s.nearCap.check.Unlock()
 	if near {
 		_, ended, back := s.lanes.out(c.who())
-		if nearCapAgain(ctx, c, used, ahead, false, ended, back > s.lanes.inReading(c.who())) {
+		if nearCapAgain(ctx, &c, used, ahead, false, ended, back > s.lanes.inReading(c.who())) {
 			s.readTold(c.who(), back)
 		}
 	}
 	now := time.Now()
-	h := s.nearCapHeld(c, now)
+	h := s.nearCapHeld(&c, now)
 	if h == nil {
 		return "", time.Time{}, false
 	}
 	c.capped = h
-	ws := toldTo(withKey(ctx), barredOf([]candidate{c}, c.p, false, provider.Responses, nil))
+	ws := toldTo(withKey(ctx), barredOf([]candidate{c}, &c.p, false, provider.Responses, nil))
 	if cp, ok := checkpointOf(body); ok && sealed {
+		hideName(ctx, cp.Who)
 		msg, back := checkpointCappedError(model, cp, ws, now)
 		return msg, back, true
 	}
@@ -1140,6 +1153,7 @@ func sealedCompact(r *http.Request, model string, body []byte) (writer *provider
 	// writer gone it answers with the reason, for one on and serving the
 	// seal's model its answer is checkpointNotRouted — its own words for a
 	// healthy writer (native_compaction.go)
+	hideName(r.Context(), cp.Who)
 	why, _ := checkpointGone(model, "account", cp)
 	healthy, _ := checkpointNotRouted(model, "")
 	if why != healthy {
@@ -1194,7 +1208,7 @@ func marshalJSON(v any) ([]byte, error) {
 // credits, as its last reading says, and is let spend them (onCredits).
 func relayOnCredits(on *provider.Provider) bool {
 	if on != nil {
-		return candidate{p: *on}.onCredits()
+		return (&candidate{p: *on}).onCredits()
 	}
 	who, ok := provider.CodexSignedIn()
 	if !ok {
@@ -1217,7 +1231,7 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 		return
 	}
 	start := time.Now()
-	usage.Saw(agentOf(r))
+	sawAgent(agentOf(r))
 	// Codex's own turns come here from the mux, not through serve: the
 	// row written below sums this call's tries in its own context (#4456)
 	r = r.WithContext(s.countBytes(r.Context()))
@@ -1915,11 +1929,7 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 			hw.thinkingShown = true
 			out = hw
 		}
-		for k, vs := range res.Header {
-			if !hopHeader(k) {
-				out.Header()[k] = vs
-			}
-		}
+		passHead(out, res.Header, hopHeader)
 		// the model the backend ran it on, said only when it isn't the
 		// one magpie sent: one magpie moved the turn to is no flag on
 		// the account (backendMovedTo)
@@ -2278,20 +2288,20 @@ func handedOnOf(r *http.Request) *keptAlive {
 // them: a request handed on to the fallbacks (codexFallBack) after the
 // account was asked as often as it is asked.
 func fallbacksOnly(cands []candidate, pl planned, id, model string) ([]candidate, planned) {
-	return candsWithout(cands, pl, func(c candidate) bool { return c.p.ID == id && c.model == model })
+	return candsWithout(cands, pl, func(c *candidate) bool { return c.p.ID == id && c.model == model })
 }
 
 // candsWithout is cands and pl without the candidates own reports, each
 // list of the plan kept in step with its weights.
-func candsWithout(cands []candidate, pl planned, own func(candidate) bool) ([]candidate, planned) {
-	if slices.ContainsFunc(cands, own) {
+func candsWithout(cands []candidate, pl planned, own func(*candidate) bool) ([]candidate, planned) {
+	if someOf(cands, own) {
 		var kept []candidate
 		var order []Weighed
-		for i, c := range cands {
-			if !own(c) {
-				kept = append(kept, c)
+		for i := range cands {
+			if !own(&cands[i]) {
+				kept = append(kept, cands[i:i+1]...)
 				if i < len(pl.order) {
-					order = append(order, pl.order[i])
+					order = append(order, pl.order[i:i+1]...)
 				}
 			}
 		}
@@ -2302,14 +2312,14 @@ func candsWithout(cands []candidate, pl planned, own func(candidate) bool) ([]ca
 		n := min(len(cands), len(pl.order))
 		cands, pl.order = slices.Clip(cands), pl.order[:n:n]
 	}
-	pl.held = slices.DeleteFunc(slices.Clone(pl.held), own)
-	pl.capped = slices.DeleteFunc(slices.Clone(pl.capped), own)
+	pl.held = lessThose(pl.held, own)
+	pl.capped = lessThose(pl.capped, own)
 	var unlisted []candidate
 	var unlistedW []Weighed
-	for i, c := range pl.unlisted {
-		if !own(c) {
-			unlisted = append(unlisted, c)
-			unlistedW = append(unlistedW, pl.unlistedW[i])
+	for i := range pl.unlisted {
+		if !own(&pl.unlisted[i]) {
+			unlisted = append(unlisted, pl.unlisted[i:i+1]...)
+			unlistedW = append(unlistedW, pl.unlistedW[i:i+1]...)
 		}
 	}
 	pl.unlisted, pl.unlistedW = unlisted, unlistedW
@@ -2943,6 +2953,7 @@ func (s *Server) askCodexList(rctx context.Context, h http.Header, query string,
 		codexLists.Unlock()
 		close(done)
 	}()
+	defer contained("Codex's model list")
 	u := provider.CodexBase + "/models"
 	if query != "" {
 		u += "?" + query
@@ -3046,6 +3057,7 @@ func (s *Server) codexModels(w http.ResponseWriter, r *http.Request) {
 	if deny != nil {
 		// a sign-in to renew is Codex's to see
 		w.Header().Set("Content-Type", deny.Header.Get("Content-Type"))
+		notAPage(w.Header())
 		w.WriteHeader(deny.StatusCode)
 		w.Write(denyBody)
 		return
@@ -3118,23 +3130,12 @@ func codexMerged(own []any, cached, audio bool) []any {
 	// the windows the user set on the codex provider, as /v1/models says
 	// them (#674); a cached entry, which keeps what magpie handed Codex
 	// last, takes the account's own list's back when none is set
-	window, capAt := provider.CodexNativeWindow(cached), settings.Shared().ContextCap
 	// and the thresholds the user set there, which Codex compacts at
 	// within that window
-	compact := provider.CodexNativeCompact()
+	sizes := provider.CodexNativeSizes(cached)
 	for _, m := range own {
 		if o, ok := m.(map[string]any); ok {
-			slug, _ := o["slug"].(string)
-			base, _ := o["context_window"].(float64) // decoded backend or cache JSON
-			top, _ := o["max_context_window"].(float64)
-			if n, most, ok := window(slug, int(base), int(top)); ok {
-				codexcat.Window(o, n, most)
-			} else {
-				// none the user set: the longest context for every model
-				// holds (settings.ContextCap)
-				codexcat.Cap(o, capAt)
-			}
-			codexcat.Compacts(o, compact(slug), cached)
+			sizes(o)
 		}
 	}
 	// The backend lists every model the ChatGPT account can reach. When the
@@ -4253,6 +4254,29 @@ func boundCallIDs(body []byte) []byte {
 	return nb
 }
 
+// longToolID finds a tool call's id, or the id its result answers, longer
+// than BoundCallID leaves one, in a Chat or Messages request.
+var longToolID = lazyre.New(`"(?:id|tool_call_id|tool_use_id)"\s*:\s*"[^"]{65,}"`)
+
+// checkedIDs is a request of proto with its ids as an upstream that checks
+// them as OpenAI's Responses API does takes them. A relay asked on Chat or
+// Messages may ask OpenAI on Responses itself, and passes its refusal back
+// in the same words: LiteLLM's "OpenAIException - … Invalid
+// 'input[312].call_id': string too long. Expected a string with maximum
+// length 64, but got a string with length 88 instead." on every turn after
+// a group had moved to it from a model with longer ids (AllenLiu on
+// Discord). There the ids are the calls' own and those their results
+// answer, bound alike.
+func checkedIDs(proto provider.Protocol, body []byte) []byte {
+	if proto == provider.Responses {
+		return plainItemIDs(boundCallIDs(body))
+	}
+	if !longToolID.Match(body) {
+		return body
+	}
+	return mapCallIDs(proto, body, provider.BoundCallID, nil)
+}
+
 // openaiOnly are the parts of a Responses request Codex sends only to a
 // provider named "OpenAI": its built-in one (signed in, through
 // openai_base_url), or CC Switch's table so named for remote compaction.
@@ -4664,7 +4688,7 @@ func (s *Server) codexCompact(w http.ResponseWriter, r *http.Request, body []byt
 		local = localSummary(body, fmt.Sprintf("%s answered %d to the summary request: %s", who, rec.status, msg))
 		rec, res, err = &recorder{header: http.Header{}, status: 200}, compactResult{}, nil
 	}
-	if local == "" && (err != nil && strings.HasSuffix(err.Error(), errEndedShort.Error()) || summaryEndedShort(rec)) {
+	if local == "" && (rec.status >= 400 && bodyHas(rec.body.Bytes(), tooLongToHold) || err != nil && strings.HasSuffix(err.Error(), errEndedShort.Error()) || summaryEndedShort(rec)) {
 		// nobody left, and the last one's stream broke off before its end
 		// (#2274): the words before the cut are no summary, and Codex,
 		// told a 502, asked the same huge summary over, three times, until
@@ -4673,7 +4697,8 @@ func (s *Server) codexCompact(w http.ResponseWriter, r *http.Request, body []byt
 		// 502 saying so (summaryEndedShort), the same cut. The summary is
 		// magpie's own, as when no model can be asked at all; the summary
 		// as text isn't tried, the cut was in what the model wrote, not in
-		// what it was asked
+		// what it was asked. One that went on past what is held (recorder)
+		// is no summary either, nor one the try's hold gave up on (holdWriter)
 		compactLocally()
 	}
 	if rec.status >= 400 {
@@ -5206,12 +5231,14 @@ func answeredWith(out []compactOutput) string {
 		return " (it answered with nothing)"
 	}
 	var kinds []string
+	seen := map[string]bool{}
 	for _, o := range out {
 		k := cmp.Or(o.Type, "an untyped item")
 		if o.Name != "" {
 			k += " " + o.Name
 		}
-		if !slices.Contains(kinds, k) {
+		if !seen[k] {
+			seen[k] = true
 			kinds = append(kinds, k)
 		}
 	}
@@ -5278,13 +5305,34 @@ func compactReply(b []byte) (compactResult, error) {
 	return res, nil
 }
 
-// recorder keeps a reply for a second look.
+// recorder keeps a reply for a second look, wholeMost of it at most: one
+// longer is answered as the 502 it is given up on with, and no more of it is
+// taken. A stream handed on as it comes may be five times that (relayMost).
 type recorder struct {
 	header http.Header
 	status int
 	body   bytes.Buffer
+	over   bool // past wholeMost: status and body are the refusal's
 }
 
-func (r *recorder) Header() http.Header         { return r.header }
-func (r *recorder) WriteHeader(status int)      { r.status = status }
-func (r *recorder) Write(b []byte) (int, error) { return r.body.Write(b) }
+func (r *recorder) Header() http.Header { return r.header }
+
+func (r *recorder) WriteHeader(status int) {
+	if !r.over {
+		r.status = status
+	}
+}
+
+func (r *recorder) Write(b []byte) (int, error) {
+	if r.over {
+		return 0, errWholeTooLong
+	}
+	if int64(r.body.Len()+len(b)) > wholeMost {
+		// the room the reply took goes back with it
+		r.body = bytes.Buffer{}
+		writeError(r, provider.Responses, http.StatusBadGateway, errWholeTooLong.Error())
+		r.over = true
+		return 0, errWholeTooLong
+	}
+	return r.body.Write(b)
+}

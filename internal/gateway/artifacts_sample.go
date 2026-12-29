@@ -570,6 +570,11 @@ func (s *Server) artifactSample(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, artifactSampleBody+1))
 	var c sampleCall
 	if err == nil && len(body) <= artifactSampleBody {
+		if err := tooManyValues(body, valuesMost); err != nil {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			artifactAPIError(w, http.StatusRequestEntityTooLarge, "prompt_too_large", err.Error())
+			return
+		}
 		err = json.Unmarshal(body, &c)
 	}
 	if err != nil || len(body) > artifactSampleBody {
@@ -846,7 +851,7 @@ func (s *Server) sampleRound(w http.ResponseWriter, r *http.Request, body []byte
 		start map[string]any
 		text  strings.Builder
 		args  strings.Builder
-		sig   string
+		sig   strings.Builder
 	}
 	blocks := map[int]*block{}
 	var order []*block
@@ -896,7 +901,7 @@ func (s *Server) sampleRound(w http.ResponseWriter, r *http.Request, body []byte
 				b.text.WriteString(t)
 			case "signature_delta":
 				t, _ := d["signature"].(string)
-				b.sig += t
+				b.sig.WriteString(t)
 			case "input_json_delta":
 				t, _ := d["partial_json"].(string)
 				b.args.WriteString(t)
@@ -917,6 +922,9 @@ func (s *Server) sampleRound(w http.ResponseWriter, r *http.Request, body []byte
 		return true
 	}}
 	keepsSignIn(s.handle(provider.Anthropic))(tap, in)
+	if tap.over != nil {
+		errMsg = tap.over.Error()
+	}
 	if gone || r.Context().Err() != nil {
 		return nil
 	}
@@ -970,7 +978,7 @@ func (s *Server) sampleRound(w http.ResponseWriter, r *http.Request, body []byte
 				res.content = append(res.content, map[string]any{"type": "text", "text": b.text.String()})
 			}
 		case "thinking":
-			res.content = append(res.content, map[string]any{"type": "thinking", "thinking": b.text.String(), "signature": b.sig})
+			res.content = append(res.content, map[string]any{"type": "thinking", "thinking": b.text.String(), "signature": b.sig.String()})
 		case "redacted_thinking":
 			res.content = append(res.content, b.start)
 		case "tool_use":

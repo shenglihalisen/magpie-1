@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -130,7 +131,7 @@ const CallerAPIHeader = "X-Magpie-Caller-Api"
 // may renew the sign-in, under ctx and through the account's proxy: what
 // a plugin's first fetch waits for besides its vendor. A failure is left
 // for the fetch to meet and say.
-func (p Provider) warmPlugin(ctx context.Context) {
+func (p *Provider) warmPlugin(ctx context.Context) {
 	if !p.IsPlugin() {
 		return
 	}
@@ -163,8 +164,8 @@ func PluginID(id string) string {
 func customIDs() map[string]bool {
 	return heldOf("customIDs", func() map[string]bool {
 		ids := map[string]bool{}
-		for _, p := range storedFile().Providers {
-			if hasEndpoint(p) {
+		for _, p := range storedProviders() {
+			if hasEndpoint(*p) {
 				ids[p.ID] = true
 			}
 		}
@@ -184,7 +185,7 @@ func subscriptionID(id string) bool {
 }
 
 // IsPlugin is whether the provider is a plugin's.
-func (p Provider) IsPlugin() bool { return p.Account != nil && p.Account.plugin != nil }
+func (p *Provider) IsPlugin() bool { return p.Account != nil && p.Account.plugin != nil }
 
 // PluginForTest is the provider id served by the plugin's provider
 // pluginID, for a test to build a candidate of.
@@ -214,21 +215,21 @@ func PluginAtForTest(id, pluginID, api string) Provider {
 // hook says its upstream takes Claude Code's deferred tools on its
 // Anthropic API as Anthropic's does (plugin.Provider.DeferredTools).
 // Another plugin's provider is sent them declared (#7350).
-func (p Provider) PluginTakesDeferred() bool {
+func (p *Provider) PluginTakesDeferred() bool {
 	return p.IsPlugin() && p.Account.plugin.DeferredTools
 }
 
 // PluginSeals is whether p is a plugin's provider whose config hook says
 // its upstream seals a Codex lead's subagent tasks as the ChatGPT backend
 // does and opens them again (plugin.Provider.Seals, #10456).
-func (p Provider) PluginSeals() bool {
+func (p *Provider) PluginSeals() bool {
 	return p.IsPlugin() && p.Account.plugin.Seals
 }
 
 // PluginPassesThrough is whether p is a plugin's provider whose config
 // hook says its upstream wants the agent's request as the agent sent it
 // (plugin.Provider.Passthrough).
-func (p Provider) PluginPassesThrough() bool {
+func (p *Provider) PluginPassesThrough() bool {
 	return p.IsPlugin() && p.Account.plugin.Passthrough
 }
 
@@ -245,7 +246,7 @@ func AnyPluginPassesThrough() bool {
 
 // PluginProvider is the id OpenCode knows the plugin's provider p is by
 // (grok, kiro), whatever magpie names it; "" for one no plugin gives.
-func (p Provider) PluginProvider() string {
+func (p *Provider) PluginProvider() string {
 	if !p.IsPlugin() {
 		return ""
 	}
@@ -255,14 +256,14 @@ func (p Provider) PluginProvider() string {
 // OfficialPlugin is whether p is served by one of the community's plugins,
 // magpie's own (plugin.Official), whose code is read here, rather than
 // somebody else's.
-func (p Provider) OfficialPlugin() bool {
+func (p *Provider) OfficialPlugin() bool {
 	return p.IsPlugin() && plugin.Official(p.Account.plugin.Spec)
 }
 
 // DropsOutputCap says whether p's requests go without the reply limit
 // the client named: a ChatGPT sign-in's backend refuses max_output_tokens
 // (codexBody, siwcBody), so a reply asked for one token runs whole.
-func (p Provider) DropsOutputCap() bool { return p.Account != nil && p.Account.uncapped }
+func (p *Provider) DropsOutputCap() bool { return p.Account != nil && p.Account.uncapped }
 
 // OpenAIBase is where p takes the OpenAI-shaped requests that are no chat
 // (embeddings, rerank, speech, transcriptions): its Chat base, or its
@@ -271,7 +272,7 @@ func (p Provider) DropsOutputCap() bool { return p.Account != nil && p.Account.u
 // API its chat models are spoken on, for the plugin to answer or put in its
 // vendor's shape (XYenon's Google AI Studio plugin: Gemini's embedContent,
 // its TTS).
-func (p Provider) OpenAIBase() string {
+func (p *Provider) OpenAIBase() string {
 	if p.IsPlugin() {
 		return pluginBase + p.Account.plugin.ID + "/v1"
 	}
@@ -289,7 +290,7 @@ func (p Provider) OpenAIBase() string {
 // other routes, the images API among them, its fetch sends under the same
 // base: SenseNova's plugin at token.sensenova.cn/v1. A plugin of a vendor
 // with an API of its own (Cursor's, Kiro's) speaks another package.
-func (p Provider) PluginOpenAICompatible(model string) bool {
+func (p *Provider) PluginOpenAICompatible(model string) bool {
 	if !p.IsPlugin() {
 		return false
 	}
@@ -595,8 +596,13 @@ func pluginCatalog(pp plugin.Provider) []catalog.Model {
 // said nothing of. An embedding ({"text": false}) and a TTS (audio alone)
 // are not, and stay out of every chat list, as the catalog's own lists
 // leave them out (textModel), #3279. Nothing is guessed from its id: a
-// plugin that says nothing of its outputs keeps every model it lists.
+// plugin that says nothing of its outputs keeps every model it lists. One
+// its plugin says serves embeddings or rerank (m.Serves, #10417) isn't
+// either, whatever it says of its outputs.
 func pluginTalks(m plugin.Model) bool {
+	if m.Serves != "" {
+		return false
+	}
 	if !m.OutputsSaid {
 		return true
 	}
@@ -610,8 +616,9 @@ func pluginTalks(m plugin.Model) bool {
 // id says (ElevenLabs' eleven_multilingual_v2, #8663); one that gives
 // audio beside something else, or says it gives no audio, is never one
 // because its id has "tts" in it, so a chat model that also speaks stays
-// a chat model. A model said nothing of is judged by its id
-// (catalog.ServesOf), as before.
+// a chat model. One the plugin says serves embeddings or rerank
+// (m.Serves, #10417) is that kind's, whatever its id says. A model said
+// nothing of is judged by its id (catalog.ServesOf), as before.
 func PluginServing(p Provider, model string) (kind string, found bool) {
 	if !p.IsPlugin() {
 		return "", false
@@ -633,6 +640,9 @@ func PluginServing(p Provider, model string) (kind string, found bool) {
 	if !ok {
 		return "", false
 	}
+	if m.Serves != "" {
+		return m.Serves, true
+	}
 	kind = catalog.ServesOf(m.ID)
 	if m.OutputsSaid {
 		if len(m.Outputs) == 1 && m.Outputs[0] == "audio" {
@@ -645,14 +655,44 @@ func PluginServing(p Provider, model string) (kind string, found bool) {
 	return kind, true
 }
 
+// PluginRetrievalModels are the embedding or rerank models, kind's, that
+// p's plugin lists, by the ids p lists them by: a plugin's chat list
+// leaves them out, as they give no text (pluginTalks, #3279), so they are
+// read from its own list, as AudioModelsWithAvailable reads the speech
+// ones (#10417). Each is judged as ServesOf judges it: by what its
+// plugin says, then by its id.
+func (p *Provider) PluginRetrievalModels(kind string) []catalog.Model {
+	if !p.IsPlugin() {
+		return nil
+	}
+	ms := p.Account.plugin.Models
+	if cur, ok := PluginOf(p.ID); ok {
+		ms = cur.Models
+	}
+	var out []catalog.Model
+	for _, m := range ms {
+		id := p.ListedModelID(m.ID)
+		if p.ServesOf(id) != kind {
+			continue
+		}
+		out = append(out, catalog.Model{ID: id, Name: cmp.Or(m.Name, id), Serves: kind})
+	}
+	return out
+}
+
 // pluginPrice is m's price as its plugin gives it (m.Cost), if it gives
 // one: OpenCode's price of a model it has none for is 0, so only an input
-// or output price above it is one. A cache price of 0 is none given.
+// or output price above it is one, and one no vendor could charge
+// (catalog.PriceMost) is none. A cache price of 0 is none given.
 func pluginPrice(m plugin.Model) (catalog.Price, bool) {
 	if m.Cost == nil || (m.Cost.Input <= 0 && m.Cost.Output <= 0) {
 		return catalog.Price{}, false
 	}
-	return catalog.Price{Input: m.Cost.Input, Output: m.Cost.Output, CacheRead: m.Cost.Cache.Read, CacheWrite: m.Cost.Cache.Write}, true
+	pr := catalog.Price{Input: m.Cost.Input, Output: m.Cost.Output, CacheRead: m.Cost.Cache.Read, CacheWrite: m.Cost.Cache.Write}
+	if !pr.Within(catalog.PriceMost) {
+		return catalog.Price{}, false
+	}
+	return pr, true
 }
 
 // pluginAccountCatalog is what the account at key serves: its own list
@@ -698,7 +738,7 @@ func PluginListError(pp plugin.Provider, key string) string {
 
 // ListError is why a plugin's account lists only the plugin's defaults,
 // "" for any other provider.
-func (p Provider) ListError() string {
+func (p *Provider) ListError() string {
 	if !p.IsPlugin() {
 		return ""
 	}
@@ -869,7 +909,7 @@ func pluginProviderServing(pp plugin.Provider, l pluginLogin, keys []string) Pro
 // it came, its Anthropic SSE relayed to the client as it was and recorded
 // as 0 in, 0 out (629409ddd on X, #7889). A provider on chat completions
 // (or with no package said) leaves such a model to any API, as before.
-func (p Provider) pluginAPIs(model string) []Protocol {
+func (p *Provider) pluginAPIs(model string) []Protocol {
 	pp := p.Account.plugin
 	if cur, ok := PluginOf(p.ID); ok {
 		pp = &cur
@@ -897,7 +937,7 @@ func protocolNames(ps []Protocol) []string {
 // vendor's own outside its API (WorkBuddy's /v3/config beside its /v2): a
 // plugin's where its loader sends them, which p.Do then takes there through
 // the plugin; any other's its API's. "" when it has none.
-func (p Provider) Origin(ctx context.Context) string {
+func (p *Provider) Origin(ctx context.Context) string {
 	base := ""
 	if p.IsPlugin() {
 		pp := *p.Account.plugin
@@ -1426,7 +1466,7 @@ func (p Provider) do(client *http.Client, req *http.Request) (*http.Response, er
 // asking for.
 func pluginsOff() []string {
 	var out []string
-	for _, p := range storedFile().Providers {
+	for _, p := range storedProviders() {
 		if !p.Off {
 			continue
 		}

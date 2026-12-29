@@ -79,11 +79,15 @@ func ownMCP() []OwnMCP {
 func (s *Server) ownMCPList(w http.ResponseWriter, r *http.Request) {
 	// a gateway key held to some MCP servers is told of those alone
 	who := access.Caller(r.Context())
-	ss := slices.DeleteFunc(ownMCP(), func(o OwnMCP) bool { ok, _ := who.MCPServer(o.Name); return !ok })
+	ss := slices.DeleteFunc(ownMCP(), func(o OwnMCP) bool {
+		ok, _ := who.MCPServer(o.Name)
+		// nor is one told of the plugins' tools it is refused
+		return !ok || o.Path == ToolsMCPPath && !toolsGiven(r)
+	})
 	out := map[string]any{"servers": ss}
 	// told only to whom mcpProxy lends the sign-ins
 	if local(r) || sharedWith(r) {
-		out["signedIn"] = signedInMCP(who)
+		out["signedIn"] = signedInMCP(r, who)
 	}
 	writeJSON(w, 200, out)
 }
@@ -105,14 +109,18 @@ type SignedInMCP struct {
 }
 
 // signedInMCP are the servers magpie is signed in to that the caller's key
-// may use.
-func signedInMCP(who access.Identity) []SignedInMCP {
+// may use, less those lent to no other computer (mcpRule) when r is from
+// one.
+func signedInMCP(r *http.Request, who access.Identity) []SignedInMCP {
 	out := []SignedInMCP{}
 	for _, m := range mcpauth.Servers() {
 		if ok, _ := who.MCPServer(m.Name); !ok {
 			continue
 		}
 		if u, err := url.Parse(m.URL); err != nil || u.Scheme != "http" && u.Scheme != "https" {
+			continue
+		}
+		if _, err := mcpRule(r, m.Name); err != nil {
 			continue
 		}
 		out = append(out, SignedInMCP{Name: m.Name, URL: m.URL, Path: "/mcp/" + url.PathEscape(m.Name)})
@@ -183,7 +191,7 @@ func OwnToolDead(route, tool string) bool {
 		return !ok && provider.HeldSettings().Vision != "off"
 	case route == ImageMCPPath && tool == GenerateImageTool:
 		_, ok := drawer()
-		return !ok && settings.Shared().ImageGen != "off"
+		return !ok && settings.Ref().ImageGen != "off"
 	}
 	return false
 }
@@ -244,7 +252,7 @@ func OwnUnready(name string) string {
 		if _, ok := drawer(); ok {
 			return ""
 		}
-		if settings.Shared().ImageGen == "off" {
+		if settings.Ref().ImageGen == "off" {
 			return "Image generation is off in Settings › Models › Images: its tools say so until a model is picked there"
 		}
 		return "No model that draws images is set up yet: it draws once a provider with an image model is added, and says so until then"

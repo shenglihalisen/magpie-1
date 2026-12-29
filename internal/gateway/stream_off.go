@@ -15,6 +15,8 @@ package gateway
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -61,9 +63,66 @@ func askedWhole(to provider.Protocol, path string, body []byte) (string, []byte,
 	return path, b, true
 }
 
+// wholeMost is the longest reply magpie holds whole: one made a stream, one
+// that came as a JSON body, a stream gathered into one. A vendor that never
+// stops sending is given up on there.
+var wholeMost int64 = 256 << 20
+
+// errWholeTooLong is what reading such a reply past wholeMost fails with.
+var errWholeTooLong error = tooLongError(fmt.Sprintf("the provider's reply is over %d MB, more "+tooLongToHold, wholeMost>>20))
+
+// A tooLongError says why a reply, or an event of one, was given up on for
+// its length: it is no lost connection, and the reply isn't gone on with.
+type tooLongError string
+
+func (e tooLongError) Error() string { return string(e) }
+
+// pastHolding reports whether reading a reply failed for its length.
+func pastHolding(err error) bool {
+	var e tooLongError
+	return errors.As(err, &e)
+}
+
+// tooLongToHold ends what magpie says of a reply, or an event of one, that
+// it gave up on for its length. The same one isn't asked again for it
+// (passing).
+const tooLongToHold = "than magpie holds"
+
+// heldWhole reads a reply that is held until its end, wholeMost of it at
+// most. Every stage it passes keeps a copy of its own (the try's hold, the
+// filters, the sniffer), so the bound stands where it is read.
+func heldWhole(r io.Reader) *wholeReader { return &wholeReader{r: r} }
+
+type wholeReader struct {
+	r io.Reader
+	n int64
+}
+
+func (w *wholeReader) Read(b []byte) (int, error) {
+	if w.n > wholeMost {
+		return 0, errWholeTooLong
+	}
+	n, err := w.r.Read(b)
+	if w.n += int64(n); w.n > wholeMost {
+		return 0, errWholeTooLong
+	}
+	return n, err
+}
+
+// told is why reading the reply failed with err. A stream cut at the bound
+// ends within an event, and a decoder tells of the half event, not of the
+// bound.
+func (w *wholeReader) told(err error) error {
+	if err != nil && w.n > wholeMost {
+		return errWholeTooLong
+	}
+	return err
+}
+
 // streamedWhole is res, a whole reply in to's shape to a request asked
 // streamed, as to's stream. A refusal, a reply that streams anyway and a
-// body that is no such reply go on as they came.
+// body that is no such reply go on as they came; one longer than wholeMost
+// fails.
 func streamedWhole(to provider.Protocol, res *http.Response) *http.Response {
 	if res == nil || res.StatusCode < 200 || res.StatusCode > 299 || res.Body == nil {
 		return res
@@ -71,8 +130,12 @@ func streamedWhole(to provider.Protocol, res *http.Response) *http.Response {
 	if strings.HasPrefix(res.Header.Get("Content-Type"), "text/event-stream") {
 		return res
 	}
-	b, err := io.ReadAll(res.Body)
+	b, err := io.ReadAll(io.LimitReader(res.Body, wholeMost+1))
 	res.Body.Close()
+	if int64(len(b)) > wholeMost {
+		res.Body = io.NopCloser(errReader{errWholeTooLong})
+		return res
+	}
 	if err != nil {
 		// what was read, and the failure, as the reader would have met it
 		res.Body = io.NopCloser(io.MultiReader(bytes.NewReader(b), errReader{err}))

@@ -485,6 +485,31 @@ function libraryParts(lib, more) {
   return [adv, sk, mcp];
 }
 
+// how much of this computer's usage the server keeps, for a computer set up
+// later (#8034, #11423): fewer days take this computer's older files off the
+// server, so that is asked first
+const usageDaysRow = (v, row) => {
+  const days = v.usageDays || 90, all = (n) => n < 0;
+  const say = (n) => all(n) ? t("All of this computer's usage") : t("The last {n} days of this computer's usage", { n });
+  const choices = [[90, t("90 days")], [365, t("1 year")], [-1, t("All")]];
+  row(t("Usage kept on the server"), say(days),
+    segsSay(segs(choices, days, async (n) => {
+      if (!all(n) && (all(days) || n < days) && !await confirmAction(t("Remove older usage from the server?"),
+        t("Usage of this computer from more than {n} days ago leaves the server at the next sync. It stays on this computer, and on the ones that have it already.", { n }), t("Remove"))) return renderSync(v);
+      renderSync(await api("davsync/usage-days", { days: n }).catch((x) => ({ ...v, error: x.message })));
+    }), choices.map(([n]) => say(n))), "sync-usage-days-row");
+};
+
+// how big a version of an Artifacts page may be and still go to the server
+const pageSizeRow = (v, row) => {
+  const size = (n) => n < 1024 ? n + " MB" : n / 1024 + " GB", say = (n) => t("Up to {size} of new files", { size: size(n) });
+  const choices = [32, 128, 512, 1024].map((n) => [n, size(n)]);
+  row(t("Largest page to sync"), say(v.artifactMB || 32),
+    segsSay(segs(choices, v.artifactMB || 32, async (n) => {
+      renderSync(await api("davsync/page-size", { mb: n }).catch((x) => ({ ...v, error: x.message })));
+    }), choices.map(([n]) => say(n))), "sync-page-size-row");
+};
+
 // foldTo is taken at the click that puts a form in (e): it folds the form
 // to what came of it, a line each, brought into sight unless the reader
 // has scrolled since. The form is long: the first lines could be left
@@ -982,4 +1007,6 @@ window.askPreviewRows = function (at, v, sub) {
     segsSay(segs(choices, every, async (m) => {
       renderSync(await api("davsync/auto", { minutes: m || -1 }).catch((x) => ({ ...v, error: x.message })));
     }), choices.map(([m]) => autoSay(m))), "sync-auto-row");
+  if (v.usage) usageDaysRow(v, row);
+  if (v.artifacts) pageSizeRow(v, row);
 };

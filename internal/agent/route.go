@@ -176,7 +176,7 @@ func viaOf(agent, prefix string, shown []provider.Entry) []Option {
 			Icon: e.Provider.Icon, Group: e.Provider.Shown(), vendor: e.Provider.Name, Ref: e.ID, Free: e.Free, Rate: e.Rate, RateWas: e.RateWas, Tag: e.Tag, Context: e.Context, Whole: wholeOf(e.ID, e.Context), own: own[e.Provider.ID],
 			sub: e.Provider.Account != nil && (e.Provider.Account.Agent != "claude" || agent == "claude")}
 		if !e.Free {
-			o.Zero = e.Provider.PricedFree(set, e.Model)
+			o.Zero = e.Provider.PricedFree(&set, e.Model)
 		}
 		// the agent's own subscription's model, drawn as its own list draws it
 		if _, mine := own[e.Provider.ID]; mine {
@@ -527,7 +527,26 @@ func buildModels(agent string) []catalog.Model {
 	// the providers built once for all the models' prices, not for each:
 	// dsh's round at every start built them for each of hundreds
 	defer provider.Hold()()
-	agent, shown := catalogShown(agent)
+	return modelsShown(catalogShown(agent))
+}
+
+// codexCatalogModels are the models agent is shown, for the catalog of a
+// Codex that agent runs (T3 Code's): with the levels Codex alone has, Ultra
+// and Persistent, which magpieModels leaves out of every other agent's list
+// (provider.CodexLevelsFor). Which models are in it stays agent's own pick.
+func codexCatalogModels(agent string) []catalog.Model {
+	return builtModels.get(agent+codexListMark, func() []catalog.Model {
+		defer provider.Hold()()
+		return modelsShown(agent, provider.CatalogWithCodexLevels(agent))
+	})
+}
+
+// codexListMark, after an agent's id, is codexCatalogModels' key among
+// builtModels'.
+const codexListMark = "\x00codex"
+
+// modelsShown are the entries agent is shown, as catalog.Models.
+func modelsShown(agent string, shown []provider.Entry) []catalog.Model {
 	labels := provider.LabelsFor(agent, shown)
 	return modelsOfEntries(agent, shown, labels, provider.VendorLabels(agent, shown, labels))
 }
@@ -615,7 +634,7 @@ func modelsOfEntries(agent string, shown []provider.Entry, labels, vendors []str
 		// user set on the model or on its provider, else a window they
 		// typed whole (#1809), else the one for every model, which codexcat
 		// answers from the settings it is given
-		m.Compact = provider.CompactFor(st, e, find)
+		m.Compact = provider.CompactFor(&st, e, find)
 		// what a call costs the user (Pi's cost, #781)
 		if pr, ok := priceOf(e); ok {
 			m.Price = &pr

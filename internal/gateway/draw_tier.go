@@ -102,7 +102,7 @@ func ImageTier(arg, size string) (string, error) {
 	if size = strings.TrimSpace(size); size != "" && !strings.EqualFold(size, "auto") && !strings.Contains(size, ":") {
 		return "", nil
 	}
-	return tierOf(settings.Shared().ImageResolution), nil
+	return tierOf(settings.Ref().ImageResolution), nil
 }
 
 // codexAskedTier is the tier Codex's own image tool call (its
@@ -135,7 +135,7 @@ func codexAskedTier(body []byte) string {
 	if size, named := given("size"); named && !strings.EqualFold(size, "auto") {
 		return ""
 	}
-	return tierOf(settings.Shared().ImageResolution)
+	return tierOf(settings.Ref().ImageResolution)
 }
 
 // codexTierSize is the size Codex's images call body at tier t goes to
@@ -204,6 +204,10 @@ type tierTry struct {
 	wrote   bool
 	refused bool
 }
+
+// under is the writer beneath, for what is to be found there (namesUntold).
+// It is no Unwrap: what is held here is not to be written past.
+func (t *tierTry) under() http.ResponseWriter { return t.w }
 
 func newTierTry(w http.ResponseWriter) *tierTry { return &tierTry{w: w, h: http.Header{}} }
 

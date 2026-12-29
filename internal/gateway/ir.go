@@ -188,11 +188,13 @@ func joinSplitCalls(ms []Message) []Message {
 		return ms
 	}
 	out := append(make([]Message, 0, len(ms)-1), ms[:at]...)
-	own := -1 // the message of out whose parts are its own
+	own := -1      // the message of out whose parts are its own
+	called := true // the last of out made calls: looked for once, not for each message joined onto it
 	for i := at; i < len(ms); i++ {
 		n := len(out) - 1
-		if !goesOn(&out[n], &ms[i]) {
+		if !called || ms[i].Role != "assistant" {
 			out = append(out, ms[i])
+			called = ms[i].Role == "assistant" && hasCalls(ms[i].Parts)
 			continue
 		}
 		if own != n {
@@ -387,12 +389,18 @@ type Request struct {
 	// chatAudio is how a Chat Completions upstream reads input_audio
 	// (chatAudioOf), set with audioOn on Chat.
 	chatAudio chatAudioShape
-	// pdfOn is set on a Chat Completions request built for a plugin model
-	// known to take PDF input (takesPDF, chatPDFOn): an inline PDF the user
-	// gave goes to it as a Chat file part (chatPDFPart) rather than
-	// attachmentText. Non-plugin Chat upstreams stay on attachmentText since
-	// third-party Chat endpoints' file part support is uneven (#934).
+	// pdfOn is set on a Chat Completions request built for a plugin or
+	// remote-magpie model known to take PDF input (takesPDF, chatPDFOn): an
+	// inline PDF the user gave goes to it as a Chat file part (chatPDFPart)
+	// rather than attachmentText. Third-party Chat upstreams stay on
+	// attachmentText since their file part support is uneven (#934).
 	pdfOn bool
+	// officeOn is set on a Chat Completions request built for a plugin model
+	// known to take Office document input (takesOffice, chatOfficeOn): an
+	// inline Office file the user gave goes to it as a Chat file part
+	// (chatOfficePart) rather than attachmentText. Third-party Chat upstreams
+	// and PDF-only plugins stay on attachmentText (#934).
+	officeOn bool
 	// serverBlocks is set on a request built for DeepSeek's own Anthropic
 	// API (isDeepSeekOwnAnthropic): the search and fetch blocks its server
 	// tools wrote in an earlier round (ServerBlock) go back to it as they
@@ -650,7 +658,7 @@ type Request struct {
 	// back with their original value kind (gemini_free_objects.go, #7363,
 	// #9073). nil once the reply comes from Gemini's own API or Code Assist,
 	// which are sent the schema whole.
-	Free map[string][]freeArgPath
+	Free map[string]*freePaths
 }
 
 // nsTool is a tool as a Responses client knows it: by its namespace and its
@@ -1049,6 +1057,7 @@ type collector struct {
 	// string copied the whole reply so far every time
 	text   textRope
 	textAt int
+	sig    growing // the last reasoning's signature, joined
 	// fresh: a KThinkStart said the next reasoning is a block of its own
 	fresh bool
 	err   string
@@ -1143,7 +1152,7 @@ func (c *collector) add(ev Event) {
 		// a block signed with no text in it (Claude's thinking when its
 		// display is omitted) is a block all the same (#1445)
 		if p := c.open(); p != nil {
-			p.Signature += ev.Text
+			p.Signature = c.sig.add(p.Signature, "", ev.Text)
 			if ev.Name != "" {
 				p.SignedBy = ev.Name
 			}
@@ -1435,11 +1444,9 @@ func toolOutput(raw json.RawMessage) (string, []Part, []Part) {
 			}
 		}
 	}
+	var said growing
 	for _, a := range audio {
-		if text != "" {
-			text += "\n"
-		}
-		text += attachmentText(a)
+		text = said.add(text, "\n", attachmentText(a))
 	}
 	return text, images, audio
 }

@@ -89,7 +89,8 @@ type Fake struct {
 	Tools []string
 	// Schema is each of Tools' inputSchema, any object when unset
 	Schema json.RawMessage
-	// SeenBody is the body of the last POST it was sent
+	// SeenBody is the body of the last POST it was sent, or of a later
+	// request of another method that had one
 	SeenBody []byte
 	// OpenInitialize is a server that answers initialize and tools/list
 	// without a token and asks for one only on tools/call, as Google
@@ -101,6 +102,10 @@ type Fake struct {
 	OpenInitialize bool
 
 	refuse bool // RefuseTokens
+	// moved is where every MCP request is redirected, with movedCode
+	// (Redirect)
+	moved     string
+	movedCode int
 	// renewalStatus is a token endpoint answering every renewal with it
 	// (a 5xx outage, #7915); FailRenewals
 	renewalStatus int
@@ -370,6 +375,13 @@ func New(t *testing.T) *Fake {
 }
 
 func (f *Fake) mcp(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	to, code := f.moved, f.movedCode
+	f.mu.Unlock()
+	if to != "" {
+		http.Redirect(w, r, to, code)
+		return
+	}
 	var msg struct {
 		ID     any    `json:"id"`
 		Method string `json:"method"`
@@ -409,7 +421,7 @@ func (f *Fake) mcp(w http.ResponseWriter, r *http.Request) {
 	f.Calls = append(f.Calls, r.Method+" "+msg.Method+" "+r.Header.Get("Mcp-Session-Id"))
 	f.Seen = r.Header.Clone()
 	f.SeenQuery = r.URL.RawQuery
-	if r.Method == http.MethodPost {
+	if r.Method == http.MethodPost || len(body) > 0 {
 		f.SeenBody = body
 	}
 	hold := f.HoldGet
@@ -564,6 +576,13 @@ func (f *Fake) FailRenewals(status int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.renewalStatus = status
+}
+
+// Redirect answers every MCP request with a redirect to to; "" ends it.
+func (f *Fake) Redirect(code int, to string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.moved, f.movedCode = to, code
 }
 
 // Unthrottle renews tokens again.

@@ -359,7 +359,7 @@ func (s *Server) refitOverCap(ctx context.Context, p provider.Provider, to provi
 
 // capSent is how many bytes forwardOnce sent for body.
 func (s *Server) capSent(p provider.Provider, to provider.Protocol, path string, body []byte) int {
-	was, _ := s.capFit(p, to, path, imagesShrunk(p, to, codexImagesFit(p, to, body)))
+	was, _ := s.capFit(p, to, path, imagesShrunk(context.Background(), p, to, codexImagesFit(context.Background(), p, to, body)))
 	return len(was)
 }
 
@@ -477,6 +477,7 @@ func latestUser(to provider.Protocol, items []gjson.Result) int {
 			content = it.Get("parts")
 		}
 		said, own := "", !content.IsArray()
+		var told growing
 		if !content.IsArray() {
 			said = content.String()
 		}
@@ -485,7 +486,7 @@ func latestUser(to provider.Protocol, items []gjson.Result) int {
 			case part.Get("type").String() == "tool_result" || part.Get("functionResponse").Exists() || part.Get("function_response").Exists():
 			default:
 				own = true
-				said += part.Get("text").String()
+				said = told.add(said, "", part.Get("text").String())
 			}
 			return true
 		})

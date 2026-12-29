@@ -692,7 +692,7 @@ func (s *Server) hubMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		r = r.WithContext(WithRouter(r.Context(), via...))
 	}
-	r = r.WithContext(WithHubVisitor(r.Context(), hubVisitor(r)))
+	r = withToolSkills(r.WithContext(WithHubVisitor(r.Context(), hubVisitor(r))))
 	r = r.WithContext(s.withHubOwn(r.Context(), r))
 	serveMCP(w, r, "magpie's MCP hub", "magpie", hubBody, func(r *http.Request, m mcpMessage) (any, map[string]any) {
 		return s.hubMCPCall(r, agent, m)
@@ -715,15 +715,9 @@ const hubSep = "__"
 // and 64 of them at most, a name two would share told apart by a number.
 func hubNamed(ts []HubTool) []hubTool {
 	out := make([]hubTool, 0, len(ts))
-	seen := map[string]bool{}
+	names := givenNames{}
 	for _, t := range ts {
-		base := unsafeToolChars.ReplaceAllString(t.Server, "-") + hubSep + unsafeToolChars.ReplaceAllString(t.Tool, "-")
-		name := cutName(base, 64)
-		for i := 2; seen[name]; i++ {
-			suf := "_" + strconv.Itoa(i)
-			name = cutName(base, 64-len(suf)) + suf
-		}
-		seen[name] = true
+		name := names.free(unsafeToolChars.ReplaceAllString(t.Server, "-") + hubSep + unsafeToolChars.ReplaceAllString(t.Tool, "-"))
 		out = append(out, hubTool{HubTool: t, name: name})
 	}
 	return out
@@ -1221,7 +1215,7 @@ func (s *Server) hubMCPCall(r *http.Request, agent string, m mcpMessage) (any, m
 			}
 		}
 		if hubCodeOn(len(ts)) {
-			list = append(list, hubCodeSpec(where, onDemand, hubSkillsOf(agent), hubCodeBudget(ts)))
+			list = append(list, hubCodeSpec(where, onDemand, hubSkillsGiven(r, agent), hubSaveWhy(r) == "", hubCodeBudget(ts)))
 		}
 		if give, _ := hubSkillsFor(r); give && len(hubSkillsOfAgent(agent)) > 0 {
 			list = append(list, hubSkillSpec(where))
@@ -1482,7 +1476,7 @@ func newMCPSession() string { return mcpSessionPrefix + rand.Text() }
 // words set is told nothing: there it is the router at hand, and the
 // computer's name stays off its prompts.
 func hubWhere(r *http.Request) string {
-	if n := settings.CleanRouterNote(settings.Shared().RouterNote); n != "" {
+	if n := settings.CleanRouterNote(settings.Ref().RouterNote); n != "" {
 		return n
 	}
 	if !local(r) {
@@ -1588,6 +1582,7 @@ func boundedClient(v string) string {
 func hubClient(r *http.Request, agent string) string {
 	ua := strings.TrimSpace(r.Header.Get("User-Agent"))
 	c, _, _ := strings.Cut(ua, " ")
+	c = agentKept(c)
 	if id := HubAgentOf(agent); id != "" {
 		if a := usage.AgentOf(ua); a == "other" || usage.IsLibrary(a) {
 			return id

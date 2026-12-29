@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/artifact"
+	"github.com/yetone/magpie/internal/jsonlay"
 )
 
 // Agent MCP tool `artifact_repl` (non-always-loaded, parity with Claude's
@@ -232,7 +233,9 @@ func (p *replSessionPool) acquire(ctx context.Context, art *artifact.Artifact, v
 			id, closes = fmt.Sprintf("repl_%d", p.seq), p.closes
 			defer func() {
 				p.mu.Lock()
-				delete(p.starting, key)
+				if p.starting[key] == started {
+					delete(p.starting, key)
+				}
 				p.mu.Unlock()
 				close(started)
 			}()
@@ -260,6 +263,9 @@ func (p *replSessionPool) acquire(ctx context.Context, art *artifact.Artifact, v
 	p.mu.Lock()
 	gone := p.closes != closes
 	if !gone {
+		// in the same hold, as roomLocked counts both: one just started,
+		// counted twice, had another call told that there is no room
+		delete(p.starting, key)
 		p.entries[key] = e
 	}
 	p.mu.Unlock()
@@ -471,14 +477,14 @@ func artifactReplToolCall(ctx context.Context, c *artifactCaller, rawArgs json.R
 		if err != nil {
 			return "", err
 		}
-		b, err := json.MarshalIndent(map[string]any{
+		b, err := jsonlay.Marshal(map[string]any{
 			"id":      art.ID,
 			"version": v.N,
 			"action":  action,
 			"reused":  false,
 			"steps":   1,
 			"result":  res,
-		}, "", "  ")
+		}, "  ", answerLaidMost)
 		return string(b), err
 	}
 
@@ -507,7 +513,7 @@ func artifactReplToolCall(ctx context.Context, c *artifactCaller, rawArgs json.R
 		globalReplPool.drop(entry)
 		return "", err
 	}
-	b, err := json.MarshalIndent(map[string]any{
+	b, err := jsonlay.Marshal(map[string]any{
 		"id":         art.ID,
 		"version":    v.N,
 		"session":    sessName,
@@ -516,7 +522,7 @@ func artifactReplToolCall(ctx context.Context, c *artifactCaller, rawArgs json.R
 		"steps":      steps,
 		"action":     action,
 		"result":     res,
-	}, "", "  ")
+	}, "  ", answerLaidMost)
 	return string(b), err
 }
 
