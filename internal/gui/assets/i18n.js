@@ -4,6 +4,11 @@
 // works. {name} slots are filled by t(str, vars).
 const I18N = {
   zh: {
+    "Long inference test": "长文本推理测试",
+    "Send a fresh long reasoning prompt to each NVIDIA model to check real inference, for NVIDIA maintenance at night": "向每个 NVIDIA 模型发送一段新的长文本推理题，验证真实推理是否可用（用于夜间维护期）",
+    "Long-test this model": "长文本测试此模型",
+    "long inference": "长文本推理",
+    "No final answer in the short test; try the long inference test": "可尝试长文本测试",
     "Labels": "标签",
     // a Take over of a project's own skill turned down (library.TakeOverRefused)
     "{name} is a link: magpie takes over only a folder, and leaves a link as it is": "{name} 是一个链接：magpie 只接管文件夹，链接保持不动",
@@ -7419,6 +7424,11 @@ const I18N = {
     "extra body's \"{f}\" is not JSON": "额外请求体中「{f}」的值不是 JSON",
   },
   "zh-TW": {
+    "Long inference test": "長文本推理測試",
+    "Send a fresh long reasoning prompt to each NVIDIA model to check real inference, for NVIDIA maintenance at night": "向每個 NVIDIA 模型傳送一段新的長文字推理題，驗證真實推理是否可用（用於夜間維護期）",
+    "Long-test this model": "長文本測試此模型",
+    "long inference": "長文本推理",
+    "No final answer in the short test; try the long inference test": "可嘗試長文本測試",
     "Labels": "標籤",
     // a Take over of a project's own skill turned down (library.TakeOverRefused)
     "{name} is a link: magpie takes over only a folder, and leaves a link as it is": "{name} 是一個連結：magpie 只接管資料夾，連結保持不動",
@@ -14818,6 +14828,11 @@ const I18N = {
     "extra body's \"{f}\" is not JSON": "額外請求體中「{f}」的值不是 JSON",
   },
   ja: {
+    "Long inference test": "長文推論テスト",
+    "Send a fresh long reasoning prompt to each NVIDIA model to check real inference, for NVIDIA maintenance at night": "各 NVIDIA モデルに新しい長文推論問題を送り、実際の推論が使えるか確認します（夜間メンテナンス向け）",
+    "Long-test this model": "このモデルを長文テスト",
+    "long inference": "長文推論",
+    "No final answer in the short test; try the long inference test": "長文推論テストを試してください",
     "Labels": "ラベル",
     // a Take over of a project's own skill turned down (library.TakeOverRefused)
     "{name} is a link: magpie takes over only a folder, and leaves a link as it is": "{name} はリンクです。magpie が引き継ぐのはフォルダーだけで、リンクはそのままにします",
@@ -22219,6 +22234,11 @@ const I18N = {
     "extra body's \"{f}\" is not JSON": "追加ボディの「{f}」が JSON ではありません",
   },
   de: {
+    "Long inference test": "Langer Inferenztest",
+    "Send a fresh long reasoning prompt to each NVIDIA model to check real inference, for NVIDIA maintenance at night": "Sendet jedem NVIDIA-Modell eine neue lange Denkaufgabe, um echte Inferenz zu prüfen (für nächtliche Wartung)",
+    "Long-test this model": "Dieses Modell lang testen",
+    "long inference": "lange Inferenz",
+    "No final answer in the short test; try the long inference test": "Keine endgültige Antwort im Kurztest; versuchen Sie den langen Inferenztest",
     "Labels": "Labels",
     // a Take over of a project's own skill turned down (library.TakeOverRefused)
     "{name} is a link: magpie takes over only a folder, and leaves a link as it is": "{name} ist ein Link: magpie übernimmt nur Ordner und lässt einen Link, wie er ist",
@@ -29620,6 +29640,11 @@ const I18N = {
     "extra body's \"{f}\" is not JSON": "„{f}“ im zusätzlichen Body ist kein JSON",
   },
   ko: {
+    "Long inference test": "긴 추론 테스트",
+    "Send a fresh long reasoning prompt to each NVIDIA model to check real inference, for NVIDIA maintenance at night": "각 NVIDIA 모델에 새로운 긴 추론 문제를 보내 실제 추론 가능 여부를 확인합니다(야간 점검용)",
+    "Long-test this model": "이 모델 장문 테스트",
+    "long inference": "긴 추론",
+    "No final answer in the short test; try the long inference test": "짧은 테스트에서 최종 답변이 없습니다. 긴 추론 테스트를 시도해 보세요",
     "Labels": "라벨",
     // a Take over of a project's own skill turned down (library.TakeOverRefused)
     "{name} is a link: magpie takes over only a folder, and leaves a link as it is": "{name} 항목은 링크예요. magpie는 폴더만 넘겨받고 링크는 그대로 둬요",
