@@ -3178,6 +3178,10 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 			// Every, for test with Test: each model asked on every key
 			// that's on (provider.TestEveryKey), answered by key
 			Every bool `json:"every"`
+			// Deep, for test with Test: NVIDIA's long inference test
+			// (provider.TestNVIDIADeep), a fresh long reasoning prompt per
+			// model checked against a locally computed answer
+			Deep bool `json:"deep"`
 			// As, for test: the agent the request is asked as
 			// (provider.TestAs: "codex", "claude-code"), "" as magpie
 			As string `json:"as"`
@@ -4707,6 +4711,25 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 				}
 			}
 			if len(req.Test) > 0 {
+				if req.Deep {
+					if req.Every {
+						fail(rw, errors.New("deep test takes one key at a time"))
+						return
+					}
+					if !p.IsNVIDIADeepTest() {
+						fail(rw, errors.New("long test is only for NVIDIA"))
+						return
+					}
+					wait := min(10*time.Minute, 3*time.Minute+time.Duration(len(req.Test))*time.Minute)
+					ctx, cancel := context.WithTimeout(provider.TestAs(ctx, req.As), wait)
+					defer cancel()
+					rs := p.TestNVIDIADeep(ctx, req.Test)
+					if !req.New {
+						liftAnswered(saved, *p, req.Account, rs)
+					}
+					writeJSON(rw, map[string]any{"results": rs})
+					return
+				}
 				// an image model's test draws a picture, which takes longer;
 				// every key's, a minute more a key, ten at most
 				wait, every := 3*time.Minute, req.Every && req.Account == ""

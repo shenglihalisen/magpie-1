@@ -67,15 +67,16 @@ window.testsSaid = (ids, results) => {
   const i = results.findIndex((x) => !x.ok), x = results[i], bad = results.filter((x) => !x.ok).length;
   // a queued model didn't answer, though it isn't a failure either
   const k = results.findIndex((x) => x.queued);
+  const hint = results.map((x) => x.hint).find(Boolean), deep = results.some((x) => x.deep);
   status(x ? t("{n} of {all} models didn't answer; {model}: {error}", { n: bad, all: ids.length, model: ids[i], error: testSaid(x) })
     : k >= 0 ? ids[k] + ": " + queuedSaid(results[k])
-    : t("All {n} models answered", { n: ids.length }), x ? "err" : k >= 0 ? "" : "ok");
+    : t("All {n} models answered", { n: ids.length }) + (deep ? " · " + t("long inference") : "") + (hint ? " · " + t(hint) : ""), x ? "err" : k >= 0 ? "" : "ok");
 };
 
 // addFormTest: the Add form's Test models, its models as picked or typed
 // (draft.extra), each sent a tiny request, as the editor's Test models
-// does; ids, one model's right-click. draw puts the dots on the chips.
-window.addFormTest = async (draw, ids) => {
+// does; ids, one model's right-click; deep, NVIDIA's long inference test.
+window.addFormTest = async (draw, ids, deep = false) => {
   const body = testBody({});
   if (!body.chat && !body.responses && !body.anthropic && !body.gemini && !body.decide && !body.vertex) { status(t("Type the base URL first"), "warn"); return; }
   ids ||= (draft.extra || []).filter((id, i, all) => id && all.indexOf(id) === i);
@@ -85,11 +86,11 @@ window.addFormTest = async (draw, ids) => {
   for (const id of ids) got[id] = null;
   draw();
   try {
-    const r = await provTest("", { ...body, test: ids });
+    const r = await provTest("", { ...body, test: ids, deep });
     r.results.forEach((x, i) => { got[ids[i]] = x; });
     if (ids.length === 1) {
       const x = r.results[0], api = x.protocol ? apiLabel(x.protocol) : "", took = ledTook(x.ms), model = ids[0], error = testSaid(x);
-      status(x.queued ? model + ": " + queuedSaid(x) : x.ok ? t(api ? "{model} answered via {api} in {took}" : "{model} answered in {took}", { model, api, took })
+      status(x.queued ? model + ": " + queuedSaid(x) : x.ok ? t(api ? "{model} answered via {api} in {took}" : "{model} answered in {took}", { model, api, took }) + hintSaid(x) + deepTag(x)
         : t(api ? "{model} didn't answer via {api}: {error}" : "{model} didn't answer: {error}", { model, api, error }), x.queued ? "" : x.ok ? "ok" : "err");
     } else testsSaid(ids, r.results);
   } catch (e) { for (const id of ids) delete got[id]; testErr(e); }
@@ -104,7 +105,7 @@ window.addTested = (c, id) => {
   const x = got[id];
   c.append(el("span", "tdot " + (!x ? "wait" : x.queued ? "queued" : x.ok ? "ok" : "bad")));
   const via = x?.protocol ? apiLabel(x.protocol) : "";
-  c.title = (c.title && id + "\n") + (!x ? t("Testing…") : x.queued ? queuedSaid(x) : x.ok ? t(via ? "Answered via {api} in {took}" : "Answered in {took}", { api: via, took: ledTook(x.ms) }) : (via ? via + " · " : "") + testSaid(x));
+  c.title = (c.title && id + "\n") + (!x ? t("Testing…") : x.queued ? queuedSaid(x) : x.ok ? t(via ? "Answered via {api} in {took}" : "Answered in {took}", { api: via, took: ledTook(x.ms) }) + hintSaid(x) + deepTag(x) : (via ? via + " · " : "") + testSaid(x));
 };
 
 // addChipMenu: a fetched model chip's right-click, as the editor's: test
@@ -114,8 +115,11 @@ window.addChipMenu = (e, c, id, draw) => {
   closeAgentMenu();
   closeProtoMenu();
   if (again) return;
-  openRowMenu(c, [{ name: "Test this model", icon: PLAY_ICON, run: () => addFormTest(draw, [id]) },
-    { name: "Copy model ID", icon: COPY_ICON, tip: id, run: () => copy(id, id, null, t("Model ID {model} copied", { model: id })) }], { x: e.clientX, y: e.clientY });
+  const acts = [{ name: "Test this model", icon: PLAY_ICON, run: () => addFormTest(draw, [id]) }];
+  if (draft?.preset === "nvidia" || /integrate\.api\.nvidia\.com/i.test(draft?.chat || ""))
+    acts.push({ name: "Long-test this model", icon: PLAY_ICON, tip: t("Send a fresh long reasoning prompt to each NVIDIA model to check real inference, for NVIDIA maintenance at night"), run: () => addFormTest(draw, [id], true) });
+  acts.push({ name: "Copy model ID", icon: COPY_ICON, tip: id, run: () => copy(id, id, null, t("Model ID {model} copied", { model: id })) });
+  openRowMenu(c, acts, { x: e.clientX, y: e.clientY });
 };
 
 // detectRows: Detect APIs' results under its buttons, an API to a row:
