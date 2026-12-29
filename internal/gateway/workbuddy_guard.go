@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/wbguard"
 )
 
@@ -51,13 +52,15 @@ func (s *Server) workBuddyGuard() (*wbguard.Guard, error) {
 			s.wbguard.err = err
 			return
 		}
-		// Existing per-account proxy settings are the pool.  An unbound or
-		// failed account waits; it never falls back to the server address
-		// or to a global proxy.  Direct is available only through an
-		// explicit operator opt-in (MAGPIE_WB_ALLOW_DIRECT=1).
+		// The shared egress pool: magpie's own saved proxy first (so all
+		// requests use the dedicated kernel, not the system proxy), plus
+		// any WorkBuddy proxy settings in providers.json.  Accounts share
+		// the pool; no one pins an exit and no capacity ceiling applies.
+		// Direct is available only when the pool is empty and the operator
+		// explicitly opts in (MAGPIE_WB_ALLOW_DIRECT=1).
 		var pool []wbguard.EgressEndpoint
 		if ps, e := provider.Stored(); e == nil {
-			pool = workBuddyEgressPool(ps)
+			pool = workBuddyEgressPool(settings.Ref().Proxy, ps)
 		}
 		allowDirect := strings.TrimSpace(os.Getenv("MAGPIE_WB_ALLOW_DIRECT")) == "1"
 		if err := g.SetEgressPool(pool, allowDirect); err != nil {
@@ -69,22 +72,29 @@ func (s *Server) workBuddyGuard() (*wbguard.Guard, error) {
 	return s.wbguard.g, s.wbguard.err
 }
 
-// workBuddyEgressPool reads the per-account proxies saved in providers.json.
-// Stored providers have no Account (Account is json:"-"), so isWorkBuddy
-// cannot be used here: match the WorkBuddy provider IDs directly.
-func workBuddyEgressPool(ps []provider.Provider) []wbguard.EgressEndpoint {
+// workBuddyEgressPool builds the shared egress pool from magpie's global
+// proxy and the WorkBuddy providers' saved proxies.  Stored providers have
+// no Account (Account is json:"-"), so isWorkBuddy cannot be used here:
+// match the WorkBuddy provider IDs directly.
+func workBuddyEgressPool(global string, ps []provider.Provider) []wbguard.EgressEndpoint {
 	var pool []wbguard.EgressEndpoint
 	seen := map[string]bool{}
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" || strings.EqualFold(v, "direct") || seen[v] {
+			return
+		}
+		seen[v] = true
+		pool = append(pool, wbguard.EgressEndpoint{URL: v})
+	}
+	add(global)
 	for _, p := range ps {
 		if p.ID != "workbuddy" && p.ID != provider.WorkBuddyAIID {
 			continue
 		}
+		add(p.Proxy)
 		for _, v := range p.AccountProxies {
-			v = strings.TrimSpace(v)
-			if v != "" && !seen[v] {
-				seen[v] = true
-				pool = append(pool, wbguard.EgressEndpoint{URL: v, Capacity: 1})
-			}
+			add(v)
 		}
 	}
 	return pool
@@ -197,11 +207,17 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 	switch {
 	case ferr != nil && (ctx.Err() != nil || errors.Is(ferr, context.Canceled) || errors.Is(ferr, context.DeadlineExceeded)):
 		// Client cancellation is not an upstream outcome.
-	case ferr != nil && binding.URL != "" && binding.URL != "direct":
-		// The pinned exit could not carry the request.  Pause that exit;
-		// never turn its failure into an account penalty.
+	case ferr != nil && binding.URL != "" && binding.URL != "direct" && g.EgressCount() > 1:
+		// With multiple exits, pause only the failed one; never turn a
+		// transport failure into an account penalty.  With a single shared
+		// local kernel, node failover is the kernel's job, not the guard's.
 		_ = g.SetEgressHealth(binding.URL, false, ended)
 	default:
+		if g.EgressCount() > 1 && binding.URL != "" {
+			if _, down := g.EgressDownSince(binding.URL); down {
+				_ = g.SetEgressHealth(binding.URL, true, ended)
+			}
+		}
 		_, _ = g.Record(uid, realm, binding.URL, model, c, obs, ended)
 	}
 

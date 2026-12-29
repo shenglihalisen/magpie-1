@@ -2,7 +2,6 @@ package wbguard
 
 import (
 	"errors"
-	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -15,9 +14,8 @@ const (
 )
 
 var (
-	ErrNoEgress     = errors.New("wbguard: no healthy egress is available for this account; never fall back to the server IP")
-	ErrEgressDown   = errors.New("wbguard: this account's pinned egress is down; only pause it, do not rotate or penalise the account")
-	ErrEgressNoRoom = errors.New("wbguard: every healthy egress is at its account capacity")
+	ErrNoEgress   = errors.New("wbguard: no healthy egress is available; never fall back to the server IP")
+	ErrEgressDown = errors.New("wbguard: all egresses are down")
 )
 
 type EgressEndpoint struct {
@@ -25,10 +23,11 @@ type EgressEndpoint struct {
 	Capacity int
 }
 
-// SetEgressPool configures the pinned egress candidates.  Capacity is the
-// most accounts one egress may carry (default 1).  A non-empty pool never
-// falls back to a direct connection; allowDirect only applies when the
-// pool is empty and is the explicit operator opt-in.
+// SetEgressPool configures the shared egress candidates.  There is no
+// per-account pin and no capacity ceiling: accounts share every healthy
+// egress in the pool.  A non-empty pool never falls back to a direct
+// connection; allowDirect only applies when the pool is empty and is the
+// explicit operator opt-in.
 func (g *Guard) SetEgressPool(pool []EgressEndpoint, allowDirect bool) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -40,7 +39,7 @@ func (g *Guard) SetEgressPool(pool []EgressEndpoint, allowDirect bool) error {
 			return errors.New("wbguard: empty egress URL")
 		}
 		if _, dup := m[u]; dup {
-			return fmt.Errorf("wbguard: duplicate egress %q", u)
+			continue // shared entries are deduplicated
 		}
 		if e.Capacity <= 0 {
 			e.Capacity = 1
@@ -53,10 +52,19 @@ func (g *Guard) SetEgressPool(pool []EgressEndpoint, allowDirect bool) error {
 	return nil
 }
 
-// BindEgress returns the account's fixed egress.  The only time an
-// existing binding may change is after its own egress has been unhealthy
-// for 30 continuous minutes; then, and only then, another healthy egress
-// with free capacity may be chosen.  A healthy binding never rotates.
+// EgressCount is how many distinct egresses are configured.
+func (g *Guard) EgressCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.egressOrder)
+}
+
+// BindEgress picks a healthy egress for this request automatically.  No
+// account is pinned to an exit, and no capacity limit ever blocks an
+// account: multiple accounts may share the same egress.  A failed egress
+// is skipped until SetEgressHealth marks it healthy again (or EgressCheckEvery
+// elapses, allowing a half-open probe).  Direct is only available when the
+// pool is empty and allowDirect is explicitly enabled.
 func (g *Guard) BindEgress(realm, uid string, now time.Time) (EgressBinding, error) {
 	if uid == "" {
 		return EgressBinding{}, errors.New("wbguard: empty account for egress")
@@ -68,37 +76,9 @@ func (g *Guard) BindEgress(realm, uid string, now time.Time) (EgressBinding, err
 		realm = "cn"
 	}
 	key := accountKey(realm, uid)
-	if b := g.st.Egress[key]; b != nil {
-		if b.URL == "" {
-			if g.egressDirect {
-				return *b, nil
-			}
-			return *b, ErrNoEgress
-		}
-		if _, ok := g.egressPool[b.URL]; !ok {
-			// The pinned endpoint was withdrawn by configuration.  Treat
-			// it like an unavailable one: pause, never silently rotate.
-			if _, already := g.st.EgressDown[b.URL]; !already {
-				g.st.EgressDown[b.URL] = now
-				_ = g.persistLocked()
-			}
-			return *b, ErrEgressDown
-		}
-		if _, down := g.st.EgressDown[b.URL]; !down {
-			return *b, nil
-		}
-		if now.Sub(g.st.EgressDown[b.URL]) < EgressRebindFor {
-			return *b, ErrEgressDown
-		}
-	}
-	// Direct is only an option for an empty pool and only for a brand-new
-	// account; an existing proxy-bound account is never sent direct.
 	if len(g.egressOrder) == 0 {
 		if !g.egressDirect {
 			return EgressBinding{}, ErrNoEgress
-		}
-		if old := g.st.Egress[key]; old != nil && old.URL != "" {
-			return *old, ErrNoEgress
 		}
 		b := &EgressBinding{UID: uid, Realm: realm, BoundAt: now}
 		g.st.Egress[key] = b
@@ -113,28 +93,15 @@ func (g *Guard) BindEgress(realm, uid string, now time.Time) (EgressBinding, err
 			counts[b.URL]++
 		}
 	}
-	oldURL := ""
-	if old := g.st.Egress[key]; old != nil {
-		oldURL = old.URL
-	}
 	candidates := make([]string, 0, len(g.egressOrder))
 	for _, u := range g.egressOrder {
-		if u == oldURL {
-			continue // rebind only away from the endpoint proven down
-		}
-		if _, down := g.st.EgressDown[u]; down {
-			continue
-		}
-		if counts[u] >= g.egressPool[u].Capacity {
+		if downAt, down := g.st.EgressDown[u]; down && now.Sub(downAt) < EgressCheckEvery {
 			continue
 		}
 		candidates = append(candidates, u)
 	}
 	if len(candidates) == 0 {
-		if old := g.st.Egress[key]; old != nil {
-			return *old, ErrEgressDown
-		}
-		return EgressBinding{}, ErrEgressNoRoom
+		return EgressBinding{}, ErrEgressDown
 	}
 	sort.SliceStable(candidates, func(i, j int) bool { return counts[candidates[i]] < counts[candidates[j]] })
 	chosen := candidates[0]

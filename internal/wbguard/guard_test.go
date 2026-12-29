@@ -472,60 +472,57 @@ func TestPacerAcquireWaitsThenCancels(t *testing.T) {
 	}
 }
 
-func TestPinnedEgressLeastBoundCapacityAndNoFallback(t *testing.T) {
+func TestSharedEgressAutoSelectNoCapacityCeiling(t *testing.T) {
 	g := newGuard(t)
-	pool := []EgressEndpoint{{URL: "p1", Capacity: 2}, {URL: "p2", Capacity: 2}, {URL: "p3", Capacity: 1}}
+	pool := []EgressEndpoint{{URL: "p1"}, {URL: "p2"}}
 	if err := g.SetEgressPool(pool, true); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]string{"a": "p1", "b": "p2", "c": "p3", "d": "p1", "e": "p2"}
-	for _, uid := range []string{"a", "b", "c", "d", "e"} {
+	// Accounts share exits and no capacity limit ever blocks one.
+	seen := map[string]int{}
+	for _, uid := range []string{"a", "b", "c", "d", "e", "f"} {
 		b, err := g.BindEgress("cn", uid, t0)
 		if err != nil {
 			t.Fatalf("bind %s: %v", uid, err)
 		}
-		if b.URL != want[uid] {
-			t.Fatalf("%s bound to %s, want %s", uid, b.URL, want[uid])
+		if b.URL != "p1" && b.URL != "p2" {
+			t.Fatalf("unexpected egress for %s: %q", uid, b.URL)
 		}
+		seen[b.URL]++
 	}
-	if _, err := g.BindEgress("cn", "f", t0); !errors.Is(err, ErrEgressNoRoom) {
-		t.Fatalf("full pool should refuse, never go direct: %v", err)
+	if seen["p1"] != 3 || seen["p2"] != 3 {
+		t.Fatalf("least-loaded spread expected 3/3, got %v", seen)
 	}
-	// Existing binding never rotates even when a lower-loaded egress is
-	// added later.
-	_ = g.SetEgressPool(append(pool, EgressEndpoint{URL: "p4", Capacity: 9}), true)
-	b, err := g.BindEgress("cn", "a", t0.Add(time.Hour))
-	if err != nil || b.URL != "p1" {
-		t.Fatalf("healthy binding rotated: %+v err=%v", b, err)
+	// Adding another healthy exit lets subsequent requests use it.
+	_ = g.SetEgressPool(append(pool, EgressEndpoint{URL: "p3"}), true)
+	if b, err := g.BindEgress("cn", "g", t0.Add(time.Hour)); err != nil || b.URL != "p3" {
+		t.Fatalf("new healthy exit not chosen: %+v err=%v", b, err)
 	}
 }
 
-func TestEgressDownPausesThenRebindsAfter30m(t *testing.T) {
+func TestEgressDownSkippedAndRecovered(t *testing.T) {
 	g := newGuard(t)
-	_ = g.SetEgressPool([]EgressEndpoint{{URL: "p1", Capacity: 1}, {URL: "p2", Capacity: 1}, {URL: "p3", Capacity: 1}}, false)
-	for _, uid := range []string{"a", "b"} {
-		if _, err := g.BindEgress("cn", uid, t0); err != nil {
-			t.Fatal(err)
-		}
-	}
+	_ = g.SetEgressPool([]EgressEndpoint{{URL: "p1"}, {URL: "p2"}}, false)
 	if err := g.SetEgressHealth("p1", false, t0); err != nil {
 		t.Fatal(err)
 	}
-	if b, err := g.BindEgress("cn", "a", t0.Add(29*time.Minute)); !errors.Is(err, ErrEgressDown) || b.URL != "p1" {
-		t.Fatalf("down egress should only pause its account: b=%+v err=%v", b, err)
+	for _, uid := range []string{"a", "b", "c"} {
+		if b, err := g.BindEgress("cn", uid, t0.Add(time.Minute)); err != nil || b.URL != "p2" {
+			t.Fatalf("down exit was chosen: %+v err=%v", b, err)
+		}
 	}
-	b, err := g.BindEgress("cn", "a", t0.Add(30*time.Minute))
-	if err != nil || b.URL != "p3" {
-		t.Fatalf("after 30m continuous downtime rebind to p3 expected: %+v err=%v", b, err)
+	// Explicit recovery brings p1 back.
+	_ = g.SetEgressHealth("p1", true, t0.Add(2*time.Minute))
+	if b, err := g.BindEgress("cn", "d", t0.Add(2*time.Minute)); err != nil || b.URL != "p1" {
+		t.Fatalf("recovered exit not chosen: %+v err=%v", b, err)
 	}
-	// Recovery of p1 does not rotate a healthy account back.
-	_ = g.SetEgressHealth("p1", true, t0.Add(31*time.Minute))
-	if again, _ := g.BindEgress("cn", "a", t0.Add(time.Hour)); again.URL != "p3" {
-		t.Fatalf("recovered old egress pulled a healthy binding back: %+v", again)
+	// Without explicit recovery a half-open probe is allowed after 5 minutes.
+	_ = g.SetEgressHealth("p1", false, t0.Add(3*time.Minute))
+	if b, err := g.BindEgress("cn", "e", t0.Add(3*time.Minute+30*time.Second)); err != nil || b.URL != "p2" {
+		t.Fatalf("down exit used during cooldown: %+v err=%v", b, err)
 	}
-	// Health of one account's egress says nothing about another's.
-	if bb, err := g.BindEgress("cn", "b", t0.Add(time.Hour)); err != nil || bb.URL != "p2" {
-		t.Fatalf("other egress account affected: %+v err=%v", bb, err)
+	if b, err := g.BindEgress("cn", "e", t0.Add(3*time.Minute+EgressCheckEvery+time.Second)); err != nil || b.URL != "p1" {
+		t.Fatalf("half-open probe expected p1: %+v err=%v", b, err)
 	}
 }
 
@@ -540,12 +537,11 @@ func TestNoDirectFallbackAndExplicitDirectOptIn(t *testing.T) {
 		t.Fatalf("explicit direct opt-in: %+v err=%v", b, err)
 	}
 	// A non-empty pool never falls back to direct even when allowDirect.
-	_ = g.SetEgressPool([]EgressEndpoint{{URL: "p1", Capacity: 1}}, true)
-	g2 := newGuard(t)
-	_ = g2.SetEgressPool([]EgressEndpoint{{URL: "p1", Capacity: 1}}, true)
-	_, _ = g2.BindEgress("cn", "a", t0)
-	if _, err := g2.BindEgress("cn", "b", t0); !errors.Is(err, ErrEgressNoRoom) {
-		t.Fatalf("non-empty full pool went direct: %v", err)
+	_ = g.SetEgressPool([]EgressEndpoint{{URL: "p1"}}, true)
+	for _, u := range []string{"a", "b", "c"} {
+		if b, err := g.BindEgress("cn", u, t0); err != nil || b.URL != "p1" {
+			t.Fatalf("non-empty pool went direct: %+v err=%v", b, err)
+		}
 	}
 }
 
