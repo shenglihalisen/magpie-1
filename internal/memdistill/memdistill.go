@@ -106,6 +106,13 @@ type State struct {
 	// when its model call went through: the next read sends only what
 	// came after it (Cursor)
 	Cursors map[string]Cursor `json:"cursors,omitempty"`
+	// Strikes is, by agent/id, how many runs in a row the model's answer
+	// for that session could not be read (parse failed or memories not
+	// saved). A session is given up on, marked done unread, after
+	// unreadableStrikes: one answer that never reads must not hold the
+	// whole run's error up forever or be sent again every run. A good
+	// read clears it.
+	Strikes map[string]int `json:"strikes,omitempty"`
 	// Skipped is how many of what the last run's model proposed were
 	// left out as the same as a memory the user threw away, in other
 	// words (nearDismissed)
@@ -467,10 +474,21 @@ func runUpTo(ctx context.Context, auto string, complete Complete, limit int) (Re
 		for k, c := range res.cursors {
 			s.Cursors[k] = c
 		}
+		for k, n := range res.strikes {
+			if n <= 0 {
+				delete(s.Strikes, k)
+				continue
+			}
+			if s.Strikes == nil {
+				s.Strikes = map[string]int{}
+			}
+			s.Strikes[k] = n
+		}
 		for k, at := range s.Done {
 			if forget(at, res.oldest) {
 				delete(s.Done, k)
 				delete(s.Cursors, k)
+				delete(s.Strikes, k)
 			}
 		}
 		// a cursor of a session read in parts and never marked done: kept
@@ -478,6 +496,7 @@ func runUpTo(ctx context.Context, auto string, complete Complete, limit int) (Re
 		for k, c := range s.Cursors {
 			if _, done := s.Done[k]; !done && !res.listed[k] && !res.oldest.IsZero() && now().Sub(c.At) > keepMarks {
 				delete(s.Cursors, k)
+				delete(s.Strikes, k)
 			}
 		}
 	})
@@ -488,6 +507,9 @@ type ran struct {
 	Result
 	done    map[string]time.Time
 	cursors map[string]Cursor
+	// strikes is each session's consecutive unreadable answers after this
+	// run, 0 for a session that read fine or was given up on
+	strikes map[string]int
 	// skipped is what was left out as a rejected memory said again
 	skipped int
 	// oldest is the last turn of the oldest session listed, zero when
@@ -506,6 +528,14 @@ func (r *ran) cursor(k string, c Cursor) {
 	}
 	c.At = now().UTC()
 	r.cursors[k] = c
+}
+
+// strike records k's unreadable-answer count after this run (0 clears it).
+func (r *ran) strike(k string, n int) {
+	if r.strikes == nil {
+		r.strikes = map[string]int{}
+	}
+	r.strikes[k] = n
 }
 
 // listed are the latest Listed conversations as the Sessions page lists
@@ -625,6 +655,12 @@ func reread(s *State) {
 // for the next run.
 const hops = 20
 
+// unreadableStrikes is how many runs in a row a session's answer may be
+// unreadable before the session is given up on (marked done unread). One
+// bad answer would otherwise be sent again every run and keep the run's
+// Error up forever, whatever model is picked.
+const unreadableStrikes = 5
+
 func run(ctx context.Context, st State, model, effort string, complete Complete, limit int) (ran, error) {
 	ctx = WithRound(ctx)
 	r := ran{done: map[string]time.Time{}}
@@ -668,6 +704,7 @@ func run(ctx context.Context, st State, model, effort string, complete Complete,
 				// one with nothing magpie can read (gone, or a kind it
 				// doesn't read) is tried again when it changes
 				r.done[k] = s.Last
+				r.strike(k, 0)
 				continue
 			}
 			// a read that failed now (in use, no access, a half-written
@@ -692,6 +729,7 @@ func run(ctx context.Context, st State, model, effort string, complete Complete,
 			default:
 				r.done[k] = s.Last
 			}
+			r.strike(k, 0)
 			continue
 		}
 		proj := memory.ProjectOf(s.Cwd)
@@ -723,11 +761,22 @@ func run(ctx context.Context, st State, model, effort string, complete Complete,
 		if err != nil {
 			// an answer that can't be read, or what it found not saved:
 			// neither the cursor nor the mark moves, and the part is sent
-			// again next run
+			// again next run — until unreadableStrikes runs in a row, when
+			// the session is given up on (marked done unread) so one bad
+			// answer stops failing every later run
+			n := st.Strikes[k] + 1
+			if n >= unreadableStrikes {
+				log.Printf("memdistill: %s: answer unreadable %d times in a row, given up on: %v", k, n, err)
+				r.done[k] = s.Last
+				r.strike(k, 0)
+				continue
+			}
+			r.strike(k, n)
 			failed = append(failed, fmt.Errorf("%s: %w", k, err))
 			continue
 		}
 		r.cursor(k, next)
+		r.strike(k, 0)
 		if !more {
 			r.done[k] = s.Last
 		}

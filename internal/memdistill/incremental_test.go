@@ -618,6 +618,39 @@ func TestUnreadableAnswerKeepsTheCursor(t *testing.T) {
 	}
 }
 
+// A session whose answers stay unreadable is given up on after
+// unreadableStrikes runs: the run stops failing, the session is marked
+// done unread and isn't asked again until it goes on.
+func TestUnreadableAnswerGivenUpOnAfterStrikes(t *testing.T) {
+	sb := newSandbox(t)
+	on(t, "")
+	sb.session("s", time.Hour, "one", "two")
+	runOnce(t, sb)
+	sb.reply = func(string) (string, error) { return "I found nothing worth keeping.", nil }
+	for i := 1; i < unreadableStrikes; i++ {
+		sb.goOn("s", userSaid("three"))
+		if _, err := Run(context.Background(), "a/m", sb.complete); err == nil {
+			t.Fatalf("run %d: no error", i)
+		}
+		if st, _ := Load(); st.Strikes["codex/s"] != i || st.Error == "" {
+			t.Fatalf("run %d: strikes %d error %q", i, st.Strikes["codex/s"], st.Error)
+		}
+	}
+	sb.goOn("s", userSaid("three"))
+	if _, err := Run(context.Background(), "a/m", sb.complete); err != nil {
+		t.Fatalf("giving-up run errored: %v", err)
+	}
+	st, _ := Load()
+	if st.Error != "" || st.Strikes["codex/s"] != 0 || st.Done["codex/s"].IsZero() {
+		t.Fatalf("%q %v %v", st.Error, st.Strikes, st.Done)
+	}
+	asked := len(sb.asked)
+	runOnce(t, sb)
+	if len(sb.asked) != asked {
+		t.Fatalf("given-up session asked again: %d -> %d", asked, len(sb.asked))
+	}
+}
+
 // A memory thrown away in one project is never shown to the model
 // reading another's conversation; everyone's and the project's own are.
 func TestRejectedOfAnotherProjectNotSent(t *testing.T) {
