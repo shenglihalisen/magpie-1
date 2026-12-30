@@ -84,6 +84,13 @@ type Result struct {
 	// Hint is an optional suggestion shown after a result, translated by
 	// the GUI (nvidiaShortHintKey).
 	Hint string `json:"hint,omitempty"`
+	// Summary is the long NVIDIA test's result line once the model gave
+	// a final reply (nvidiaDeepSummary): "magpie：…，上下文结果正确" or
+	// "…上下文结果错误（…）". Empty when no final reply came back.
+	Summary string `json:"summary,omitempty"`
+	// ContextOK is whether that final reply's context result (keyword
+	// and computed value) was right; nil when there was no final reply.
+	ContextOK *bool `json:"contextOk,omitempty"`
 }
 
 // Test sends the smallest possible request to each endpoint the vendor
@@ -1741,7 +1748,7 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 		// NVIDIA's long inference test reads the whole reply and checks
 		// its answer against the ground truth (nvidia_deep.go)
 		if exp, ok := nvidiaDeepExpectation(ctx); ok {
-			r.OK, r.Error, r.FinishReason, r.OutputChars = nvidiaDeepVerdict(res.Body, streams(body), exp)
+			r.OK, r.ContextOK, r.Error, r.FinishReason, r.OutputChars = nvidiaDeepVerdict(res.Body, streams(body), exp)
 			return r
 		}
 		// NVIDIA's short test reads the whole reply only to say when it

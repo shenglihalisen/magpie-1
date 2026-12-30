@@ -64,13 +64,23 @@ const tried = new WeakMap();
 // results in their order: the first that didn't, with why and how many
 // more, or that each did. The editor's Test models says its own so too.
 window.testsSaid = (ids, results) => {
+  // NVIDIA's long inference test: a single model with a final reply
+  // shows its own result line; a batch is one aggregated line (each
+  // model's full line stays in its chip's title)
+  if (results.some((x) => x.deep)) {
+    const ok = results.filter((x) => x.ok).length, bad = results.length - ok;
+    if (results.length === 1 && results[0].summary) status(results[0].summary, results[0].ok ? "ok" : "err");
+    else if (results.length === 1) status(t("{n} of {all} models didn't answer; {model}: {error}", { n: 1, all: ids.length, model: ids[0], error: testSaid(results[0]) }), "err");
+    else status(t("magpie: long inference test on {n} models: {ok} correct, {bad} wrong", { n: results.length, ok, bad }), bad ? "err" : "ok");
+    return;
+  }
   const i = results.findIndex((x) => !x.ok), x = results[i], bad = results.filter((x) => !x.ok).length;
   // a queued model didn't answer, though it isn't a failure either
   const k = results.findIndex((x) => x.queued);
-  const hint = results.map((x) => x.hint).find(Boolean), deep = results.some((x) => x.deep);
+  const hint = results.map((x) => x.hint).find(Boolean);
   status(x ? t("{n} of {all} models didn't answer; {model}: {error}", { n: bad, all: ids.length, model: ids[i], error: testSaid(x) })
     : k >= 0 ? ids[k] + ": " + queuedSaid(results[k])
-    : t("All {n} models answered", { n: ids.length }) + (deep ? " · " + t("long inference") : "") + (hint ? " · " + t(hint) : ""), x ? "err" : k >= 0 ? "" : "ok");
+    : t("All {n} models answered", { n: ids.length }) + (hint ? " · " + t(hint) : ""), x ? "err" : k >= 0 ? "" : "ok");
 };
 
 // addFormTest: the Add form's Test models, its models as picked or typed
@@ -90,7 +100,7 @@ window.addFormTest = async (draw, ids, deep = false) => {
     r.results.forEach((x, i) => { got[ids[i]] = x; });
     if (ids.length === 1) {
       const x = r.results[0], api = x.protocol ? apiLabel(x.protocol) : "", took = ledTook(x.ms), model = ids[0], error = testSaid(x);
-      status(x.queued ? model + ": " + queuedSaid(x) : x.ok ? t(api ? "{model} answered via {api} in {took}" : "{model} answered in {took}", { model, api, took }) + hintSaid(x) + deepTag(x)
+      status(x.queued ? model + ": " + queuedSaid(x) : x.summary ? x.summary : x.ok ? t(api ? "{model} answered via {api} in {took}" : "{model} answered in {took}", { model, api, took }) + hintSaid(x) + deepTag(x)
         : t(api ? "{model} didn't answer via {api}: {error}" : "{model} didn't answer: {error}", { model, api, error }), x.queued ? "" : x.ok ? "ok" : "err");
     } else testsSaid(ids, r.results);
   } catch (e) { for (const id of ids) delete got[id]; testErr(e); }
@@ -105,7 +115,7 @@ window.addTested = (c, id) => {
   const x = got[id];
   c.append(el("span", "tdot " + (!x ? "wait" : x.queued ? "queued" : x.ok ? "ok" : "bad")));
   const via = x?.protocol ? apiLabel(x.protocol) : "";
-  c.title = (c.title && id + "\n") + (!x ? t("Testing…") : x.queued ? queuedSaid(x) : x.ok ? t(via ? "Answered via {api} in {took}" : "Answered in {took}", { api: via, took: ledTook(x.ms) }) + hintSaid(x) + deepTag(x) : (via ? via + " · " : "") + testSaid(x));
+  c.title = (c.title && id + "\n") + (!x ? t("Testing…") : x.queued ? queuedSaid(x) : x.ok ? t(via ? "Answered via {api} in {took}" : "Answered in {took}", { api: via, took: ledTook(x.ms) }) + hintSaid(x) + deepTag(x) : (via ? via + " · " : "") + testSaid(x)) + (x?.summary ? "\n" + x.summary : "");
 };
 
 // addChipMenu: a fetched model chip's right-click, as the editor's: test

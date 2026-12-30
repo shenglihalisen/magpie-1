@@ -9,6 +9,7 @@ const I18N = {
     "Long-test this model": "长文本测试此模型",
     "long inference": "长文本推理",
     "No final answer in the short test; try the long inference test": "可尝试长文本测试",
+    "magpie: long inference test on {n} models: {ok} correct, {bad} wrong": "magpie：长文本测试 {n} 个模型：正确 {ok}，错误 {bad}",
     "Labels": "标签",
     // a Take over of a project's own skill turned down (library.TakeOverRefused)
     "{name} is a link: magpie takes over only a folder, and leaves a link as it is": "{name} 是一个链接：magpie 只接管文件夹，链接保持不动",
@@ -7429,6 +7430,7 @@ const I18N = {
     "Long-test this model": "長文本測試此模型",
     "long inference": "長文本推理",
     "No final answer in the short test; try the long inference test": "可嘗試長文本測試",
+    "magpie: long inference test on {n} models: {ok} correct, {bad} wrong": "magpie：長文本測試 {n} 個模型：正確 {ok}，錯誤 {bad}",
     "Labels": "標籤",
     // a Take over of a project's own skill turned down (library.TakeOverRefused)
     "{name} is a link: magpie takes over only a folder, and leaves a link as it is": "{name} 是一個連結：magpie 只接管資料夾，連結保持不動",
@@ -14833,6 +14835,7 @@ const I18N = {
     "Long-test this model": "このモデルを長文テスト",
     "long inference": "長文推論",
     "No final answer in the short test; try the long inference test": "長文推論テストを試してください",
+    "magpie: long inference test on {n} models: {ok} correct, {bad} wrong": "magpie：長文推論テスト {n} モデル：正解 {ok}、不正解 {bad}",
     "Labels": "ラベル",
     // a Take over of a project's own skill turned down (library.TakeOverRefused)
     "{name} is a link: magpie takes over only a folder, and leaves a link as it is": "{name} はリンクです。magpie が引き継ぐのはフォルダーだけで、リンクはそのままにします",
@@ -22239,6 +22242,7 @@ const I18N = {
     "Long-test this model": "Dieses Modell lang testen",
     "long inference": "lange Inferenz",
     "No final answer in the short test; try the long inference test": "Keine endgültige Antwort im Kurztest; versuchen Sie den langen Inferenztest",
+    "magpie: long inference test on {n} models: {ok} correct, {bad} wrong": "magpie: Langtext-Inferenztest mit {n} Modellen: {ok} richtig, {bad} falsch",
     "Labels": "Labels",
     // a Take over of a project's own skill turned down (library.TakeOverRefused)
     "{name} is a link: magpie takes over only a folder, and leaves a link as it is": "{name} ist ein Link: magpie übernimmt nur Ordner und lässt einen Link, wie er ist",
@@ -29645,6 +29649,7 @@ const I18N = {
     "Long-test this model": "이 모델 장문 테스트",
     "long inference": "긴 추론",
     "No final answer in the short test; try the long inference test": "짧은 테스트에서 최종 답변이 없습니다. 긴 추론 테스트를 시도해 보세요",
+    "magpie: long inference test on {n} models: {ok} correct, {bad} wrong": "magpie: 장문 추론 테스트 {n}개 모델: 정답 {ok}, 오답 {bad}",
     "Labels": "라벨",
     // a Take over of a project's own skill turned down (library.TakeOverRefused)
     "{name} is a link: magpie takes over only a folder, and leaves a link as it is": "{name} 항목은 링크예요. magpie는 폴더만 넘겨받고 링크는 그대로 둬요",
