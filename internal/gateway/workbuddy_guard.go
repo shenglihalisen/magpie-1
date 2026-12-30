@@ -124,6 +124,14 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 	uid, realm := p.Account.User, workBuddyRealm(p)
 	model := wbguardRequestModel(body)
 	now := time.Now()
+	credAt, credFP := p.WorkBuddyCredentialStamp()
+	if credAt > 0 || credFP != "" {
+		// Signing in again (or a successful refresh) replaces the revoked
+		// credential.  Lift its 12153 exclusion before Select, so the
+		// account is admitted on this request instead of staying excluded
+		// until someone clears the ledger by hand.
+		g.ReconcileCredential(realm, uid, credAt, credFP)
+	}
 	binding, berr := g.BindEgress(realm, uid, now)
 	if berr != nil {
 		// A dead or missing exit pauses this account.  It is not an account
@@ -203,7 +211,8 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 	if ferr != nil {
 		c = wbguard.Classify(0, nil, errBody, ended)
 	}
-	obs := wbguard.Observation{Source: "chat", Model: model, Egress: binding.URL, StartedAt: started}
+	obs := wbguard.Observation{Source: "chat", Model: model, Egress: binding.URL, StartedAt: started,
+		CredentialIssuedAt: credAt, CredFingerprint: credFP}
 	switch {
 	case ferr != nil && (ctx.Err() != nil || errors.Is(ferr, context.Canceled) || errors.Is(ferr, context.DeadlineExceeded)):
 		// Client cancellation is not an upstream outcome.
@@ -216,6 +225,17 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 		if g.EgressCount() > 1 && binding.URL != "" {
 			if _, down := g.EgressDownSince(binding.URL); down {
 				_ = g.SetEgressHealth(binding.URL, true, ended)
+			}
+		}
+		// A refresh during the request may have replaced the token: record
+		// the credential that actually answered, so its issued-at can lift
+		// a stale exclusion in the same step.
+		if at2, fp2 := p.WorkBuddyCredentialStamp(); at2 > 0 || fp2 != "" {
+			if at2 > obs.CredentialIssuedAt {
+				obs.CredentialIssuedAt = at2
+			}
+			if fp2 != "" {
+				obs.CredFingerprint = fp2
 			}
 		}
 		_, _ = g.Record(uid, realm, binding.URL, model, c, obs, ended)

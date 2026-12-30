@@ -100,14 +100,73 @@ func (g *Guard) HealthOf(realm, uid string) (Health, bool) {
 	return *h, true
 }
 
-// ShouldClearHealthForNewCredential is the single rule that can lift a
-// conclusive health failure: a credential issued strictly after the
-// failure was recorded.  Same tokens and wall-clock time never clear it.
+// ShouldClearHealthForNewCredential is the rule that lifts a conclusive
+// health failure when the credential is proven new: issued strictly after
+// the failure was recorded.  Same tokens and wall-clock time never clear
+// it.  A changed credential fingerprint is the same proof, and is taken
+// by credentialReplaced.
 func ShouldClearHealthForNewCredential(h Health, credentialIssuedAt int64) bool {
 	if !h.Outcome.Conclusive() {
 		return false
 	}
 	return credentialIssuedAt > h.At.UnixMilli()
+}
+
+// credentialReplaced says obs carries a different credential from the one
+// a revoked sign-in (12153) was recorded with: a sign-in again or a
+// successful refresh replaced it.  An empty fingerprint on either side
+// proves nothing, and a restricted account (11140) is not lifted this way.
+func credentialReplaced(h Health, credFingerprint string) bool {
+	return h.Outcome == OutcomeCredentialRejected && h.CredFingerprint != "" && credFingerprint != "" && fp12(credFingerprint) != h.CredFingerprint
+}
+
+// clearHealthLocked removes the account's conclusive fact and everything
+// that grew from it: its cooldowns, model blocks, breaker and ladders.
+// The caller holds g.mu.
+func (g *Guard) clearHealthLocked(ak string) {
+	delete(g.st.Health, ak)
+	prefix := ak + "|"
+	for k := range g.st.Cooldowns {
+		if strings.HasPrefix(k, prefix) {
+			delete(g.st.Cooldowns, k)
+		}
+	}
+	for k := range g.st.ModelBlocks {
+		if strings.HasPrefix(k, prefix) {
+			delete(g.st.ModelBlocks, k)
+		}
+	}
+	delete(g.st.Breakers, ak)
+	delete(g.st.SoftCounts, ak)
+	delete(g.st.FailCounts, ak)
+	delete(g.st.AuthFails, ak)
+}
+
+// ReconcileCredential lifts a conclusive health failure when the account
+// now holds a credential issued after that failure (a new sign-in or a
+// successful refresh replaced the revoked one).  The gateway calls it
+// before Select, so a re-signed-in account is admitted without waiting
+// for a request to fail first.  It reports whether the account was cleared.
+func (g *Guard) ReconcileCredential(realm, uid string, credentialIssuedAt int64, credFingerprint string) bool {
+	if uid == "" {
+		return false
+	}
+	if realm == "" {
+		realm = "cn"
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	ak := accountKey(realm, uid)
+	h := g.st.Health[ak]
+	if h == nil {
+		return false
+	}
+	if !ShouldClearHealthForNewCredential(*h, credentialIssuedAt) && !credentialReplaced(*h, credFingerprint) {
+		return false
+	}
+	g.clearHealthLocked(ak)
+	_ = g.persistLocked()
+	return true
 }
 
 // ExclusionOf says whether the account is excluded now, and when it may
@@ -184,24 +243,9 @@ func (g *Guard) Record(uid, realm, egress, model string, c Classification, obs O
 		}
 		g.st.AuthLast[ak] = now
 	}
-	clear := prev != nil && ShouldClearHealthForNewCredential(*prev, obs.CredentialIssuedAt)
+	clear := prev != nil && (ShouldClearHealthForNewCredential(*prev, obs.CredentialIssuedAt) || credentialReplaced(*prev, obs.CredFingerprint))
 	if clear {
-		delete(g.st.Health, ak)
-		prefix := ak + "|"
-		for k := range g.st.Cooldowns {
-			if strings.HasPrefix(k, prefix) {
-				delete(g.st.Cooldowns, k)
-			}
-		}
-		for k := range g.st.ModelBlocks {
-			if strings.HasPrefix(k, prefix) {
-				delete(g.st.ModelBlocks, k)
-			}
-		}
-		delete(g.st.Breakers, ak)
-		delete(g.st.SoftCounts, ak)
-		delete(g.st.FailCounts, ak)
-		delete(g.st.AuthFails, ak)
+		g.clearHealthLocked(ak)
 		prev = nil
 	}
 	h := Health{AccountKey: ak, Source: obs.Source, CredFingerprint: fp12(obs.CredFingerprint), CredentialIssuedAt: obs.CredentialIssuedAt, Code: c.Code, Reason: c.Reason}

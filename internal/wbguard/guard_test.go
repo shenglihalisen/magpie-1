@@ -793,3 +793,79 @@ func TestBreakerHalfOpenAdmitsOneProbe(t *testing.T) {
 		t.Fatalf("failed half-open probe stayed open or blocked healthy account: %+v", got)
 	}
 }
+
+func TestReconcileCredentialLiftsExclusionForNewSignIn(t *testing.T) {
+	g := newGuard(t)
+	revoked := Classification{Outcome: OutcomeCredentialRejected, Code: 12153}
+	old := Observation{CredentialIssuedAt: t0.Add(-time.Hour).UnixMilli(), CredFingerprint: "refresh-old", Source: "chat"}
+	record(g, "a", "p1", "m", revoked, old, t0)
+	cands := []Account{{UID: "a", Realm: "cn", Egress: "p1"}}
+	if ch := g.Select(cands, "m", t0.Add(time.Minute)); ch.Allowed || ch.Reason != "excluded" {
+		t.Fatalf("rejected account admitted: %+v", ch)
+	}
+	// The same credential, or no credential at all, never lifts it.
+	if g.ReconcileCredential("cn", "a", t0.Add(-time.Minute).UnixMilli(), "refresh-old") {
+		t.Fatal("same credential cleared the exclusion")
+	}
+	if g.ReconcileCredential("cn", "a", 0, "") {
+		t.Fatal("empty credential cleared the exclusion")
+	}
+	if ch := g.Select(cands, "m", t0.Add(time.Minute)); ch.Allowed {
+		t.Fatalf("still-revoked account admitted: %+v", ch)
+	}
+	// A credential issued after the failure is a new sign-in: it lifts it
+	// at once, before any request is sent.
+	if !g.ReconcileCredential("cn", "a", t0.Add(time.Minute).UnixMilli(), "refresh-new") {
+		t.Fatal("new sign-in did not clear the exclusion")
+	}
+	if h, ok := g.HealthOf("cn", "a"); ok {
+		t.Fatalf("health left behind: %+v", h)
+	}
+	if ch := g.Select(cands, "m", t0.Add(2*time.Minute)); !ch.Allowed {
+		t.Fatalf("re-signed-in account still refused: %+v", ch)
+	}
+}
+
+func TestReconcileCredentialLiftsExclusionForReplacedFingerprint(t *testing.T) {
+	g := newGuard(t)
+	revoked := Classification{Outcome: OutcomeCredentialRejected, Code: 12153}
+	record(g, "a", "p1", "m", revoked, Observation{CredFingerprint: "refresh-old", Source: "chat"}, t0)
+	if g.ReconcileCredential("cn", "a", 0, "refresh-old") {
+		t.Fatal("same fingerprint cleared the exclusion")
+	}
+	if !g.ReconcileCredential("cn", "a", 0, "refresh-new") {
+		t.Fatal("replaced fingerprint did not clear the exclusion")
+	}
+}
+
+func TestReconcileCredentialLeavesLegacyRecordUntilIssuedAtIsNewer(t *testing.T) {
+	g := newGuard(t)
+	revoked := Classification{Outcome: OutcomeCredentialRejected, Code: 12153}
+	// A record written before the gateway filled fingerprints: a changed
+	// fingerprint proves nothing against it, only a newer issued-at does.
+	record(g, "a", "p1", "m", revoked, Observation{Source: "chat"}, t0)
+	if g.ReconcileCredential("cn", "a", 0, "refresh-any") {
+		t.Fatal("legacy record cleared without a newer issued-at")
+	}
+	if !g.ReconcileCredential("cn", "a", t0.Add(time.Second).UnixMilli(), "refresh-any") {
+		t.Fatal("newer issued-at did not clear the legacy record")
+	}
+}
+
+func TestReconcileCredentialClearsCooldownsAndBreaker(t *testing.T) {
+	g := newGuard(t)
+	record(g, "a", "p1", "m", Classification{Outcome: OutcomeRateLimited, RetryAfter: 30 * time.Second}, Observation{}, t0)
+	record(g, "a", "p1", "m", Classification{Outcome: OutcomeCredentialRejected, Code: 12153}, Observation{CredFingerprint: "refresh-old", CredentialIssuedAt: t0.UnixMilli()}, t0.Add(time.Second))
+	if _, ok := g.CooldownOf("cn", "a", "m", t0.Add(2*time.Second)); !ok {
+		t.Fatal("setup: expected a cooldown")
+	}
+	if !g.ReconcileCredential("cn", "a", t0.Add(2*time.Second).UnixMilli(), "refresh-new") {
+		t.Fatal("new credential did not clear the exclusion")
+	}
+	if _, ok := g.CooldownOf("cn", "a", "m", t0.Add(2*time.Second)); ok {
+		t.Fatal("cooldown survived the new credential")
+	}
+	if failures, trips, open := g.BreakerState("cn", "a"); failures != 0 || trips != 0 || !open.IsZero() {
+		t.Fatalf("breaker survived: failures=%d trips=%d open=%v", failures, trips, open)
+	}
+}
