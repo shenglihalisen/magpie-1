@@ -46,12 +46,34 @@ func (p Provider) IsNVIDIADeepTest() bool {
 	return host == "integrate.api.nvidia.com" || strings.HasSuffix(host, ".integrate.api.nvidia.com")
 }
 
-// nvidiaDeepExpect is one deep test's ground truth: the nonce the model
-// must echo, and the integer answer computed locally from the same prompt.
+// nvidiaDeepExpect is one deep test's ground truth: the nonce and the
+// keyword the model must echo, and the integer answer computed locally
+// from the same prompt.
 type nvidiaDeepExpect struct {
-	nonce string
-	want  int64
+	nonce   string
+	keyword string
+	want    int64
 }
+
+// nvidiaDeepCase is one generated long test: the prompt sent to the
+// model, and the ground truth checked locally: the nonce, the keyword
+// buried in the material, and the integer answer computed from the task
+// data.
+type nvidiaDeepCase struct {
+	Prompt  string
+	Nonce   string
+	Keyword string
+	Want    int64
+}
+
+// nvidiaDeepKeywordPrefix starts the keyword buried in the material:
+// MAGPIE-KW- and 6 uppercase hex digits (plain ASCII, easy to copy).
+const nvidiaDeepKeywordPrefix = "MAGPIE-KW-"
+
+// nvidiaDeepErrorPrefix starts every error of a reply that came back
+// but whose context result was wrong; the summary line repeats the
+// reason after it.
+const nvidiaDeepErrorPrefix = "上下文结果错误："
 
 type nvidiaDeepKey struct{}
 
@@ -148,7 +170,8 @@ func (p Provider) testNVIDIADeepOne(ctx context.Context, model string) Result {
 }
 
 func (p Provider) testNVIDIADeepOn(ctx context.Context, q Provider, model string) Result {
-	prompt, nonce, want := buildNVIDIADeepPrompt()
+	tc := buildNVIDIADeepPrompt()
+	prompt, nonce, keyword, want := tc.Prompt, tc.Nonce, tc.Keyword, tc.Want
 	base := Result{Protocol: Chat, Model: model, Deep: true, PromptChars: utf8.RuneCountInString(prompt)}
 	baseURL := strings.TrimRight(q.Base(Chat), "/")
 	if baseURL == "" {
@@ -167,12 +190,16 @@ func (p Provider) testNVIDIADeepOn(ctx context.Context, q Provider, model string
 	}
 	url := baseURL + "/chat/completions"
 	qctx, body := q.tested(ctx, sent, url, string(payload))
-	qctx = withNVIDIADeepCheck(qctx, nvidiaDeepExpect{nonce: nonce, want: want})
+	qctx = withNVIDIADeepCheck(qctx, nvidiaDeepExpect{nonce: nonce, keyword: keyword, want: want})
 	r := probe(qctx, q, Chat, url, body, model, nvidiaLongTestWait)
 	r.Deep = true
 	r.PromptChars = base.PromptChars
 	if r.Protocol == "" {
 		r.Protocol = Chat
+	}
+	// a final reply gets the result line: right or wrong, with why
+	if r.ContextOK != nil {
+		r.Summary = nvidiaDeepSummary(model, r.Protocol, r.Millis, *r.ContextOK, r.Error)
 	}
 	return r
 }
@@ -227,10 +254,24 @@ func digitSum(n int) int {
 	return s
 }
 
-// buildNVIDIADeepPrompt returns a fresh prompt, its nonce and the integer
-// answer computed locally from the same random data. Every call uses a new
-// nonce and new numbers, so a cached or stale reply cannot match.
-func buildNVIDIADeepPrompt() (prompt, nonce string, want int64) {
+// nvidiaDeepKeyword returns a fresh keyword: MAGPIE-KW- and 6 uppercase
+// hex digits from crypto/rand.
+func nvidiaDeepKeyword() string {
+	var raw [3]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		t := uint64(time.Now().UnixNano())
+		for i := range raw {
+			raw[i] = byte(t >> (uint(i) * 8))
+		}
+	}
+	return nvidiaDeepKeywordPrefix + strings.ToUpper(hex.EncodeToString(raw[:]))
+}
+
+// buildNVIDIADeepPrompt returns a fresh prompt with its ground truth:
+// a new nonce and a new keyword buried in the material, and the integer
+// answer computed locally from the same random data. Every call uses new
+// values, so a cached or stale reply cannot match.
+func buildNVIDIADeepPrompt() nvidiaDeepCase {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		// crypto/rand never fails on supported platforms; fall back to time
@@ -238,12 +279,13 @@ func buildNVIDIADeepPrompt() (prompt, nonce string, want int64) {
 			raw[i] = byte(time.Now().UnixNano() >> (uint(i) % 8 * 8))
 		}
 	}
-	nonce = hex.EncodeToString(raw[:])
+	nonce := hex.EncodeToString(raw[:])
+	keyword := nvidiaDeepKeyword()
 	offset := nvidiaCryptoInt(9000) + 1000
 
 	xs := make([]int, 12)
 	ws := make([]int, 12)
-	want = offset
+	want := offset
 	for i := range xs {
 		xs[i] = int(nvidiaCryptoInt(900)) + 100
 		ws[i] = int(nvidiaCryptoInt(8)) + 2
@@ -252,23 +294,43 @@ func buildNVIDIADeepPrompt() (prompt, nonce string, want int64) {
 		}
 	}
 
-	var material strings.Builder
-	for utf8.RuneCountInString(material.String()) < 2600 {
-		material.WriteString(nvidiaDeepSentences[nvidiaCryptoInt(int64(len(nvidiaDeepSentences)))])
+	// Material lines; the keyword is buried at a line boundary in the
+	// middle stretch of the material (35%–85% of its length), far from
+	// the task data and from both ends, and appears exactly once.
+	var lines []string
+	total := 0
+	for total < 2600 {
+		line := nvidiaDeepSentences[nvidiaCryptoInt(int64(len(nvidiaDeepSentences)))]
 		if nvidiaCryptoInt(3) == 0 {
-			material.WriteString(fmt.Sprintf("（观测编号 %d，记录值 %d）", nvidiaCryptoInt(9000)+1000, nvidiaCryptoInt(900)+100))
+			line += fmt.Sprintf("（观测编号 %d，记录值 %d）", nvidiaCryptoInt(9000)+1000, nvidiaCryptoInt(900)+100)
 		}
-		material.WriteString("\n")
+		lines = append(lines, line)
+		total += utf8.RuneCountInString(line) + 1
 	}
+	lo, hi := total*35/100, total*85/100
+	target := lo + int(nvidiaCryptoInt(int64(hi-lo+1)))
+	at, seen := len(lines)-1, 0
+	for i, line := range lines {
+		seen += utf8.RuneCountInString(line) + 1
+		if seen >= target {
+			at = i
+			break
+		}
+	}
+	if at < 1 {
+		at = 1
+	}
+	keywordLine := fmt.Sprintf("（记录：本段材料的关键词为 %s）", keyword)
+	lines = append(lines[:at], append([]string{keywordLine}, lines[at:]...)...)
+	material := strings.Join(lines, "\n") + "\n"
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "你是严谨的推理助手。请阅读下面的材料，并严格完成数据计算任务。\n\n【材料】\n%s\n【任务数据】\n", material.String())
+	fmt.Fprintf(&b, "你是严谨的推理助手。请阅读下面的材料，并严格完成数据计算任务。\n\n【材料】\n%s\n【任务数据】\n", material)
 	for i := range xs {
 		fmt.Fprintf(&b, "第%d项：数值 %d，权重 %d\n", i+1, xs[i], ws[i])
 	}
-	fmt.Fprintf(&b, "\n【规则】\n1. 只保留“各位数字之和为奇数”的数值（例如 137：1+3+7=11 为奇数，保留；246：2+4+6=12 为偶数，丢弃）。\n2. 对每个保留项计算：权重 × 数值。\n3. 把所有保留项的乘积相加，再加上偏移量 offset = %d。\n4. 将最终整数和本次校验码 nonce 输出为 JSON：{\"nonce\":\"%s\",\"value\":<最终整数>}。\n只输出这个 JSON，不要输出解释、步骤或其他文字。\n", offset, nonce)
-	prompt = b.String()
-	return prompt, nonce, want
+	fmt.Fprintf(&b, "\n【规则】\n1. 只保留“各位数字之和为奇数”的数值（例如 137：1+3+7=11 为奇数，保留；246：2+4+6=12 为偶数，丢弃）。\n2. 对每个保留项计算：权重 × 数值。\n3. 把所有保留项的乘积相加，再加上偏移量 offset = %d。\n4. 将最终整数、本次校验码 nonce 和材料中埋入的关键词输出为 JSON：{\"nonce\":\"%s\",\"keyword\":\"<关键词>\",\"value\":<最终整数>}。\n5. 关键词是材料中唯一一处“关键词为 …”所标注的字符串，格式为 MAGPIE-KW- 加 6 位大写十六进制字母或数字，请原样抄写并区分大小写。\n只输出这个 JSON，不要输出解释、步骤或其他文字。\n", offset, nonce)
+	return nvidiaDeepCase{Prompt: b.String(), Nonce: nonce, Keyword: keyword, Want: want}
 }
 
 // ---------------------------------------------------------------------------
@@ -495,8 +557,11 @@ func jsonInt64(raw json.RawMessage) (int64, bool) {
 }
 
 // nvidiaDeepVerdict validates a 2xx deep-test reply against exp. It is
-// called from probeOnce with the response body still unread.
-func nvidiaDeepVerdict(r io.Reader, stream bool, exp nvidiaDeepExpect) (ok bool, errText, finish string, outChars int) {
+// called from probeOnce with the response body still unread. contextOK
+// is nil when the model gave no final reply (error body, empty content,
+// reasoning only, cut at its limit, maintenance text); once there is a
+// final reply it says whether the context result was right.
+func nvidiaDeepVerdict(r io.Reader, stream bool, exp nvidiaDeepExpect) (ok bool, contextOK *bool, errText, finish string, outChars int) {
 	comp := readNVIDIACompletion(r, stream)
 	finish = comp.finish
 	outChars = utf8.RuneCountInString(comp.content)
@@ -504,36 +569,73 @@ func nvidiaDeepVerdict(r io.Reader, stream bool, exp nvidiaDeepExpect) (ok bool,
 		outChars = utf8.RuneCountInString(comp.reasoning)
 	}
 	if comp.errMsg != "" {
-		return false, comp.errMsg, finish, outChars
+		return false, nil, comp.errMsg, finish, outChars
 	}
 	if strings.TrimSpace(comp.content) == "" {
 		if comp.reasoning != "" || comp.finish == "length" || nvidiaIsMaintenance(comp.raw) {
-			return false, "NVIDIA 维护中：思考过长，仅返回思考过程或输出被截断，未给出最终正文", finish, outChars
+			return false, nil, "NVIDIA 维护中：思考过长，仅返回思考过程或输出被截断，未给出最终正文", finish, outChars
 		}
-		return false, "模型返回空正文", finish, outChars
+		return false, nil, "模型返回空正文", finish, outChars
 	}
 	obj, found := lastJSONObjectWith(comp.content)
 	if !found {
 		if nvidiaIsMaintenance(comp.content) {
-			return false, "NVIDIA 维护中：模型提示思考过长（" + shortText(comp.content, 120) + "）", finish, outChars
+			return false, nil, "NVIDIA 维护中：模型提示思考过长（" + shortText(comp.content, 120) + "）", finish, outChars
 		}
-		return false, "未得到正确推理结果：回复中没有找到要求的 JSON", finish, outChars
+		no := false
+		return false, &no, nvidiaDeepErrorPrefix + "回复中没有找到要求的 JSON", finish, outChars
 	}
+	no := false
+	contextOK = &no
 	var gotNonce string
 	if err := json.Unmarshal(obj["nonce"], &gotNonce); err != nil || gotNonce == "" {
-		return false, "未得到正确推理结果：JSON 中缺少 nonce", finish, outChars
+		return false, contextOK, nvidiaDeepErrorPrefix + "JSON 中缺少 nonce", finish, outChars
 	}
 	if gotNonce != exp.nonce {
-		return false, "未得到正确推理结果：nonce 与本次测试不匹配（可能命中了缓存或返回了旧答案）", finish, outChars
+		return false, contextOK, nvidiaDeepErrorPrefix + "nonce 与本次测试不匹配（可能命中了缓存或返回了旧答案）", finish, outChars
+	}
+	gotKeyword := ""
+	if raw, has := obj["keyword"]; !has || json.Unmarshal(raw, &gotKeyword) != nil || strings.TrimSpace(gotKeyword) == "" {
+		return false, contextOK, nvidiaDeepErrorPrefix + "JSON 中缺少 keyword", finish, outChars
+	}
+	if !strings.EqualFold(strings.TrimSpace(gotKeyword), exp.keyword) {
+		return false, contextOK, nvidiaDeepErrorPrefix + fmt.Sprintf("关键词不匹配（期望 %s，模型返回 %s）", exp.keyword, shortText(gotKeyword, 60)), finish, outChars
 	}
 	got, okInt := jsonInt64(obj["value"])
 	if !okInt {
-		return false, "未得到正确推理结果：JSON 中的 value 不是整数", finish, outChars
+		return false, contextOK, nvidiaDeepErrorPrefix + "JSON 中的 value 不是整数", finish, outChars
 	}
 	if got != exp.want {
-		return false, fmt.Sprintf("未得到正确推理结果：期望 %d，模型返回 %d", exp.want, got), finish, outChars
+		return false, contextOK, nvidiaDeepErrorPrefix + fmt.Sprintf("期望 %d，模型返回 %d", exp.want, got), finish, outChars
 	}
-	return true, "", finish, outChars
+	yes := true
+	return true, &yes, "", finish, outChars
+}
+
+// nvidiaDeepProtocolLabel is the protocol's name as the editor shows it
+// (app.js PROTOS): the long test asks Chat Completions, shown as OpenAI.
+func nvidiaDeepProtocolLabel(p Protocol) string {
+	if p == Chat || p == "" {
+		return "OpenAI"
+	}
+	return string(p)
+}
+
+// nvidiaDeepSummary is the result line of a long test that got a final
+// reply (contextOK != nil):
+//
+//	magpie：<model>模型通过<协议>协议在<秒>秒内回复，上下文结果正确
+//	magpie：<model>模型通过<协议>协议在<秒>秒内回复，上下文结果错误（<原因>）
+func nvidiaDeepSummary(model string, proto Protocol, ms int64, contextOK bool, errText string) string {
+	head := fmt.Sprintf("magpie：%s模型通过%s协议在%.1f秒内回复，", model, nvidiaDeepProtocolLabel(proto), float64(ms)/1000)
+	if contextOK {
+		return head + "上下文结果正确"
+	}
+	reason := strings.TrimPrefix(errText, nvidiaDeepErrorPrefix)
+	if reason == "" {
+		reason = "未得到正确推理结果"
+	}
+	return head + "上下文结果错误（" + reason + "）"
 }
 
 // nvidiaNormalTestHint inspects a short NVIDIA test's 2xx body: when the
