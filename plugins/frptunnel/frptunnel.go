@@ -33,6 +33,7 @@ type Settings struct {
 	QuietStart    string `json:"quietStart" title:"Quiet hours start (HH:MM)" description:"No webhook during this window; blank = no quiet hours"`
 	QuietEnd      string `json:"quietEnd" title:"Quiet hours end (HH:MM)" description:"No webhook during this window; blank = no quiet hours"`
 	BackupServer  string `json:"backupServer" title:"Backup frps server (host:port)" description:"Optional: after 3 failed public probes, switch the active config to this server automatically; blank turns failover off"`
+	MaxRPS        int    `json:"maxRPS" title:"Global request rate limit (requests/second)" description:"Cap authenticated tunnel requests across all keys; 0 turns it off" min:"0" max:"100000"`
 }
 
 func init() {
@@ -66,7 +67,7 @@ func Apply(c *pluginrt.Ctx) error {
 	s := Default()
 	s.SetSettings(SettingsFromCtx(c.Config))
 	c.MountHTTP("/api/frptunnel/", frptunnelHTTP())
-	c.OnDispose(func() { s.Stop() })
+	c.OnDispose(func() { s.Stop(); FlushKeys() })
 	defaultStats.LoadPersisted()
 	startWatchLoop()
 	return s.Apply()
@@ -111,6 +112,9 @@ func SettingsFromCtx(cfg map[string]any) Settings {
 	s.QuietStart = readStr("quietStart")
 	s.QuietEnd = readStr("quietEnd")
 	s.BackupServer = readStr("backupServer")
+	if _, ok := cfg["maxRPS"]; ok {
+		s.MaxRPS = readInt("maxRPS")
+	}
 	return s
 }
 

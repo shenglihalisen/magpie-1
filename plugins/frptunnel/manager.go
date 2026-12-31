@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -41,21 +42,53 @@ var defaultService = &Service{gate: newGateState()}
 // Default is the one service a magpie process runs.
 func Default() *Service { return defaultService }
 
-func (s *Service) SetSettings(x Settings) { s.mu.Lock(); s.settings = x; s.mu.Unlock() }
+func (s *Service) SetSettings(x Settings) {
+	s.mu.Lock()
+	s.settings = x
+	if s.gate != nil {
+		s.gate.maxRPS.Store(int32(x.MaxRPS))
+	}
+	s.mu.Unlock()
+}
 
 func (s *Service) settingsSnapshot() Settings { s.mu.Lock(); defer s.mu.Unlock(); return s.settings }
 
-// Apply is what pluginrt.Ctx.Apply calls: start if a config is enabled.
+// Apply is what pluginrt.Ctx.Apply calls: start if a config is enabled and
+// the AutoStart setting is on.
 func (s *Service) Apply() error {
 	st, err := ReadState()
 	if err != nil {
 		return err
 	}
-	if st.Enabled && st.Current != "" {
+	if s.shouldAutoStart(st) {
 		_ = s.Start()
 		s.startChecker()
 	}
 	return nil
+}
+
+// shouldAutoStart reports whether Apply should bring the tunnel up: the
+// settings' AutoStart switch, a persisted enabled state and a config.
+func (s *Service) shouldAutoStart(st State) bool {
+	return s.settingsSnapshot().AutoStart && st.Enabled && st.Current != ""
+}
+
+// ownedPorts returns the ports this service is currently listening on (empty
+// when stopped). Used to tell "our own listener holds this port" apart from
+// "another program holds it".
+func (s *Service) ownedPorts() map[int]bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.running {
+		return nil
+	}
+	out := make(map[int]bool, len(s.listeners))
+	for _, ln := range s.listeners {
+		if a, ok := ln.Addr().(*net.TCPAddr); ok {
+			out[a.Port] = true
+		}
+	}
+	return out
 }
 
 // startChecker starts the periodic self-check (CheckEverySec; 0 is off).
@@ -235,6 +268,12 @@ func (s *Service) startFRPCLocked(text string) error {
 	}
 	logp := filepath.Join(DataDir(), "logs", "frpc.log")
 	_ = os.MkdirAll(filepath.Dir(logp), 0o700)
+	// Bound the log: keep one previous generation so frpc cannot grow it
+	// without limit across restarts.
+	if fi, e := os.Stat(logp); e == nil && fi.Size() > maxFRPCLogSize {
+		_ = os.Remove(logp + ".1")
+		_ = os.Rename(logp, logp+".1")
+	}
 	f, err := os.OpenFile(logp, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
@@ -271,20 +310,40 @@ func (s *Service) startFRPCLocked(text string) error {
 	return nil
 }
 
+const maxFRPCLogSize = 8 << 20
+
+// readLogFrom reads the bytes appended to path after off (at most 1 MiB).
+func readLogFrom(path string, off int64) []byte {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil
+	}
+	if fi.Size() < off {
+		off = 0
+	}
+	if _, err := f.Seek(off, io.SeekStart); err != nil {
+		return nil
+	}
+	b, _ := io.ReadAll(io.LimitReader(f, 1<<20))
+	return b
+}
+
 // waitFRPCSuccess waits until the log after off has a success line.
 func waitFRPCSuccess(path string, off int64, wait time.Duration) error {
 	deadline := time.Now().Add(wait)
 	for {
-		b, _ := os.ReadFile(path)
-		if int64(len(b)) < off {
-			off = 0
-		}
-		s := strings.ToLower(string(b[off:]))
+		chunk := string(readLogFrom(path, off))
+		s := strings.ToLower(chunk)
 		if strings.Contains(s, "login to server success") || strings.Contains(s, "start proxy success") {
 			return nil
 		}
 		if strings.Contains(s, "login to server failed") || strings.Contains(s, "login failed") || strings.Contains(s, "token") && strings.Contains(s, "invalid") {
-			return fmt.Errorf("frpc login failed: %s", lastLogLine(string(b[off:])))
+			return fmt.Errorf("frpc login failed: %s", lastLogLine(chunk))
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("frpc did not log login to server success within %s", wait)
@@ -375,12 +434,19 @@ func ApplyConfig(text string) (ApplyResult, error) {
 	}
 	id, err := SaveConfig(text)
 	if err != nil {
+		if old != "" {
+			_ = s.Start() // the old service was stopped above: bring it back
+		}
 		return ApplyResult{}, err
 	}
 	st.Previous = old
 	st.Current = id
 	st.Enabled = true
 	if err := WriteState(st); err != nil {
+		// State on disk still names the old config; Start reads it back.
+		if old != "" {
+			_ = s.Start()
+		}
 		return ApplyResult{}, err
 	}
 	if err := s.Start(); err != nil {

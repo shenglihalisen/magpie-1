@@ -18,3 +18,10 @@ magpie 的「FRP 隧道」内置插件（`pluginrt`）：
 页头的「隧道已开启 / 隧道已关闭」开关就是总开关，走 `POST /api/frptunnel/enabled`（body `{"enabled":true|false}`）。
 它写 `state.json` 的 `enabled`：关掉后立即停 frpc 和专用网关，并保持关闭——重启 magpie、保存设置、watch 探测和备用节点 failover 都不会把它偷偷打开；
 再打开时按当前 config 重新 Start。`/start` 与 `/stop` 也走同一个持久开关。
+
+## 相关设置（Plugins › Built-in › FRP tunnel）
+
+- `autoStart`：magpie 启动时是否按 `state.enabled` 拉起隧道（默认开；关闭后仍在运行中不受影响）。
+- `maxRPS`：已认证请求的全局速率上限（令牌桶，突发 `max(2×rps, 10)`，超限 429 `rate_limit_exceeded`）；0 为关闭（默认）。
+- `checkEverySec` / `backupServer` / `webhookURL` / `alert5xx` / `alertQuotaPct` / `quietStart` / `quietEnd`：自检、备用 frps 自动切换与告警。
+- 密钥与用量：`keys.json` 带内存缓存（按 mtime+size 校验），请求路径只读内存；用量计数每秒合并落盘一次，增删改密钥或插件卸载时立即落盘。

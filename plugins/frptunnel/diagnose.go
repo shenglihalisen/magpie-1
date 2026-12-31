@@ -89,9 +89,14 @@ func RunSelfCheck() CheckResult {
 	if len(ports) == 0 {
 		add("no_proxies", "error", "配置里没有 proxy 的 localPort", "检查 [[proxies]] 段")
 	}
+	s := Default()
+	s.mu.Lock()
+	running, lastErr := s.running, s.lastErr
+	s.mu.Unlock()
+	own := s.ownedPorts()
 	for _, p := range ports {
-		if dialOK(p) {
-			continue // our own listener is on it
+		if own[p] {
+			continue // our own listener holds it
 		}
 		if err := CheckListenPort(p); err != nil {
 			if p == 3425 {
@@ -102,10 +107,6 @@ func RunSelfCheck() CheckResult {
 		}
 	}
 
-	s := Default()
-	s.mu.Lock()
-	running, lastErr := s.running, s.lastErr
-	s.mu.Unlock()
 	if st.Enabled && !running {
 		msg := "frpc 没有在运行"
 		if lastErr != "" {

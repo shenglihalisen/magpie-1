@@ -13,6 +13,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yetone/magpie/internal/access"
@@ -41,12 +42,18 @@ type gateState struct {
 	// invalid-auth token bucket: bursts of 120, refilled 20/s
 	badTokens float64
 	badLast   time.Time
+	// optional global rate limit for authenticated calls (requests/s); 0 = off
+	maxRPS atomic.Int32
+	// auth token bucket: refilled at maxRPS/s, burst max(2*maxRPS, 10)
+	authTokens float64
+	authLast   time.Time
 }
 
 const (
 	globalMaxFlight    = 64
 	badBurst           = 120.0
 	badPerSec          = 20.0
+	authBurstMin       = 10.0
 	globalBodyBudget   = 128 << 20
 	gateRequestTimeout = 30 * time.Minute
 )
@@ -178,6 +185,36 @@ func (g *gateState) allowInvalid() bool {
 		return false
 	}
 	g.badTokens--
+	return true
+}
+
+// allowAuth is the optional global rate limit for authenticated calls.
+// rps <= 0 turns it off. The bucket refills at rps/s with burst
+// max(2*rps, 10) so a short client burst still passes.
+func (g *gateState) allowAuth(rps int) bool {
+	if rps <= 0 {
+		return true
+	}
+	burst := float64(rps * 2)
+	if burst < authBurstMin {
+		burst = authBurstMin
+	}
+	now := time.Now()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.authLast.IsZero() {
+		g.authLast = now
+		g.authTokens = burst
+	}
+	g.authTokens += now.Sub(g.authLast).Seconds() * float64(rps)
+	if g.authTokens > burst {
+		g.authTokens = burst
+	}
+	g.authLast = now
+	if g.authTokens < 1 {
+		return false
+	}
+	g.authTokens--
 	return true
 }
 
@@ -347,6 +384,12 @@ func serveGate(w http.ResponseWriter, r *http.Request, next http.Handler, st *ga
 	}
 	rec.KeyID, rec.KeyName = key.ID, key.Name
 
+	// Optional global authenticated rate limit (Settings.maxRPS; 0 = off).
+	if !st.allowAuth(int(st.maxRPS.Load())) {
+		bad(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "too many requests; slow down")
+		return
+	}
+
 	// Model whitelist: read the JSON body's model field.
 	var body []byte
 	requestedModel := ""
@@ -355,16 +398,38 @@ func serveGate(w http.ResponseWriter, r *http.Request, next http.Handler, st *ga
 			bad(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "the request body is too large")
 			return
 		}
+		// Reserve the body budget before reading: a known Content-Length is
+		// reserved up front so concurrent big bodies cannot all be read into
+		// memory before the budget is checked. A chunked body is reserved
+		// after the limited read. Either way release exactly what was held.
+		reserved := 0
+		defer func() {
+			if reserved > 0 {
+				st.releaseBody(reserved)
+			}
+		}()
+		if r.ContentLength > 0 {
+			if !st.reserveBody(int(r.ContentLength)) {
+				bad(w, http.StatusTooManyRequests, "rate_limit_error", "body_budget_exhausted", "too much request body in flight; retry shortly")
+				return
+			}
+			reserved = int(r.ContentLength)
+		}
 		if r.Body != nil {
 			body = readLimited(w, r, maxBody)
 			if body == nil {
 				return
 			}
-			if !st.reserveBody(len(body)) {
-				bad(w, http.StatusTooManyRequests, "rate_limit_error", "body_budget_exhausted", "too much request body in flight; retry shortly")
-				return
+			if reserved == 0 {
+				if !st.reserveBody(len(body)) {
+					bad(w, http.StatusTooManyRequests, "rate_limit_error", "body_budget_exhausted", "too much request body in flight; retry shortly")
+					return
+				}
+				reserved = len(body)
+			} else if len(body) < reserved {
+				st.releaseBody(reserved - len(body))
+				reserved = len(body)
 			}
-			defer st.releaseBody(len(body))
 		}
 		model, ok := bodyModel(body)
 		if !ok {

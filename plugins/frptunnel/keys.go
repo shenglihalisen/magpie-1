@@ -50,6 +50,33 @@ type keysFile struct {
 
 var keysMu sync.Mutex
 
+// keysCached is the in-memory copy of keys.json. The file is checked by
+// mtime+size on every read, so external edits are still picked up, while
+// the request path no longer parses the file on every call.
+type keysCacheEntry struct {
+	path  string
+	mtime time.Time
+	size  int64
+	keys  []Key
+}
+
+var (
+	keysCached    *keysCacheEntry
+	keysDirty     bool
+	keysFlushOnce sync.Once
+)
+
+func cloneKeys(ks []Key) []Key {
+	out := make([]Key, len(ks))
+	for i, k := range ks {
+		out[i] = k
+		if k.Models != nil {
+			out[i].Models = append([]string(nil), k.Models...)
+		}
+	}
+	return out
+}
+
 func LoadKeys() ([]Key, error) {
 	keysMu.Lock()
 	defer keysMu.Unlock()
@@ -57,10 +84,19 @@ func LoadKeys() ([]Key, error) {
 }
 
 func loadKeysLocked() ([]Key, error) {
-	b, err := os.ReadFile(KeysPath())
+	p := KeysPath()
+	fi, err := os.Stat(p)
 	if os.IsNotExist(err) {
+		keysCached = &keysCacheEntry{path: p}
 		return []Key{}, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	if c := keysCached; c != nil && c.path == p && c.mtime.Equal(fi.ModTime()) && c.size == fi.Size() {
+		return cloneKeys(c.keys), nil
+	}
+	b, err := os.ReadFile(p)
 	if err != nil {
 		return nil, err
 	}
@@ -68,7 +104,8 @@ func loadKeysLocked() ([]Key, error) {
 	if err := json.Unmarshal(b, &f); err != nil {
 		return nil, err
 	}
-	return f.Keys, nil
+	keysCached = &keysCacheEntry{path: p, mtime: fi.ModTime(), size: fi.Size(), keys: cloneKeys(f.Keys)}
+	return cloneKeys(f.Keys), nil
 }
 
 func saveKeys(keys []Key) error {
@@ -76,7 +113,54 @@ func saveKeys(keys []Key) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(KeysPath(), b, 0o600)
+	p := KeysPath()
+	if err := writeFileAtomic(p, b, 0o600); err != nil {
+		return err
+	}
+	keysDirty = false
+	if fi, err := os.Stat(p); err == nil {
+		keysCached = &keysCacheEntry{path: p, mtime: fi.ModTime(), size: fi.Size(), keys: cloneKeys(keys)}
+	} else {
+		keysCached = nil
+	}
+	return nil
+}
+
+// FlushKeys writes pending usage counters (RecordUsage coalesces them for
+// up to one second) to keys.json.
+func FlushKeys() {
+	keysMu.Lock()
+	defer keysMu.Unlock()
+	if !keysDirty || keysCached == nil || keysCached.path != KeysPath() {
+		return
+	}
+	_ = saveKeys(cloneKeys(keysCached.keys))
+}
+
+func startKeysFlusherLocked() {
+	keysFlushOnce.Do(func() {
+		go func() {
+			t := time.NewTicker(time.Second)
+			defer t.Stop()
+			for range t.C {
+				FlushKeys()
+			}
+		}()
+	})
+}
+
+// ValidateLimit checks a quota block: window day|month|total (blank means
+// day) and no negative numbers.
+func ValidateLimit(l KeyLimit) error {
+	switch l.Window {
+	case "", "day", "month", "total":
+	default:
+		return fmt.Errorf("limit.window must be day, month or total")
+	}
+	if l.MaxRequests < 0 || l.MaxTokens < 0 || l.MaxCostUSD < 0 {
+		return fmt.Errorf("limit values must be >= 0")
+	}
+	return nil
 }
 
 func newSecret() (string, error) {
@@ -122,8 +206,8 @@ func AddKey(name string, models []string, limit KeyLimit, maxConcurrency int) (K
 	if limit.Window == "" {
 		limit.Window = "day"
 	}
-	if limit.Window != "day" && limit.Window != "month" && limit.Window != "total" {
-		return Key{}, "", fmt.Errorf("limit.window must be day, month or total")
+	if err := ValidateLimit(limit); err != nil {
+		return Key{}, "", err
 	}
 	if maxConcurrency < 0 {
 		return Key{}, "", fmt.Errorf("maxConcurrency must be >= 0")
@@ -223,13 +307,38 @@ func normalizeUsed(k *Key) {
 }
 
 // RecordUsage adds a finished request's tokens/cost to a key's used row.
+// The in-memory copy is updated at once (so quota checks see it) and
+// written to keys.json at most once a second; FlushKeys and every key
+// mutation write it immediately.
 func RecordUsage(id string, tokens int, cost float64) {
-	_ = UpdateKey(id, func(k *Key) {
-		normalizeUsed(k)
-		k.Used.Requests++
-		k.Used.Tokens += tokens
-		k.Used.CostUSD += cost
-	})
+	keysMu.Lock()
+	defer keysMu.Unlock()
+	keys, err := loadKeysLocked()
+	if err != nil {
+		return
+	}
+	found := false
+	for i := range keys {
+		if keys[i].ID == id {
+			normalizeUsed(&keys[i])
+			keys[i].Used.Requests++
+			keys[i].Used.Tokens += tokens
+			keys[i].Used.CostUSD += cost
+			found = true
+			break
+		}
+	}
+	if !found {
+		return
+	}
+	p := KeysPath()
+	mt, sz := time.Time{}, int64(0)
+	if keysCached != nil {
+		mt, sz = keysCached.mtime, keysCached.size
+	}
+	keysCached = &keysCacheEntry{path: p, mtime: mt, size: sz, keys: keys}
+	keysDirty = true
+	startKeysFlusherLocked()
 }
 
 // ModelAllowed reports whether a key's models list lets a model id in.

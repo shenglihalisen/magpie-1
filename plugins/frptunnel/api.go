@@ -194,19 +194,40 @@ func servePluginHTTP(w http.ResponseWriter, r *http.Request) {
 				Limit          *KeyLimit `json:"limit"`
 				MaxConcurrency *int      `json:"maxConcurrency"`
 			}
-			_ = json.NewDecoder(r.Body).Decode(&in)
+			if !decode(r, &in) {
+				writeJSONStatus(w, 400, map[string]any{"ok": false, "message": "bad json"})
+				return
+			}
+			if in.Name != nil && strings.TrimSpace(*in.Name) == "" {
+				writeJSONStatus(w, 200, map[string]any{"ok": false, "message": "name must not be empty"})
+				return
+			}
+			if in.Limit != nil {
+				if err := ValidateLimit(*in.Limit); err != nil {
+					writeJSONStatus(w, 200, map[string]any{"ok": false, "message": err.Error()})
+					return
+				}
+			}
+			if in.MaxConcurrency != nil && *in.MaxConcurrency < 0 {
+				writeJSONStatus(w, 200, map[string]any{"ok": false, "message": "maxConcurrency must be >= 0"})
+				return
+			}
 			if err := UpdateKey(id, func(k *Key) {
 				if in.Name != nil {
-					k.Name = *in.Name
+					k.Name = strings.TrimSpace(*in.Name)
 				}
 				if in.Enabled != nil {
 					k.Enabled = *in.Enabled
 				}
 				if in.Models != nil {
-					k.Models = *in.Models
+					k.Models = append([]string{}, (*in.Models)...)
 				}
 				if in.Limit != nil {
-					k.Limit = *in.Limit
+					l := *in.Limit
+					if l.Window == "" {
+						l.Window = "day"
+					}
+					k.Limit = l
 				}
 				if in.MaxConcurrency != nil {
 					k.MaxConcurrency = *in.MaxConcurrency
@@ -277,7 +298,13 @@ func preview(text string) map[string]any {
 	if len(ports) == 0 {
 		errors = append(errors, "配置里没有可用的 localPort")
 	}
+	// Ports this service itself is listening on are free for re-apply:
+	// apply stops the old service before rebinding them.
+	own := Default().ownedPorts()
 	for _, p := range ports {
+		if own[p] {
+			continue
+		}
 		if e := CheckListenPort(p); e != nil {
 			errors = append(errors, e.Error())
 		}
