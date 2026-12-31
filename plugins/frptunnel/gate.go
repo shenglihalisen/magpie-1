@@ -7,7 +7,6 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"path"
@@ -396,6 +395,12 @@ func serveGate(w http.ResponseWriter, r *http.Request, next http.Handler, st *ga
 		return
 	}
 
+	// Provider-prefixed catalog models are exposed by their bare model name
+	// (provider-free) to tunnel clients; the key's patterns are expanded to
+	// the real catalog ids the main gateway's identity takes.
+	table := aliasTableNow()
+	identityModels := tunnelIdentityModels(key.Models, table)
+
 	// Optional global authenticated rate limit (Settings.maxRPS; 0 = off).
 	if !st.allowAuth(int(st.maxRPS.Load())) {
 		bad(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded", "too many requests; slow down")
@@ -450,9 +455,29 @@ func serveGate(w http.ResponseWriter, r *http.Request, next http.Handler, st *ga
 		}
 		rec.Model = model
 		requestedModel = model
-		if !ModelAllowed(key.Models, model) {
-			bad(w, http.StatusForbidden, "permission_error", "model_not_allowed", fmt.Sprintf("this API key may not use model %q", model))
+		realModel, resolved := table.resolve(model)
+		if !resolved || (!ModelAllowed(key.Models, model) && !ModelAllowed(key.Models, realModel)) {
+			bad(w, http.StatusForbidden, "permission_error", "model_not_allowed", "this API key may not use this model")
 			return
+		}
+		if realModel != model {
+			// forward the real catalog id; the response is rewritten back
+			// to the alias the client asked for.
+			if nb, ok := replaceBodyModel(body, realModel); ok {
+				body = nb
+			}
+		}
+	}
+	if r.Method == http.MethodGet {
+		// /v1/models/<alias>, /v1beta/models/<alias>[:action]: forward the
+		// real id; a raw provider-prefixed id is refused.
+		np, ok := resolveModelPath(r.URL.Path, table)
+		if !ok {
+			bad(w, http.StatusForbidden, "permission_error", "model_not_allowed", "this model is not available on the tunnel")
+			return
+		}
+		if np != r.URL.Path {
+			r.URL.Path = np
 		}
 	}
 
@@ -473,7 +498,7 @@ func serveGate(w http.ResponseWriter, r *http.Request, next http.Handler, st *ga
 	defer cancel()
 	r = r.WithContext(ctx)
 
-	who := access.Identity{KeyID: "frp:" + key.ID, KeyName: key.Name, Models: key.Models}
+	who := access.Identity{KeyID: "frp:" + key.ID, KeyName: key.Name, Models: identityModels}
 	if r.Method != http.MethodPost && body == nil {
 		// restore nothing: GET had no body
 	}
@@ -483,7 +508,7 @@ func serveGate(w http.ResponseWriter, r *http.Request, next http.Handler, st *ga
 		r.ContentLength = int64(len(body))
 	}
 
-	san := newResponseSanitizer(w, r.URL.Path, requestedModel)
+	san := newResponseSanitizerAlias(w, r.URL.Path, requestedModel, table)
 	cw := &captureWriter{ResponseWriter: san, status: 200}
 	next.ServeHTTP(cw, r)
 	san.finish()

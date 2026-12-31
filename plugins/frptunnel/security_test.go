@@ -86,7 +86,7 @@ func TestGateRejectsUnauthenticatedAndBadKeys(t *testing.T) {
 		{"probe header guess", map[string]string{"X-Magpie-Frptunnel-Probe": "guess"}, 401, "tunnel_key_required"},
 		{"random key", map[string]string{"Authorization": "Bearer sk-frp-deadbeefdeadbeef"}, 401, "invalid_api_key"},
 		{"real-looking short", map[string]string{"Authorization": "Bearer sk-frp-"}, 401, "invalid_api_key"},
-		{"wrong scheme basic with valid secret", map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte(":" + goodSecret))}, 401, "invalid_api_key"},
+		{"wrong scheme basic with valid secret", map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte(":"+goodSecret))}, 401, "invalid_api_key"},
 		{"truncated valid secret", map[string]string{"Authorization": "Bearer " + goodSecret[:len(goodSecret)-1]}, 401, "invalid_api_key"},
 		{"disabled key", map[string]string{"Authorization": "Bearer " + disabledSecret}, 401, "invalid_api_key"},
 		{"expired key", map[string]string{"Authorization": "Bearer " + expiredSecret}, 401, "invalid_api_key"},
@@ -443,9 +443,9 @@ func TestProxyProtocolDoesNotBypassGate(t *testing.T) {
 	h := newGatewayHandler(newGateState(), 1<<20)
 	// Spoofed forwarding headers do not substitute for the key.
 	spoof := map[string]string{
-		"X-Forwarded-For": "127.0.0.1",
-		"X-Real-IP":       "127.0.0.1",
-		"Forwarded":       "for=127.0.0.1",
+		"X-Forwarded-For":  "127.0.0.1",
+		"X-Real-IP":        "127.0.0.1",
+		"Forwarded":        "for=127.0.0.1",
 		"Cf-Connecting-IP": "127.0.0.1",
 	}
 	if w := doGate(h, "GET", "/v1/models", "", spoof); w.Code != 401 || errCodeOf(t, w) != "tunnel_key_required" {
