@@ -307,7 +307,10 @@ func serveGate(w http.ResponseWriter, r *http.Request, next http.Handler, st *ga
 	rec := CallStat{Time: t0, Method: r.Method, Path: r.URL.Path}
 	rec.Agent = requestAgent(r)
 	rec.ClientIP = requestClientIP(r)
-	selfcheck := r.Header.Get(selfCheckHeader) == "1"
+	// The self-check probe is exempt from the stats ring, but only with
+	// the in-process probe token: a client that sends the header alone
+	// must still be recorded like any other authenticated call.
+	selfcheck := r.Header.Get(selfCheckHeader) == "1" && st.isPublicProbe(r)
 	defer func() {
 		rec.Status = rw.status
 		rec.LatencyMS = int(time.Since(t0).Milliseconds())
@@ -383,6 +386,15 @@ func serveGate(w http.ResponseWriter, r *http.Request, next http.Handler, st *ga
 		return
 	}
 	rec.KeyID, rec.KeyName = key.ID, key.Name
+
+	// A key that allows no model may not use the tunnel at all. Without
+	// this, the empty model list would be handed to the main gateway as an
+	// Identity with no model hold (Models empty means "every model" there),
+	// so its GET routes would see the owner's full catalog / limit.
+	if len(key.Models) == 0 {
+		bad(w, http.StatusForbidden, "permission_error", "model_not_allowed", "this API key allows no models")
+		return
+	}
 
 	// Optional global authenticated rate limit (Settings.maxRPS; 0 = off).
 	if !st.allowAuth(int(st.maxRPS.Load())) {
