@@ -6257,6 +6257,8 @@ Lody takes only HTTP on a loopback address (127.0.0.1, localhost or ::1), and on
 
 On macOS and Windows, Lody's bundle and installer claim `lody://` themselves, and magpie opens the link. On Linux, Lody's AppImage makes itself the default only for its own channel's scheme and leaves `lody://` to the desktop database, which nothing builds without update-desktop-database, so xdg-open and browsers turn the link away (“failed to open uri”). So on Linux magpie runs Lody with the link, as its desktop entry (`ai.lody.desktop`, or the Nightly or OSS one) says; a Lody already running takes the link and the second one quits. With no entry of Lody's, it hands the link to the system.
 
+On a server that has only the `lody` command and no desktop app, Add magpie runs Lody's own command, `lody agent-config import-magpie`, which adds magpie to that machine without a dialog. Lody has to be running there (`lody start`); if its command refuses, magpie shows the reason and the command, so you can run it yourself.
+
 ## Usage and keys
 
 The key in the link is Lody's own, so its requests are counted as Lody's in magpie's usage, apart from other agents.
@@ -10827,6 +10829,8 @@ Every tool an agent is given goes out, with its whole parameter schema, on every
 
 An agent that searches its MCP tools itself is given every tool, and its own search keeps them out of each request: Claude Code, Claude Desktop, Codex, Pi, Droid, omp and OpenCode 2. So is an agent given 10 tools or fewer, and an app at the Other apps address, since magpie can’t tell which app that is. An app there that doesn’t search its tools itself can ask for them on demand: add `?tools=on-demand` to the address, as in `http://127.0.0.1:3425/mcp/magpie/hub?tools=on-demand`.
 
+To have one tool always given to the model without a search first, press the pin on its line in the server’s list of tools, or run `magpie library mcp pin <server> <tool,tool…>` (`none` takes the pins away). It works for agents that use `find_tools`, for Claude Code, Antigravity and Pi. Codex, Droid, omp and OpenCode 2 go by their own search alone, so a pin changes nothing there.
+
 To give every agent every tool instead, turn off Tools on demand under MCP router in Library → MCP, then restart your agents.
 
 ## Other apps
@@ -11719,7 +11723,7 @@ OpenCode ignores the `magpie` object, so these are safe to add to an OpenCode pl
 | --- | --- |
 | `magpie.icon` | The plugin’s picture, on its card in Discover (read from npm, or from the repository for one on GitHub) and its row in Installed, and the picture of each of its providers that doesn’t give its own: an `https://` URL or a `data:image/…` URI, at most 1 MB. SVG, PNG and the like. |
 | `magpie.name` | The plugin’s name on its row in Installed, and on its sidebar tab when its page gives no title, for a plugin the community’s list doesn’t name (the list’s name wins). The package’s npm name has to be ASCII, so a name like 华为云 HUAWEI goes here. One line, at most 80 bytes; anything else is ignored. It is never shown as reviewed, and never used to find a plugin by name. A repository tagged `magpie-plugin` shows it on its card under Discover → Unofficial, on GitHub too, in place of the repository’s name. |
-| `magpie.summary` | Its card’s line under Discover → Unofficial, on GitHub, by language: `{ "en": "…", "zh": "…" }`, in the window’s language (zh-TW reads `zh`), else English, else GitHub’s description. One line of at most 300 bytes a language; anything else is ignored. A card showing a name or summary of the package’s own says “Its own words”: nobody reviewed them. |
+| `magpie.summary` | Its card’s line under Discover → Unofficial, on GitHub, by language: `{ "en": "…", "zh": "…" }`, in the window’s language (zh-TW reads `zh`), else English, else GitHub’s description. One line of at most 300 bytes a language; anything else is ignored. When a card shows the package’s own name or summary, the tip of its “Unreviewed” says so. |
 | `magpie.maxConcurrency` | How many requests each account takes at once, a whole number from 1 to 1000. A limit the user sets on the provider wins over it. |
 | `magpie.providers.<id>.localFolder` | `true` for a provider that works in a folder on the computer magpie runs on, as one that runs the vendor’s CLI there does. It then only answers agents that connect to magpie directly on that computer. A request that came from another computer or through a proxy goes to the group’s other members; with no other member it gets an error that says why. Leave it out when the provider works with what the request says alone. |
 | `magpie.privacyModels` | A local masking model, picked in Settings › Privacy & Security beside AstrLink Guard and Privacy Filter: `{ "command": "bin/detect", "args": ["--quiet"] }`. `command` is a program on the PATH, an absolute path, or a file in the package (a path with a slash). It speaks pf-serve’s protocol on stdin and stdout, and is started with `args` and then the picked model’s path, from the plugin’s folder. The user lists the models in the plugin’s options: `{ "models": [{ "id": "v1", "name": "My detector", "path": "/abs/model", "revision": "r2", "minScore": 0.8 }] }` (an id of a–z, 0–9, `-` and `_`; an absolute path; `revision` and `minScore` optional, `minScore` from 0.5 to under 1). A new name or minScore applies at once; a new path, revision, launcher or version, or the model’s files changing, stops the program and starts again with nothing remembered of what the old one found. A plugin that is only this starts no host. |
@@ -12067,7 +12071,7 @@ throw Object.assign(new Error("Acme refused the sign-in; sign in again"), { sign
     display: "370 / 1000 credits",
     amount: 370, limit: 1000, unit: "credits", // its own count, when it counts amounts
     model: "opus",              // counts only models whose ids hold this word
-    models: [], notModels: [],  // or exactly these ids, or all but these
+    models: [], notModels: [],  // or exactly these ids, or all but these; with none of the three, a window counts every model but those marked free
     family: "Gemini", pool: "Gemini", // a model's family, and the group sharing its allowance: the card shows a pool's own windows (no model, no family) in place of its models'
     aside: false,               // true: using it up doesn't stop the account
     runsOutAt: "2026-10-05T00:00:00Z", runsOut: 120, // when the soonest credits left are lost, and how many

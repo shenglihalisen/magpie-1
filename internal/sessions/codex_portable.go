@@ -25,6 +25,7 @@ import (
 	"github.com/yetone/magpie/internal/codexsummary"
 	"github.com/yetone/magpie/internal/dirent"
 	"github.com/yetone/magpie/internal/filelock"
+	"github.com/yetone/magpie/internal/jsonread"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/steady"
@@ -200,7 +201,9 @@ func portCodexRollouts(ctx context.Context, home string, left bool) (CodexPort, 
 			if err != nil || d.IsDir() || codexThreadOf(d.Name()) == "" {
 				return nil
 			}
-			if fi, err := d.Info(); err == nil && fi.Mode().IsRegular() && !fi.ModTime().Before(since) {
+			// os.Lstat, not d.Info(): on Windows that is the folder's entry, a
+			// session held open told as it was when opened (#12048).
+			if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() && !fi.ModTime().Before(since) {
 				add(p)
 			}
 			return nil
@@ -281,7 +284,7 @@ var codexRolloutName = lazyre.New(`^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-
 // whole history, ~16k files, and each file was a listing entry, an lstat
 // and its answer, and a regexp match: ~14 MB a pass. Nothing is made for an
 // old file now, and the name is matched only for a changed one. It is false
-// where a folder can't be listed so (no bulk listing, Windows, an error);
+// where a folder can't be listed so (no bulk listing, an error);
 // what add was given by then is given again by the caller's walk, which
 // add takes once.
 func rolloutsChangedSince(root string, since time.Time, add func(string)) bool {
@@ -879,7 +882,7 @@ const retiredItem = "magpie_compaction"
 // its bytes, as magpie's own readers read a line's head by them.
 func retireReasoning(line []byte) ([]byte, bool) {
 	body := bytes.TrimRight(line, "\r\n")
-	if !gjson.ValidBytes(body) {
+	if !jsonread.ValidBytes(body) {
 		return line, false
 	}
 	var at []gjson.Result // items, in the order they are in body, with their place

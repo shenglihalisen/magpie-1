@@ -127,7 +127,7 @@ let prefs = null; // the settings page: theme, lang, version, dir, gateway
 // that borrows those rows asks rowsStale, not !prefs: ChatGPT's warm-up
 // showed two names with no switch beside them (yijinyexingkk on X)
 let rowsOf;
-const rowsStale = () => !prefs || rowsOf !== prefs;
+const rowsStale = () => (setRest(), !prefs || rowsOf !== prefs);
 let providers = null; // { providers, presets, gateway }
 let view = "agents";
 let backTo = null, jumpNext = false; // Back (jumpFrom)
@@ -364,8 +364,10 @@ const CHECK = "m3.5 8.5 3 3 6-7";
 const CROSS = "M4.5 4.5l7 7M11.5 4.5l-7 7";
 const PLUS = "M8 3.5v9M3.5 8h9";
 const HEART = "M8 13.2S2.5 9.9 2.5 6.1A2.8 2.8 0 0 1 8 5a2.8 2.8 0 0 1 5.5 1.1C13.5 9.9 8 13.2 8 13.2Z";
-// internal/gui/providers.go's sponsorMail, the one mailto: /api/open opens
-const SPONSOR_MAIL = "mailto:yetoneful@gmail.com?subject=Sponsoring%20magpie";
+// Become a sponsor: usemagpie.ai with the address to write to open, as a
+// mailto: does nothing on a computer with no mail app
+const SPONSOR_URL = "https://usemagpie.ai/#become-a-sponsor";
+const askSponsor = () => (web ? window.open(SPONSOR_URL, "_blank", "noopener") : api("open", { url: SPONSOR_URL }).catch(() => {}));
 const OUT = "M6.5 3.5h-3v9h9v-3M9 3.5h3.5V7M12.5 3.5 7.5 8.5";
 const PLAY_ICON = "M5.5 3.75v8.5L12.25 8z";
 const COPY_ICON = "M5.5 5.5V3.5h7v7h-2M3.5 5.5h7v7h-7z";
@@ -2941,7 +2943,8 @@ function importButton(a) {
   b.onclick = (ev) => {
     ev.stopPropagation();
     // the host's own app, even from a browser on another machine
-    api("open", { url: a.import }).then(() => status(t("Sent to {name}: confirm adding magpie there", a), "ok"), statusErr);
+    // Lody's own command on a server adds it, with nothing to confirm (said)
+    api("open", { url: a.import }).then((d) => status(t(d?.said || "Sent to {name}: confirm adding magpie there", a), "ok"), statusErr);
   };
   return b;
 }
@@ -4074,7 +4077,7 @@ function openRowMenu(anchor, acts, at) {
   const scroll = (e) => { if (scrollCloses(box, e)) closeAgentMenu(); };
   const keys = (e) => {
     const k = items.indexOf(document.activeElement);
-    if (e.key === "Tab") closeAgentMenu();
+    if (e.key === "Tab" || e.code === "Tab") closeAgentMenu();
     else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && items.length) {
       stepFocus(e, items, k);
     }
@@ -7612,7 +7615,7 @@ function confirmAction(title, message, action) {
     // Keep the underlying editor's Escape handlers from seeing this dialog.
     dialog.addEventListener("keydown", (event) => {
       event.stopPropagation();
-      if (event.key !== "Tab") return;
+      if (event.key !== "Tab" && event.code !== "Tab") return;
       const boundary = event.shiftKey ? cancel : accept;
       if (document.activeElement !== boundary) return;
       event.preventDefault();
@@ -8875,7 +8878,8 @@ function modalBackground(inert) {
   }
 }
 $("#modal").addEventListener("keydown", (e) => {
-  if (e.key !== "Tab") return;
+  // WebKitGTK names Shift+Tab's key "Unidentified"
+  if (e.key !== "Tab" && e.code !== "Tab") return;
   const modal = e.currentTarget;
   const controls = [...modal.querySelectorAll('button, input, select, textarea, a[href], [tabindex="0"]')]
     .filter((element) => !element.disabled && element.getClientRects().length && !element.closest("[inert]"));
@@ -9685,15 +9689,18 @@ function drawEditor(p, presetID) {
     };
     const urlWrap = el("div", "stack");
     urlWrap.append(seg, url);
-    // the APIs a detection found: URLs set, a 404/405 one cleared
-    const useDetected = (rs) => {
+    // the APIs a detection found: URLs set, a 404/405 one cleared (as typed,
+    // or as that API was asked at it), and the tab moved to one that
+    // answered, unless its own did (stay: one model's pick leaves it)
+    const useDetected = (rs, stay) => {
       carried = null;
       for (const x of rs) {
+        const u = (draft[x.protocol] || "").trim().replace(/\/+$/, "");
         if (x.ok) draft[x.protocol] = x.base;
-        else if ((x.status === 404 || x.status === 405) && (draft[x.protocol] || "").trim().replace(/\/+$/, "") === x.base) draft[x.protocol] = "";
+        else if ((x.status === 404 || x.status === 405) && [u, respellURL(u, x.protocol)].includes(x.base)) draft[x.protocol] = "";
       }
-      const v = draft[apiField[draft.api]] ? draft.api : ["openai", "responses", "anthropic", "gemini", "decide"].find((a) => draft[apiField[a]]);
-      showApi(v || draft.api);
+      const apis = [draft.api, "openai", "responses", "anthropic", "gemini", "decide"];
+      showApi(!stay && apis.find((a) => rs.some((x) => x.ok && x.protocol === apiField[a])) || apis.find((a) => draft[apiField[a]]) || draft.api);
       draft.onModelPrefs?.(); // the APIs a model can be given follow the URLs
     };
     draft.onV1 = (rs) => {
@@ -11156,7 +11163,7 @@ function detectAPIs(p, base, use) {
           b.title = t("Staged in Model settings and made with the Save; Auto there gives it back");
           b.onclick = () => {
             stageAPI(pm, x.protocol);
-            if (!draft[x.protocol]) use(r.results);
+            if (!draft[x.protocol]) use(r.results, true);
             for (const o of acts.querySelectorAll(".pick-api")) o.classList.toggle("on", o === b);
             draft.onModelPrefs?.();
             status(t("{model} is asked on {api} once saved", { model: m, api: label }), "ok");
@@ -12582,7 +12589,8 @@ const SUBS = [
   { agent: "mimo-app", name: "Xiaomi MiMo", icon: "mimocode", plans: "Free · Starter · Plus · Pro · Ultra", own: true, risk: true },
   { agent: "kiro", name: "Kiro", icon: "kiro-color", plans: "Free · Pro · Pro+ · Power", own: true },
   // Google's sign-ins; Gemini CLI's own account is read too
-  { agent: "gemini", name: "Gemini CLI", icon: "geminicli-color", plans: "Code Assist Standard · Enterprise", own: true },
+  { agent: "gemini", name: "Gemini CLI", icon: "geminicli-color", plans: "Code Assist Standard · Enterprise", own: true, tell: true,
+    hint: "Google answers only Code Assist Standard and Enterprise accounts here, no longer personal ones. For a personal account, use the Antigravity (agy TUI) plugin." },
   // accounts can also come from another tool's export (Antigravity Cockpit, Antigravity Manager, CLIProxyAPI)
   { agent: "antigravity", name: "Antigravity", icon: "antigravity-color", plans: "Google AI Pro · Ultra · free", own: true, risk: true, importable: true },
 ];
@@ -12691,8 +12699,11 @@ async function startSignIn(agent, risky, site, o = {}) {
   const ask = (state) => signAsk({ agent, state, forUser: o.user, picked: o.proxy });
   if (signingOpen()) api("signin/" + signing.id + "/cancel", {}).catch(() => {});
   if (signing?.behind) api("signin/" + signing.behind + "/cancel", {}).catch(() => {});
-  if (subOf(agent)?.risk && !risky && !o.user && !hasLogins(agent)) {
-    return ask("risk");
+  // tell: whom it takes is said first (River_WLan on X: Gemini CLI's failed
+  // only once Google had signed them in)
+  const { risk, tell } = subOf(agent) || {};
+  if ((risk || tell) && !risky && !o.user && !hasLogins(agent)) {
+    return ask(risk ? "risk" : "where");
   }
   // the Add sheet's Claude and ChatGPT, and their Add another, ask where
   // first, as nothing has opened yet (0xYaCo on X), with the proxy to go
@@ -19428,7 +19439,7 @@ async function loadSettings(values) {
   // read for its values alone (loadPrefs): the rows wait for the page or the
   // sheet that shows them (show, rowsStale), once drawn they are kept up
   if (values && !rowsOf && view !== "settings") prefsBase = prefsKeep(s);
-  else renderSettings();
+  else renderSettings(true);
 }
 // loadPrefs reads the settings for a page that shows none of Settings' rows:
 // a thousand elements were drawn out of sight as Gateway opened
@@ -19559,6 +19570,7 @@ const SET_TABS = ["general", "usage", "network", "models", "privacy", "otel", "s
 let setTab = "general";
 try { const k = localStorage.getItem("magpie.settingsTab"); if (SET_TABS.includes(k)) setTab = k; } catch {}
 let setShown = setTab; // the part shown: the one picked, or the first there
+let setDue = [], setDueAt = 0; // the parts still to be drawn (renderSettings)
 let setQuery = ""; // the words in Settings' search, lower case: none, the tabs
 // A part has a tab while a row of it shows: one not hidden itself nor within
 // it. A part not drawn yet, with no rows at all, keeps its tab.
@@ -19569,15 +19581,19 @@ const partShows = (page) => {
     return !featureHides(r);
   });
 };
+// Plugins is there while a plugin's panel is (magpie.panels' settings)
+function setTabsShown() {
+  for (const id of SET_TABS) $("#setTab-" + id).hidden = featureHides($("#setTab-" + id)) || !partShows($("#setPage-" + id))
+    || (id === "plugins" && !$("#setPage-plugins .plugin-panel"));
+}
 function setSetTab(tab, remember) {
   if (remember) {
     setTab = tab;
     try { localStorage.setItem("magpie.settingsTab", tab); } catch {}
   }
-  // Plugins is there while a plugin's panel is (magpie.panels' settings)
-  for (const id of SET_TABS) $("#setTab-" + id).hidden = featureHides($("#setTab-" + id)) || !partShows($("#setPage-" + id))
-    || (id === "plugins" && !$("#setPage-plugins .plugin-panel"));
+  setTabsShown();
   if (!SET_TABS.includes(tab) || $("#setTab-" + tab).hidden) tab = SET_TABS.find((id) => !$("#setTab-" + id).hidden) || "general";
+  if (tab !== setShown) setRest();
   for (const id of SET_TABS) {
     const b = $("#setTab-" + id), on = id === tab;
     b.classList.toggle("on", on);
@@ -19622,6 +19638,7 @@ const headRoom = new ResizeObserver((es) => { for (const { target: h } of es) if
 // Settings' search, and what it finds on the other pages: finder.js,
 // loaded the first time a search runs or the box is focused
 function findSettings() {
+  setRest();
   if (window.setFind) setFind();
   else import("./finder.js").then(() => setQuery && setFind(), () => {});
 }
@@ -19634,7 +19651,7 @@ function searchSettings(q) {
 {
   const q = $("#setQ");
   q.oninput = () => searchSettings(q.value);
-  q.onfocus = () => import("./finder.js").then(() => setFindWarm(), () => {});
+  q.onfocus = () => import("./finder.js").then(() => { setRest(); setFindWarm(); }, () => {});
   q.onkeydown = (e) => {
     if (e.key === "Escape" && q.value) {
       e.preventDefault();
@@ -19687,7 +19704,7 @@ function setPreload() {
   setHolds = [];
   let map = {};
   try { if (HTMLScriptElement.supports?.("importmap")) map = JSON.parse($('script[type="importmap"]')?.textContent || "{}").imports || {}; } catch {}
-  for (const n of "usefor appearance gatewaymodepref instancename navpages navorder guideback panelkey generalmore loginallow autoresetown acctfind warmnow checkinnow plugincheckins currencyprefs timezone alerts bark agentcompact proxies pluginproxy githubtoken visionpref videogen pipecheck replymodel riskmark egress fallbackall keepheld disabledmodels translatemodel masktry accountdiscovery skillcheckpref passkeys updatesource ramuse clirow autobackup".split(" "))
+  for (const n of "usefor appearance gatewaymodepref instancename navpages navorder guideback panelkey generalmore loginallow autoresetown acctfind warmnow checkinnow plugincheckins currencyprefs traywindows timezone alerts bark agentcompact proxies pluginproxy githubtoken visionpref videogen pipecheck replymodel riskmark egress fallbackall keepheld disabledmodels translatemodel masktry accountdiscovery skillcheckpref passkeys updatesource ramuse clirow autobackup".split(" "))
     document.head.append(Object.assign(document.createElement("link"), { rel: "modulepreload", fetchPriority: "low", href: new URL(map[`./${n}.js`] || `./${n}.js`, location.href).href }));
 }
 async function setShow() {
@@ -19700,11 +19717,68 @@ async function setShow() {
   }
   v.classList.remove("set-wait");
 }
-function renderSettings() {
+// Settings' parts, each with the tab it is in: "" for the rows a provider's
+// editor and an agent's sheet borrow. Drawn as the page opens (soon), only
+// the shown tab's are drawn before it is painted, and the rest a few at a
+// time after it (setRest), as all of them held up a page that shows one.
+// Whoever looks at another sooner has them all there: a tab, the search, a
+// sheet (rowsStale), a draw of the whole page.
+function renderSettings(soon) {
   setPreload(); queueMicrotask(setShow);
   const s = rowsOf = prefs;
-  const keep = prefsKeep(s);
-  prefsBase = keep;
+  const keep = prefsBase = prefsKeep(s);
+  soon &&= view === "settings" && !setQuery && $("#modal").hidden;
+  setDue = [];
+  homeProvPrefRows();
+  // Long conversations is a row of General's with no agent here to hold it
+  const held = state?.agents?.some((a) => agentPrefsOf(a)?.includes("fullContextRow"));
+  for (const [tab, draw] of [
+    ["general", renderGeneral],
+    [held ? "" : "general", () => { renderAgentPrefs(); renderAgentPrefLinks(); renderProvPrefLinks(); }],
+    ["", renderProvPrefs],
+    ["usage", renderTrayUsage],
+    ["network", renderNetwork],
+    ["models", renderModelPrefs],
+    // its line on model IDs is Models', the rest Network's
+    ["network models", renderBareIds],
+    ["privacy", renderPrivacy],
+    ["otel", renderOTel],
+    // asked to uninstall, it is About's row that does
+    [mode === "window" && params.has("uninstall") ? setTab : "about", renderAbout],
+    ["sync", () => setTab === "sync" ? setHold(renderSync()) : renderSync()],
+  ]) {
+    if (soon && !tab.split(" ").some((x) => x === setTab || x === setShown)) setDue.push(() => draw(s, keep));
+    else draw(s, keep);
+  }
+  clearTimeout(setDueAt);
+  if (setDue.length) setDueAt = setTimeout(setRest, 250, 4);
+  setDrawn();
+  // the parts' tabs, one gone whose rows are all hidden here
+  setSetTab(setTab);
+}
+// setRest draws the parts still due, for ms at most and then on after a
+// frame; all of them with no ms
+function setRest(ms = Infinity) {
+  clearTimeout(setDueAt);
+  if (!setDue.length) return;
+  // not while the page waits to be shown: it would wait for these too
+  if (ms < Infinity && $("#view-settings").classList.contains("set-wait")) return void (setDueAt = setTimeout(setRest, 250, ms));
+  const end = performance.now() + ms;
+  do {
+    if (setDue.length > 1) setDueAt = setTimeout(setRest, 30, 4); // one that fails keeps none of the others back
+    setDue.shift()();
+    clearTimeout(setDueAt);
+  } while (setDue.length && performance.now() < end);
+  setDrawn();
+  if (setDue.length) setDueAt = setTimeout(setRest, 30, 4);
+  else if (setTabsShown(), $("#setTab-" + setShown).hidden) setSetTab(setTab);
+}
+// gateway mode leaves out what is written into this computer's agents'
+// files, and the alerts its desktop would show, their servers too
+function setDrawn() {
+  for (const r of [$("#plainNamesSegs").parentElement, ...$$("#alertHead, #alertList, #telegramApiRow, #ntfyServerRow")]) r.hidden = gatewayMode;
+}
+function renderGeneral(s, keep) {
   renderFonts(s);
   $("#themeSegs").replaceChildren(segs(THEMES.map(([id, name]) => [id, t(name)]), s.theme, (theme) => {
     // shown at the click, not once saved: the save's reply, the whole
@@ -19718,8 +19792,6 @@ function renderSettings() {
   // magpie web's gateway mode switch, drawn by gatewaymodepref.js
   $("#gatewayModeRow").hidden = !web;
   if (web) modDraw("renderGatewayMode", () => import("./gatewaymodepref.js"), () => renderGatewayMode(s));
-  // Network and sharing's Advanced: what this magpie is called
-  modDraw("instanceName", () => import("./instancename.js"), () => instanceName(s, keep));
   modDraw("renderNavPages", () => import("./navpages.js"), () => renderNavPages());
   // the keys that do it too, in the choices' tooltip; a browser tab's
   // keys are its own zoom's, and its size is this browser's alone
@@ -19772,7 +19844,9 @@ function renderSettings() {
   $("#loginSegs").replaceChildren(segs([["off", t("Off")], ["on", t("On")]], s.login ? "on" : "off", (v) =>
     prefWrite(api("settings/login", { on: v === "on" }))));
   modDraw("renderLoginAllow", () => import("./loginallow.js"), () => renderLoginAllow(s));
-  homeProvPrefRows();
+  $("#plainNamesSegs").replaceChildren(suffixSegs());
+}
+function renderProvPrefs(s, keep) {
   // A ChatGPT account's next window started as soon as the last resets,
   // and a Claude account's through Claude Code. Not an agy CLI account's:
   // a request only to start a window is one agy's own users never send
@@ -19815,31 +19889,36 @@ function renderSettings() {
   }
   // and the plugins that check in themselves, a group each
   modDraw("renderPluginCheckins", () => import("./plugincheckins.js"), () => renderPluginCheckins(s));
-  renderTrayUsage(s, keep);
+}
+function renderNetwork(s, keep) {
+  // Network and sharing's Advanced: what this magpie is called
+  modDraw("instanceName", () => import("./instancename.js"), () => instanceName(s, keep));
   renderProxy(s, keep);
   modDraw("renderSavedProxies", () => import("./proxies.js"), () => renderSavedProxies(s));
   modDraw("renderGitHubToken", () => import("./githubtoken.js"), () => renderGitHubToken(s));
+  renderPort(s);
+  renderLAN(s);
+  renderAllow(s);
+  renderMTLS(s);
+  renderHTTPS(s);
+  renderCORS(s);
+}
+function renderModelPrefs(s, keep) {
   modDraw("renderImages", () => import("./visionpref.js"), () => renderImages(s, keep));
   renderSearch(s, keep);
   modDraw("pipeCheckFill", () => import("./pipecheck.js"), () => pipeCheckFill());
   renderReplies(s, keep);
   modDraw("renderDisabledModels", () => import("./disabledmodels.js"), () => renderDisabledModels(s));
   modDraw("translateFill", () => import("./translatemodel.js"), () => translateFill($("#modelsMoreList"), s, keep));
+}
+function renderPrivacy(s, keep) {
   renderRedact(s, keep);
   modDraw("renderDiscovery", () => import("./accountdiscovery.js"), () => renderDiscovery(s, keep));
   modDraw("renderSkillCheck", () => import("./skillcheckpref.js"), () => renderSkillCheck(s, keep));
   renderSessionReads(s);
   renderGatewayKeep(s, keep);
-  renderOTel(s, keep);
-  renderPort(s);
-  renderBareIds(s);
-  renderLAN(s);
-  renderAllow(s);
-  renderMTLS(s);
-  renderHTTPS(s);
-  renderCORS(s);
-  setTab === "sync" ? setHold(renderSync()) : renderSync();
-
+}
+function renderAbout(s, keep) {
   // two groups (Guanran928 on X): the version and how magpie updates, then
   // the rest; #about holds both, the update webhook's fold after it
   const about = $("#about");
@@ -19983,11 +20062,6 @@ function renderSettings() {
     row(t("Uninstall magpie"), t("Disconnects every agent, putting back what each had, then removes magpie's service and files"), "", go).id = "uninstallRow";
     if (mode === "window" && params.has("uninstall")) params.delete("uninstall"), uninstallMagpie(go);
   }
-  // gateway mode leaves out what is written into this computer's agents'
-  // files, and the alerts its desktop would show, their servers too
-  for (const r of [$("#plainNamesSegs").parentElement, ...$$("#alertHead, #alertList, #telegramApiRow, #ntfyServerRow")]) r.hidden = gatewayMode;
-  // the parts' tabs, one gone whose rows are all hidden here
-  setSetTab(setTab);
 }
 
 // renderLangPick: Settings' language, one menu button showing the language
@@ -20310,11 +20384,6 @@ function suffixed(name, by, own, mode = suffixMode()) {
   return mode === "first" ? by + " · " + name : name + " · " + by;
 }
 
-// the menu bar's menu waiting on the allowances: the pill drawn last opens
-// it, with what that drawing keeps. Opened at the pill a redraw took away
-// (another setting saved meanwhile), it came up in the window's corner and
-// saved the other setting back as it was.
-let trayUsageLoading = null;
 function renderTrayUsage(s, keep) {
   $("#quotaLeftSegs").replaceChildren(segs([[false, t("Used")], [true, t("Left")]], !!s.quotaLeft,
     (on) => { if (on !== quotaLeft) setQuotaLeft(on); }));
@@ -20327,82 +20396,11 @@ function renderTrayUsage(s, keep) {
     (v) => savePrefs({ ...keep, chineseUnits: v })));
   // the usage alerts, drawn by alerts.js
   modDraw("renderAlerts", () => import("./alerts.js"), () => renderAlerts(s, keep));
-  $("#plainNamesSegs").replaceChildren(suffixSegs());
-  renderAgentPrefs();
-  renderAgentPrefLinks();
-  renderProvPrefLinks();
   $("#trayUsageRow").hidden = web;
   if (web) return;
-  const mac = document.body.classList.contains("mac");
-  $("#trayUsageSub").textContent = mac ? t("Show your subscriptions' allowances, or the tokens and cost of today or the last 7 days, beside magpie's icon in the menu bar, side by side, refreshed every few minutes")
-    : t("Show your subscriptions' allowances, or the tokens and cost of today or the last 7 days, when pointing at magpie's tray icon, refreshed every few minutes");
-  let ids = s.trayUsages || (s.trayUsage ? [s.trayUsage] : []);
-  // its menu open on the pill drawn before: that pill stays, told what is
-  // saved now, so the ticks go on in the same menu
-  const held = protoMenu?.anchor.parentNode === $("#trayUsagePick") ? protoMenu.anchor : null;
-  held?.trayAgain(ids, keep);
-  const pill = held || el("button", "proto pick");
-  pill.type = "button";
-  const paint = () => {
-    pill.classList.toggle("set", !!ids.length);
-    const card = (quotas || []).find((q) => trayCardID(q) === ids[0] || q.provider + IN_USE === ids[0]);
-    const total = TRAY_TOTALS.find(([v]) => v === ids[0]);
-    pill.replaceChildren(el("span", "", !ids.length ? t("Off")
-      : ids.length > 1 ? ids.some((id) => /^(usage|spend):/.test(id)) ? t("{n} shown", { n: ids.length }) : t("{n} subscriptions", { n: ids.length })
-      : total ? t(total[1]) : card ? card.name : window.spendCaps?.find((c) => c.id === ids[0])?.name || ids[0].replace("spend:", "").split("|")[0]), svg(CHEV, 11, 1.6));
-  };
-  paint();
-  if (ids.length === 1 && !quotas) loadQuotas().then(paint);
-  const open = () => {
-    pill.classList.remove("busy");
-    paint();
-    if (!pill.isConnected) return;
-    // its rows, traywindows.js's: the subscriptions, the spend caps and
-    // budgets, and magpie's own totals
-    import("./traywindows.js").then(() => trayUsageOpts(ids)).then((opts) => pill.isConnected && !pill.classList.contains("open") && openProtoMenu(pill, opts, ids, (trayUsages) => {
-      savePrefs({ ...keep, trayUsages });
-      renderTrayUsage({ ...s, trayUsages }, keep);
-    }, "Shown beside the icon", "", "left", true), statusErr);
-  };
-  if (!held) pill.trayAgain = (now, k) => { ids = now; keep = k; paint(); };
-  if (!held) pill.onclick = async (e) => {
-    e.stopPropagation();
-    if (pill.classList.contains("open")) return closeProtoMenu();
-    if (quotas) return open();
-    const loading = trayUsageLoading = { open };
-    pill.classList.add("busy");
-    await loadQuotas();
-    if (trayUsageLoading !== loading) return;
-    trayUsageLoading = null;
-    loading.open();
-  };
-  if (trayUsageLoading) { trayUsageLoading.open = open; pill.classList.add("busy"); }
-  if (!held) $("#trayUsagePick").replaceChildren(pill);
-  // how often it is asked for again, and whether it reads as used or left —
-  // the Usage page's choice too (#122); none when allowances are read only
-  // when asked and no total is shown: the cards then keep the last reading
-  $("#trayEveryRow").hidden = !ids.length || s.quotaReads === "asked" && !ids.some((id) => /^(usage|spend):/.test(id));
-  $("#trayEverySegs").replaceChildren(segs(TRAY_EVERY.map((m) => [m, t("{n} min", { n: m })]), s.trayUsageEvery || 3,
-    (trayUsageEvery) => savePrefs({ ...keep, trayUsageEvery })));
-  // only the Mac's menu bar draws the cards, with their logos or without
-  $("#trayLogosRow").hidden = !ids.length || !mac;
-  $("#trayLogosSegs").replaceChildren(segsOO(!s.trayNoLogos, (on) => savePrefs({ ...keep, trayNoLogos: !on })));
-  // and beside magpie's icon or alone
-  $("#trayBirdRow").hidden = !ids.length || !mac;
-  $("#trayBirdSegs").replaceChildren(segsOO(!s.trayNoBird, (on) => savePrefs({ ...keep, trayNoBird: !on })));
-  // and each window's Pace number beside its figure (fflake33), off unless
-  // asked for, as it widens every card; not where the tray shows no text
-  $("#trayPaceRow").hidden = !ids.length || document.documentElement.classList.contains("win");
-  $("#trayPaceSegs").replaceChildren(segsOO(s.trayPace, (on) => savePrefs({ ...keep, trayPace: on })));
-  // a card's windows, Windows' figure and Claude's logo, each gone with no card (traywindows.js)
-  modDraw("trayWindowsRow", () => import("./traywindows.js"), () => trayWindowsRow(s, keep, ids, mac));
-  // and the cost beside magpie's own totals, in their cards and the
-  // tooltip, which every OS shows with or without cards (BussanQ)
-  $("#trayCostSegs").replaceChildren(segsOO(!s.trayNoCost, (on) => savePrefs({ ...keep, trayNoCost: !on })));
+  // the menu bar's rows, drawn by traywindows.js
+  modDraw("drawTrayUsage", () => import("./traywindows.js"), () => drawTrayUsage(s, keep));
 }
-const TRAY_EVERY = [1, 3, 5, 10, 30];
-// the totals the menu bar can show beside the allowances (gui.trayTotal)
-const TRAY_TOTALS = [["usage:today", "Tokens and cost today"], ["usage:7d", "Tokens and cost, last 7 days"]];
 // how often magpie checks for updates by itself, in minutes (settings.UpdateEveries)
 const UPDATE_EVERY = [30, 60, 360, 1440];
 
@@ -22003,7 +22001,7 @@ async function show(v) {
   // while the page is in sight (quotasInSight); another page lets it go
   quotasInSight();
   if (v === "settings") {
-    if (prefs && !rowsOf) renderSettings(); // read under another page (loadPrefs)
+    if (prefs && !rowsOf) renderSettings(true); // read under another page (loadPrefs)
     (settingsLoad = loadSettings()).then(back, settingsUnread);
   }
   if (v === "plugins") window.loadPlugins?.()?.then(back);

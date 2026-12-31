@@ -1223,6 +1223,18 @@ fit a `pattern`. A schema the compiler can't take is a 400 before any
 run (`TestClaudeTUISchemaAnswer`, `TestClaudeTUISchemaAskedOnce`,
 `TestAnswerTool`).
 
+The schema is the caller's, and its size says little of what it takes:
+1 KB of definitions that each refer twice to the next took hours to
+check a call against, and 9 KB of repeated patterns 400 MB to compile.
+So compiling it, and each check, has `mostSchemaWork` to spend
+(`third_party/jsonschema/room.go`, changed for it). A schema that takes
+more is a 400, "it takes too much work to check"; a call that can't be
+checked within it is told so and is never the answer. What is wrong with
+a schema or a call is told in a few KB (`mostSchemaSaid`)
+(`TestAnswerSchemaWorkIsBounded`, `TestAnswerCheckWorkIsBounded`,
+`TestAnswerRefusalIsShort`, `TestAnswerNumberPastReading`; large real
+ones still fit, `TestAnswerSchemaRoomForLarge`).
+
 No value of a request's goes on a run's command line or in its
 environment over `startValueMax` (`claudetui.StartValueMax`, 16KiB):
 Linux refuses to start a program with one argument or variable over
@@ -3419,6 +3431,15 @@ still decides about the next account (b01766d13). A `result` with a
 status after a refusal is that error (a retry that failed), not a
 refusal. A fallback that answers is a 200 with no refusal anywhere, so
 nothing moves to another account.
+
+Claude Code keeps the session on the fallback model from there, so a group
+may want the conversation elsewhere (koohoko, #9705). When another model
+than the one that refused answers, the continuing `KUsage` carries
+`fellBack`, and the bridge tells the gateway (`noteFellBack`) before the
+reply's end reaches the client. It counts for the group's rule "refused
+earlier in this conversation" only; see `noteConvFellBack` in
+[gateway routing](gateway-routing.md). The same model answering when asked
+again is no fallback.
 
 The model that went on is told on the continuing `KUsage` as `Model` and
 `Served`: a stream has named its model at `message_start` and can't
