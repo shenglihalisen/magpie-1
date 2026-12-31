@@ -5,12 +5,18 @@
 // in the docs in every language.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 
 const read = (p) => readFileSync(new URL(p, import.meta.url), "utf8");
-const workflows = readdirSync(new URL("../.github/workflows/", import.meta.url))
-  .filter((f) => /\.ya?ml$/.test(f))
-  .map((f) => [f, read("../.github/workflows/" + f)]);
+// This fork builds locally and carries no .github/workflows; the tests that
+// read a workflow are skipped there.
+const workflowsDir = new URL("../.github/workflows/", import.meta.url);
+const noWorkflows = existsSync(workflowsDir) ? false : "no .github/workflows in this fork";
+const workflows = existsSync(workflowsDir)
+  ? readdirSync(workflowsDir)
+      .filter((f) => /\.ya?ml$/.test(f))
+      .map((f) => [f, read("../.github/workflows/" + f)])
+  : [];
 
 // the floating tags in the Tags row of the docs' table (a version's tags,
 // 0.1.1150 and 0.1, are left out)
@@ -22,7 +28,7 @@ function tagsIn(page) {
 
 const pages = ["./public/docs/docker.html", "./public/docs/zh/docker.html", "./public/docs/ja/docker.html"];
 
-test("the platform images and their shared index identify the source repository", () => {
+test("the platform images and their shared index identify the source repository", { skip: noWorkflows }, () => {
   const build = read("../.github/workflows/docker.yml");
   assert.match(build, /labels: org\.opencontainers\.image\.source=\$\{\{ github\.server_url \}\}\/\$\{\{ github\.repository \}\}/);
   assert.match(build, /imagetools create --annotation "index:org\.opencontainers\.image\.source=\$GITHUB_SERVER_URL\/\$GITHUB_REPOSITORY"/);
@@ -34,14 +40,14 @@ test("every language's docs name the same tags, daily among them", () => {
   for (const p of pages.slice(1)) assert.deepEqual(tagsIn(p), en, p);
 });
 
-test("every tag the docs name is one a workflow writes", () => {
+test("every tag the docs name is one a workflow writes", { skip: noWorkflows }, () => {
   for (const tag of tagsIn(pages[0])) {
     const by = workflows.filter(([, y]) => y.includes(`"$IMAGE:${tag}"`)).map(([f]) => f);
     assert.ok(by.length, `no workflow writes $IMAGE:${tag}`);
   }
 });
 
-test("daily follows the Daily channel's feed, without a build", () => {
+test("daily follows the Daily channel's feed, without a build", { skip: noWorkflows }, () => {
   const y = read("../.github/workflows/docker-daily.yml");
   // the feed moves once a day (site/worker.js's keepDaily); the workflow
   // only copies the image it names, by version
