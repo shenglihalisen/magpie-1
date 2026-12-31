@@ -538,6 +538,7 @@ var notYet = map[string]string{
 	"GET /api/library/mcp-icon/{name}":           W,  // library.go
 	"GET /api/library/market/servers":            L,  // library.go
 	"GET /api/library/market/skills":             L,  // library.go
+	"GET /api/library/market/skill-repos":        L,  // library.go: GitHub's, beside it
 	"GET /api/library/market/pi":                 L,  // library.go
 	"GET /api/library/market/claude":             L,  // library.go
 	"GET /api/library/plugin-tags":               L,  // library.go: the newer release tags a pinned plugin is offered; plugins have no update command yet
@@ -736,6 +737,7 @@ var notYet = map[string]string{
 	"GET /api/usage/heatmap":                     U,  // usage.go
 	"GET /api/usage/mcp":                         U,  // usage.go: the Library MCP page's calls by server
 	"GET /api/usage/quotas/history/holds":        U,  // usage.go
+	"POST /api/usage/recap/video":                W,  // usage_video.go: the desktop player's own export
 	"GET /api/usage/recap":                       U,  // usage.go: the Overview's year in review
 	"GET /api/usage/requests":                    U,  // usage.go
 	"GET /api/usage/requests/content":            U,  // usage.go

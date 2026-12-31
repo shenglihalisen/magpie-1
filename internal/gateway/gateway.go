@@ -48,6 +48,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/redact"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/textkeep"
 	"github.com/yetone/magpie/internal/update"
 	"github.com/yetone/magpie/internal/usage"
 )
@@ -718,6 +719,10 @@ type Call struct {
 	ResponseBody      string `json:"responseBody,omitempty"`
 	RequestTruncated  bool   `json:"requestTruncated,omitempty"`
 	ResponseTruncated bool   `json:"responseTruncated,omitempty"`
+	// in: its request body while it is served and in the ring, when
+	// RequestBody is empty (requestBody, kept_text.go); out: its reply,
+	// in the ring
+	in, out *textkeep.Text
 	// Archive: "<date>/<id>", where the request archive keeps the call,
 	// when it was on (archive.go); wire what it keeps besides
 	Archive string `json:"archive,omitempty"`
@@ -790,6 +795,8 @@ type Server struct {
 	sessionsSaved   chan struct{} // closed after the predecessor has persisted its Claude sessions
 	// imageStore is the image MCP server's jobs and images (image_mcp.go)
 	imageStore imageMCPStore
+	// askDynamic overrides the Dynamic routing classifier in tests.
+	askDynamic dynamicAsker
 	// browser is the Magpie Browser extensions connected (browser.go)
 	browser      browserRelay
 	debug        bool
@@ -944,8 +951,26 @@ func New() *Server {
 	return s
 }
 
-// Recent lists the last calls, newest first.
+// Recent lists the last calls, newest first, each with its bodies.
 func (s *Server) Recent() []Call {
+	out := s.ringCalls()
+	for i := range out {
+		out[i] = out[i].withBody()
+	}
+	return out
+}
+
+// RecentRows is Recent without the bodies, which only an opened row reads
+// (RecentCall).
+func (s *Server) RecentRows() []Call {
+	out := s.ringCalls()
+	for i := range out {
+		out[i].in, out[i].out = nil, nil
+	}
+	return out
+}
+
+func (s *Server) ringCalls() []Call {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]Call, len(s.recent))
@@ -958,41 +983,40 @@ func (s *Server) Recent() []Call {
 // RouteCall is the call the Routing page's request route was, while it is
 // still in the ring.
 func (s *Server) RouteCall(route int64) (Call, bool) {
-	hide := HidesRequestText()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if hide {
-		s.forgetRingText()
-	}
-	for i := len(s.recent) - 1; i >= 0; i-- {
-		if route != 0 && s.recent[i].Route == route {
-			return s.recent[i].withTold(), true
-		}
-	}
-	return Call{}, false
+	return s.ringCall(func(c *Call) bool { return route != 0 && c.Route == route })
 }
 
 // RecentCall is the call numbered id while it is still in the ring.
 func (s *Server) RecentCall(id uint64) (Call, bool) {
+	return s.ringCall(func(c *Call) bool { return c.ID == id })
+}
+
+// ringCall is the ring's newest call that is, with its bodies, which are
+// read back once the lock is let go.
+func (s *Server) ringCall(is func(*Call) bool) (Call, bool) {
 	hide := HidesRequestText()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if hide {
 		s.forgetRingText()
 	}
-	for _, c := range s.recent {
-		if c.ID == id {
-			return c.withTold(), true
-		}
+	var c Call
+	i := len(s.recent) - 1
+	for i >= 0 && !is(&s.recent[i]) {
+		i--
 	}
-	return Call{}, false
+	if i >= 0 {
+		c = s.recent[i].withTold()
+	}
+	s.mu.Unlock()
+	return c.withBody(), i >= 0
 }
 
 func (s *Server) record(c Call) {
 	// Whole bodies belong only to the export, never to the Recent-calls ring.
 	// This is a copy: the serving call still needs them for withBodies.
-	c.wholeIn, c.wholeOut = nil, nil
+	c.wholeIn, c.wholeOut, c.maskIn = nil, nil, nil
 	c.Agent, c.Model = agentKept(c.Agent), budget.Name(c.Model)
+	c.packBodies()
 	c.Canceled = usage.CanceledBy(c.Status, c.Error)
 	// "no such model" says back whatever name was asked for
 	c.Error, c.Fallback = budget.Cut(c.Error, callErrorMost), budget.Cut(c.Fallback, callErrorMost)
@@ -3839,9 +3863,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// a client's "off" is magpie's none, for every route and check below
 	// that reads the body's effort (plugins#334)
 	body = offAsNone(from, body)
-	// an image attached as a file goes as an image, for every check below
-	// that asks whether there is one, and on every route (image_file.go)
-	body = imageFilesAsImages(from, body)
+	// an image attached as a file goes as an image, and a text file as its
+	// text, for every check below that asks whether there is one, for the
+	// masking, and on every route (image_file.go, text_file.go)
+	body = filesAsParts(from, body)
 	// inline base64 goes in the standard alphabet, padded, which every
 	// vendor reads, on every route below and for every check that reads
 	// an image's bytes (base64_input.go, #5697)
@@ -3957,7 +3982,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// the log has the body as it went: masked, or as written where it
 	// went so
 	logBody := func(b []byte) {
-		call.RequestBody, call.RequestTruncated = s.keptRequestBody(b)
+		call.in, call.RequestTruncated = keepText(b)
 		if wholeBodies {
 			call.wholeIn = b
 		}
@@ -3978,7 +4003,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	case "vision":
 		call.For = describedFor(r.Context())
 	}
-	sawAgent(agent)
+	sawRequest(r, agent)
 	finishCapture := func() {
 		call.ResponseBody = capture.body.text()
 		call.ResponseTruncated = capture.body.truncated
@@ -4557,9 +4582,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// on with the turn once it has the summary. Read here: the body is let
 	// go of while its reply streams
 	compacts := factsOf(from, plain).compact
-	if isGroup && slices.ContainsFunc(ms, func(m provider.Member) bool {
+	if isGroup && (g.Routing == provider.Dynamic || slices.ContainsFunc(ms, func(m provider.Member) bool {
 		return g.Ruled() || slices.ContainsFunc(m.Via, provider.Group.Ruled)
-	}) {
+	})) {
 		if req, err := parse(from, body); err == nil {
 			ruleReq, ruleAt, words = req, ruleKey(g, r.Header, req), firstWords(req)
 			underWay.hold(ruleAt)
@@ -4805,6 +4830,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// every agent that has no pick of its own for it
 			fastPick(cands, pl, p.ID, model, tier == "ultrafast")
 		}
+	}
+	if desktopCheck && moved != nil {
+		cands, pl = s.checkGoesOn(call.Model, from, len(body), cands, pl)
 	}
 	cands, pl = candsWithout(cands, pl, func(c *candidate) bool { return heldOnly(r, c.p, c.model) })
 	if selves := callerOf(r).selves; len(selves) > 0 {
@@ -5300,6 +5328,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// grown conversation is refused again, and the member that answered
 	// is asked first (#3453)
 	cands, pl = behindOverflow(stuck, cands, pl, len(body))
+	var dyn dynamicResult
+	if isGroup && g.Routing == provider.Dynamic {
+		dyn = s.planDynamic(r.Context(), g, ms, ruleReq, r.Header, call.Kind, compacts, stuck, aff, cands, pl, ask == nil)
+		cands, pl = dyn.cands, dyn.pl
+		if dyn.sentAway {
+			sentAway = true
+		}
+		if effort == "" && dyn.effort != "" {
+			effort, wanted = dyn.effort, dyn.wanted
+		}
+	}
 	// requests that came together go to as many keys or accounts as are
 	// alike for them, each counted where it goes until it ends (#5242);
 	// one kept, pinned, sealed to its account, or a new conversation
@@ -5310,7 +5349,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	}
 	leastHeldIt := aff.Why == "first" && (rotate || spread)
 	reorder := !aff.Kept && aff.Why != "strict" && pin == "" && leadAccount == "" && checkpoint == nil && !leastHeldIt
-	cands, pl, unburst := burstSpread(poolRouting, poolGroup, hit != nil && hit.Use != "", reorder, cands, pl)
+	cands, pl, unburst := burstSpread(poolRouting, poolGroup, hit != nil && hit.Use != "" || dyn.decision != nil, reorder, cands, pl)
 	defer unburst()
 	// of those resting, only the one back soonest is asked (#1799); the
 	// whole list still finds a Codex account to spend a reset on
@@ -5346,7 +5385,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	}
 	tierAsked := bodyTier(from, body)        // the service tier the client asked for (#1784)
 	effortAsked := requestEffort(from, body) // as the body asked it, for the route and its row
-	tr := s.trace.beginFor(r, Route{turn: turn, dirOf: dirOf(from, plain), tools: tools, imageTurn: drawingTurnID(metadata.Turn), imageCaller: codexTurnKey(r, call.Agent), TitleLink: link, Pinned: pinnedName(pin), Time: start, Agent: call.Agent, Session: sessionOf(r.Header), Conv: convOfBy(r.Header, call.Agent, plain, convID), LastConvs: dshLastConvs(call.Agent, body), ParentSession: titleParentSession(r.Header, metadata, call.Kind), Kind: call.Kind, For: call.For, Model: call.Model, Effort: effortAsked, Tier: tierAsked, Provider: p.ID, Group: group, Rule: hit, Nested: nested, SealedTask: sealedTask, LeadAccount: leadAccount, Compaction: compactionWho(checkpoint), Subagent: subagent, Moved: moved, SubagentEffort: subagentEffort, Sub: subOf(r.Header), SubagentID: subagentID, Affinity: shown, Order: pl.order, Left: append(slices.Clip(pl.left), smallW...)})
+	tr := s.trace.beginFor(r, Route{turn: turn, dirOf: dirOf(from, plain), tools: tools, imageTurn: drawingTurnID(metadata.Turn), imageCaller: codexTurnKey(r, call.Agent), TitleLink: link, Pinned: pinnedName(pin), Time: start, Agent: call.Agent, Session: sessionOf(r.Header), Conv: convOfBy(r.Header, call.Agent, plain, convID), LastConvs: dshLastConvs(call.Agent, body), ParentSession: titleParentSession(r.Header, metadata, call.Kind), Kind: call.Kind, For: call.For, Model: call.Model, Effort: effortAsked, Tier: tierAsked, Provider: p.ID, Group: group, Rule: hit, Dynamic: dyn.decision, Nested: nested, SealedTask: sealedTask, LeadAccount: leadAccount, Compaction: compactionWho(checkpoint), Subagent: subagent, Moved: moved, SubagentEffort: subagentEffort, Sub: subOf(r.Header), SubagentID: subagentID, Affinity: shown, Order: pl.order, Left: append(slices.Clip(pl.left), smallW...)})
 	if watched != nil {
 		watched.routeID = tr.ID
 	}
@@ -5497,6 +5536,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	var xaiSays []xaiSaid  // how xAI refused it so far (noteXAIRefused)
 	var convHeld *xaiHold  // the last one xAI's hold kept the conversation from
 	refusals := 0          // the tries the safety filter refused so
+	// the window the route's context card shows a prompt in
+	toldWindow := func(p *provider.Provider, model string) int { return routedPromptWindow(agent, asked, p, model) }
 	// a reply passed through whose reasoning looped before it said a word,
 	// asked again (loopReasks); reasked, the times a translated one was
 	// asked again in place, tries the route doesn't list (#2436)
@@ -6622,7 +6663,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				attemptBody, updated = b, true
 			}
 		}
-		window := windowOf(c.p, c.model) // as the route's end reads it
+		window := toldWindow(&c.p, c.model) // as the route's end reads it
 		s.trace.update(tr, func(t *Route) {
 			t.imageProvider = c.p.ID
 			t.Tries = append(t.Tries, Try{ID: c.rest, Model: c.model, Effort: sent, Picked: picked, Fixed: fixed, RuleEffort: ruled, MappedFrom: mappedFrom, Fast: fast, Start: began})
@@ -7240,7 +7281,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				TTFT: try.TTFT, FirstText: try.FirstText, FirstReasoning: try.FirstReasoning, ReasoningHidden: try.ReasoningHidden, Flow: try.Flow, Session: sessionOf(r.Header), NativeSession: nativeSessionOf(r.Header), Kind: call.Kind,
 				RequestID: call.Usage.RequestID, Endpoint: endpointOf(r, from, call.To, c.p, c.model), Archive: call.archiveName(), HandedOn: true}
 			failedWith(&rec, call.Status, call.Error, call.Usage.ErrType)
-			failed := &Call{RequestBody: call.RequestBody, RequestTruncated: call.RequestTruncated, ResponseBody: string(hw.errRaw()), maskIn: call.maskIn}
+			failed := &Call{RequestBody: call.RequestBody, in: call.in, RequestTruncated: call.RequestTruncated, ResponseBody: string(hw.errRaw()), maskIn: call.maskIn}
 			if call.wholeIn != nil {
 				failed.wholeIn, failed.wholeOut = call.wholeIn, hw.errRaw()
 			}
@@ -8076,8 +8117,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		// candidate shares the same host, so none rests, no other plugin
 		// is asked next, nor this one retried in place; any non-plugin
 		// candidate left in the group may still answer. A plugin held back
-		// for its hole (failUnsafe) is alone in it: another plugin's
-		// candidate may answer too (pastHost)
+		// for its hole (failUnsafe) or not loaded (failNotLoaded) is alone
+		// in it: another plugin's candidate may answer too (pastHost)
 		hostFail := ""
 		if hw.failed() {
 			hostFail = pluginHostFail(hw.code(), hw.errBody())
@@ -8493,7 +8534,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			break
 		}
 		if !last && hw.failed() {
-			other, spent = keepFailure(other, spent, hw, Try{Status: call.Status, Error: call.Error, errType: call.Usage.ErrType})
+			if !samePlanTurned(&c, hw) {
+				other, spent = keepFailure(other, spent, hw, Try{Status: call.Status, Error: call.Error, errType: call.Usage.ErrType})
+			}
 			var rest Rest
 			if hw.modelState || hw.listedOnly() {
 				// WorkBuddy's 400 11133, its code gone from the body
@@ -8788,12 +8831,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			s.trace.update(tr, func(t *Route) { t.Fail = toldFail(resort) })
 			failTo(w, kept, from, call.Status, call.Error)
 			break
-		} else if told, back := toldForUnsigned(unsigned, other, spent, pl.left, call.Model, withKey(r.Context())); told != nil {
+		} else if told, back := toldForUnsigned(unsigned || samePlanTurned(&c, hw), other, spent, pl.left, call.Model, withKey(r.Context())); told != nil {
 			// the last one left is signed out, or its key refused: an
 			// agent reads a 401 as its own sign-in's and stops, though the
 			// ones before it were only out of an allowance or down for a
 			// moment (cxzlw on Discord: a DeepSeek group whose spent
-			// member had dsh told Trae Global's sign-in had expired)
+			// member had dsh told Trae Global's sign-in had expired). Or it
+			// turned down a model its own list lacks (samePlanAside)
 			try.Fail, try.Earlier = failureOf(&c, hw.code(), hw.errBody()), true
 			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
 			call.Status, call.Error, call.Usage.ErrType = told.Status, told.Error, told.errType
@@ -9031,15 +9075,20 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	}
 	prompt, window := promptRead(), 0
 	if prompt != nil && lastTried.ID != "" {
-		window = windowOf(*lastTried, model)
+		window = toldWindow(lastTried, model)
 	}
 	tries := 0 // the request's tries, as its route lists them
+	var dynTries []Try
+	var dynOrder, dynLeft []Weighed
 	s.trace.update(tr, func(t *Route) {
 		t.Done, t.Status, t.Error, t.Millis, t.CapHeld = true, call.Status, call.Error, call.Millis, call.CapHeld
 		// the id the agent reads beside the reply, so the session that
 		// keeps it can be found after the fact (dsh's replays)
 		t.ResponseID = call.Usage.ResponseID
 		tries = len(t.Tries) + reasked
+		dynTries = slices.Clone(t.Tries)
+		dynOrder = slices.Clone(t.Order)
+		dynLeft = slices.Clone(t.Left)
 		if t.TitleLink != nil && isTitleKind(t.Kind) && call.Status < 400 && call.Error == "" && !call.ResponseTruncated {
 			link := *t.TitleLink
 			link.Reply = replyDigest
@@ -9062,6 +9111,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		}
 		t.Archive = call.archiveName()
 	})
+	recordDynamicTries(dynTries, dynOrder, dynLeft, p.ID, dyn.sessionKey, dyn.pickedUnit, dynamicClock())
 	call.Route = tr.ID
 	call.Masked = s.trace.maskedOf(tr)
 	s.record(call)
@@ -14560,6 +14610,9 @@ func (s *Server) translate(w http.ResponseWriter, r *http.Request, p provider.Pr
 		msg := nameOnce(p, err.Error())
 		return writeError(w, from, 502, msg), msg
 	}
+	if zen != nil && zen.retry && col.err == "" && r.Context().Err() == nil {
+		zen.answer(r.Context(), request, s.askTranslated(p, actual, model, r.Header, w.Header()), col.add)
+	}
 	// a reply the vendor refused part way is no answer either: handed
 	// whole, its words so far went as a finished turn and the refusal as
 	// a failure after it, which rested the account (#3274). Nothing has
@@ -16671,9 +16724,10 @@ func toldFail(o *Try) string {
 // writeForwardError writes a transport or local host error returned by
 // s.forward / s.forwardTranslated. A plugin host out of slots
 // (plugin.ErrTooManyCalls, #10946), without its Bun yet
-// (plugin.BunNotReadyError, #11615) or holding back a plugin with a hole
-// (plugin.UnsafeError) returns 503 Service Unavailable saying so instead of
-// 502 Bad Gateway blaming the provider.
+// (plugin.BunNotReadyError, #11615), holding back a plugin with a hole
+// (plugin.UnsafeError) or without the provider's plugin
+// (plugin.NotLoadedError, #11746) returns 503 Service Unavailable saying so
+// instead of 502 Bad Gateway blaming the provider.
 func writeForwardError(w http.ResponseWriter, proto provider.Protocol, p provider.Provider, err error) (int, string) {
 	if pluginHostErr(err) {
 		msg := err.Error()

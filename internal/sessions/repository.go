@@ -3,7 +3,6 @@ package sessions
 import (
 	"database/sql"
 	"encoding/json"
-	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -28,7 +27,8 @@ var repositories struct {
 }
 
 // codexRepositories is what one of Codex's state databases says of its
-// threads' folders, as it was at stamp.
+// threads' folders, as it was at stamp ("" when it was just written:
+// sqliteStamp's fresh).
 type codexRepositories struct {
 	stamp string
 	of    map[string]string
@@ -79,16 +79,14 @@ func Repositories() map[string]string {
 	if Reads("codex") {
 		for _, home := range CodexDirs() {
 			for _, p := range codexStateDBs(home) {
-				stamp := ""
-				for _, f := range []string{p, p + "-wal"} {
-					if fi, err := os.Stat(f); err == nil {
-						stamp += fmt.Sprintf("%d.%d;", fi.ModTime().UnixNano(), fi.Size())
-					}
-				}
+				stamp, fresh, _ := sqliteStamp(p)
 				c, had := r.codex[p]
 				if !had || c.stamp != stamp {
 					// one that can't be read now says what it said before
 					if said, err := codexThreadRepositories(p); err == nil {
+						if fresh {
+							stamp = "" // read again, even if no later write shows
+						}
 						c = codexRepositories{stamp, said}
 					}
 				}
@@ -177,6 +175,7 @@ func EachFolder(since time.Time, agents map[string]bool, each func(agent, id, fo
 			as["codex"], as["agy"] = append(as["codex"], a), append(as["agy"], a)
 		}
 	}
+	readHermesAhead()
 	storeMu.RLock()
 	defer storeMu.RUnlock()
 	mu.Lock()

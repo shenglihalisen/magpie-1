@@ -524,13 +524,6 @@ footer a:hover { color: var(--ink); }
       <span data-i18n="sponsor.aigocode">A subscription-based AI coding platform, not just pay-per-token. One account, one monthly plan for Claude Code, Codex and Gemini, with direct connection on the mainland and fast responses. Subscribe via this link to get an extra 10% credits!</span>
       <i aria-hidden="true">→</i>
     </a>
-    <a class="card" href="/go/modelgo/home" target="_blank" rel="noopener sponsored">
-      <img class="for-light" src="/img/sponsor-modelgo.svg" width="293" height="59" alt="ModelGo">
-      <img class="for-dark" src="/img/sponsor-modelgo-dark.svg" width="293" height="59" alt="ModelGo">
-      <hr>
-      <span data-i18n="sponsor.modelgo">An enterprise-grade AI API platform. Access leading models like Claude, GPT, Gemini, and DeepSeek with a single API key. Sign up to get 40% off DeepSeek V4.1 Flash and up to $25 in bonus credits when you top up.</span>
-      <i aria-hidden="true">→</i>
-    </a>
     </div>
     <br><a class="more" href="mailto:yetoneful@gmail.com?subject=Sponsoring%20magpie" data-i18n="sponsor.become">Become a sponsor</a>
   </aside>
@@ -690,15 +683,15 @@ footer a:hover { color: var(--ink); }
 
   <section id="masking">
     <p class="eyebrow" data-i18n="msk.eyebrow">Privacy masking</p>
-    <h2 data-i18n="msk.h2">Your secrets never reach the vendor.</h2>
-    <p class="sub" data-i18n="msk.sub">Agents put what they read into the prompt: an <code>.env</code>, a config file, a log with a token in it. magpie swaps those values for placeholders on your computer before a request leaves it, and swaps them back in the reply. Your agent and your files keep the real values; the vendor never sees them.</p>
+    <h2 data-i18n="msk.h2">Your secrets go out as placeholders.</h2>
+    <p class="sub" data-i18n="msk.sub">Agents put what they read into the prompt: an <code>.env</code>, a config file, a log with a token in it. magpie swaps those values for placeholders on your computer before a request leaves it, and swaps them back in the reply. Your agent and your files keep the real values; what goes to the vendor has the placeholders.</p>
     <div class="wide">
       <img class="for-light" loading="lazy" src="/img/masking-light.png" width="1912" height="1084" data-i18n-attr="src:img.masking.light,alt:alt.masking" alt="Insights › Masking: 5,812 values kept from vendors in 7 days, flowing from Claude Code and Codex through magpie to OpenAI, Kimi and DeepSeek">
       <img class="for-dark" loading="lazy" src="/img/masking-dark.png" width="1912" height="1084" data-i18n-attr="src:img.masking.dark,alt:alt.masking" alt="Insights › Masking: 5,812 values kept from vendors in 7 days, flowing from Claude Code and Codex through magpie to OpenAI, Kimi and DeepSeek">
     </div>
     <div class="grid" style="margin-top:32px">
       <div><h3 data-i18n="msk.find">Found two ways</h3><p data-i18n="msk.find.p">Rules for what is certain: API keys, private keys, tokens, emails, card and ID numbers whose checksum adds up. And, if you want it, a model that runs on this computer for the names, addresses and passwords no rule can find.</p></div>
-      <div><h3 data-i18n="msk.back">Put back everywhere</h3><p data-i18n="msk.back.p">A value becomes a placeholder like <code>{{API_KEY_k3v9x2mq}}</code>. Every placeholder in the reply turns back into its value, in streamed text and tool calls too, so the command your agent runs has the real key.</p></div>
+      <div><h3 data-i18n="msk.back">Put back everywhere</h3><p data-i18n="msk.back.p">A value becomes a placeholder like <code>{{API_KEY_k3v9x2mq}}</code>. Every placeholder in the reply turns back into its value, in streamed text and tool calls too, so the command your agent runs has the real key. Not in an image’s address, which an app would load by itself.</p></div>
       <div><h3 data-i18n="msk.cache">Nothing breaks</h3><p data-i18n="msk.cache.p">A value gets the same placeholder every time, so the conversation, the prompt cache and thinking signatures stay valid.</p></div>
       <div><h3 data-i18n="msk.disk">Never on disk</h3><p data-i18n="msk.disk.p">Values are held in memory only; the record keeps a value’s kind, length and first characters. If masking can’t run, the request is held back, never sent as written.</p></div>
       <div><h3 data-i18n="msk.see">Not a black box</h3><p data-i18n="msk.see.p">Insights › Masking lists every request it changed, with what the vendor got instead, side by side.</p></div>

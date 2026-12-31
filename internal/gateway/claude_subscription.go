@@ -373,7 +373,9 @@ type subscriptionRun struct {
 	// here (historyKey): tool results are the run's while the client's
 	// conversation goes on from that one. toldRuns is it as lostMedia
 	// compares it, for a client that took its images out since (#1382).
+	// under is the system prompt that request asked under (systemKey).
 	told     string
+	under    string
 	toldRuns []heardRun
 	// opening is the first message of that conversation (historyKey):
 	// a client that compacted it begins it with its summary instead
@@ -480,6 +482,9 @@ type subscriptionRun struct {
 	// the client was told them: a client that names them by ids of its own
 	// (AmpCode) has its results paired with them by position (remap)
 	shown []shownCall
+	// saying is the key of the reply under way as far as its words came
+	// (replyKey): the line of its first call keeps it
+	saying hash.Hash
 	// shownArgs is where the last of them's arguments are joined
 	shownArgs growing
 	// unended is whether the segment's reply has begun (KStart) and not
@@ -531,11 +536,14 @@ const turnsMost = 256
 // callLine is the session line of an assistant message block calling a
 // client's tool: its uuid, its place among the run's lines, and the
 // conversation the reply answered (historyKey), set as the run parks on
-// the calls.
+// the calls. reply, for the first call of a reply, is the system prompt it
+// was asked under and its words before the call (replyKey); "" for a later
+// call, and for one kept by a magpie that didn't note it.
 type callLine struct {
-	uuid string
-	seq  int
-	told string
+	uuid  string
+	seq   int
+	told  string
+	reply string
 }
 
 // linesMost is how many call lines a run keeps (lines).
@@ -1443,9 +1451,9 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 		log.Printf("claude: a new Claude Code is told the whole conversation: %d messages, %d images, the last turn marked as the one to answer", len(req.Messages), countImages(req.Messages))
 	}
 	if req.appendPrompt {
-		// pasted, the caller's instructions lose their cache mark (the
-		// paste is one text), and every new run wrote them to the cache
-		// anew: Claude Code's auto mode classifier, 80k tokens an ask with
+		// pasted in the first message, the caller's instructions carry no
+		// cache mark (the paste is one text), so every new run wrote them to
+		// the cache anew: Claude Code's auto mode classifier, 80k tokens an ask with
 		// 1,197 read (#2432), and a conversation's turn after a one-off
 		// first one, or after a client changed a reply, 7,290 written and
 		// 1,273 read of 8,565 (m4rs0n on Discord). After Claude Code's
@@ -2922,7 +2930,7 @@ func (b *subscriptionBridge) supersede(req *Request, run *subscriptionRun) {
 			}
 		}
 	}
-	want := historyKey(req.Messages)
+	want, under := historyKey(req.Messages), systemKey(req)
 	b.mu.Lock()
 	var runs []*subscriptionRun
 	for _, r := range b.runs {
@@ -2945,7 +2953,7 @@ func (b *subscriptionBridge) supersede(req *Request, run *subscriptionRun) {
 		for id := range r.lines {
 			mine = mine || named[id]
 		}
-		again := !r.closed && r.told != "" && r.told == want
+		again := !r.closed && r.told != "" && r.told == want && r.under == under
 		if again {
 			r.resent = true
 		}
@@ -3234,9 +3242,11 @@ type savedSession struct {
 	backKey  string
 	backLine string
 	backMsg  string
-	// told is the history before its turn, and started when the run began:
-	// retryBranch uses them to choose the latest matching saved turn
+	// told is the history before its turn, under the system prompt it was
+	// asked under (systemKey), and started when the run began: retryBranch
+	// uses them to choose the latest matching saved turn
 	told    string
+	under   string
 	started time.Time
 	loose   *looseTurn
 	tools   map[string]bool // the tools its agent was told of
@@ -3425,7 +3435,7 @@ func (b *subscriptionBridge) shelveStopped(run *subscriptionRun, at time.Time, p
 	}
 	sid, sessions := run.sessionID, slices.Clone(run.sessions)
 	conv, backKey, backLine, backMsg := run.convKey, run.backKey, run.backLine, run.backMsg
-	told, started := run.told, run.started
+	told, under, started := run.told, run.under, run.started
 	tui, appended, lean, prefix := run.tui, run.appended, run.lean, run.cachePrefix
 	tools := maps.Clone(run.tools)
 	lines, seq := newestLines(run.lines, linesMost), run.lineSeq
@@ -3438,7 +3448,7 @@ func (b *subscriptionBridge) shelveStopped(run *subscriptionRun, at time.Time, p
 		go old.discard()
 	}
 	s := &savedSession{session: sid, sessions: sessions, owner: run.owned(), conv: conv, key: key,
-		backKey: backKey, backLine: backLine, backMsg: backMsg, told: told, started: started,
+		backKey: backKey, backLine: backLine, backMsg: backMsg, told: told, under: under, started: started,
 		tools: tools, at: at, tui: tui, appended: appended, cachePrefix: prefix, lean: lean}
 	s.lines, s.lineSeq = lines, seq
 	b.shelf[key] = s
@@ -3630,9 +3640,11 @@ func (r *subscriptionRun) noteLines(uuid, model, msg string, ids []string) {
 	}
 	r.lineSeq++
 	for _, id := range ids {
-		// the conversation its reply answered, kept as the run parked on
-		// the call before its line was read (park)
-		r.lines[id] = callLine{uuid: uuid, seq: r.lineSeq, told: r.lines[id].told}
+		// the conversation its reply answered and the reply's key, kept as
+		// the call was shown before its line was read (emit, park)
+		l := r.lines[id]
+		l.uuid, l.seq = uuid, r.lineSeq
+		r.lines[id] = l
 	}
 	if len(r.lines) > linesMost {
 		for id, l := range r.lines {
@@ -3693,10 +3705,19 @@ func (b *subscriptionBridge) branch(req *Request, owner string) (*savedSession, 
 	// AgentSummary) drops the assistant messages whose calls have no
 	// result yet, and keeps the words before them: the last reply has no
 	// call to find a line by (#6128). It is the reply of a run that waits
-	// on its calls, found by the conversation before it, and the branch
-	// is cut before the reply's first call, after the words.
+	// on its calls, found by the conversation before it, the system prompt
+	// and those words, and the branch is cut before the reply's first
+	// call, after the words. By the conversation alone it was any reply
+	// with a call to the same conversation: a client that leaves its
+	// finished calls out lost its last reply, the session cut before the
+	// calls that led to it, and one of two conversations begun with the
+	// same message went on in the other's session, under its system prompt
+	// (#11896).
 	pending := len(calls) == 0
-	told := historyKey(msgs[:k])
+	told, reply := historyKey(msgs[:k]), ""
+	if pending {
+		reply = replyKey(req, msgs[k:i])
+	}
 	// what a gateway that ended left (#6292): the calls of a run it
 	// shelved are on the shelf with its session
 	b.loadShelf()
@@ -3731,7 +3752,7 @@ func (b *subscriptionBridge) branch(req *Request, owner string) (*savedSession, 
 		if pending {
 			for id, l := range lines {
 				switch {
-				case l.told != told:
+				case l.told != told || l.reply != reply:
 				case l.uuid == "":
 					unread = append(unread, id)
 					if seq == 0 || l.seq < seq {
@@ -3745,7 +3766,7 @@ func (b *subscriptionBridge) branch(req *Request, owner string) (*savedSession, 
 			// already read is a surer place.
 			slices.Sort(unread)
 			for _, l := range lines {
-				if l.uuid != "" && l.told == told && (at == "" || l.seq < seq) {
+				if l.uuid != "" && l.told == told && l.reply == reply && (at == "" || l.seq < seq) {
 					at, seq, said = l.uuid, l.seq, l.told
 					unread = nil
 				}
@@ -3853,7 +3874,8 @@ func endedLatestFirst(ended map[*subscriptionRun]time.Time) []*subscriptionRun {
 // cache has it, so the retry's own run reads the history from the cache
 // and is told only the turn, as a turn after an unshelve is. nil when no
 // busy run of the owner is answering this very turn (the request it heard
-// is this one, message for message), or the copy can't be
+// is this one, message for message, under the same system prompt: another
+// agent's conversation may begin with the same words), or the copy can't be
 // made: a client's own cache marks, a session taken back or being taken
 // back (rewound, rewinding), a run started for the turn (its session has
 // no line or reply from before it to cut at), or no session on disk.
@@ -3865,7 +3887,7 @@ func (b *subscriptionBridge) retryBranch(req *Request, owner string) *savedSessi
 		return nil
 	}
 	b.loadShelf()
-	keys, want := conversationKeys(owner, req.Messages), historyKey(req.Messages)
+	keys, want, under := conversationKeys(owner, req.Messages), historyKey(req.Messages), systemKey(req)
 	b.mu.Lock()
 	runs := make([]*subscriptionRun, 0, len(b.runs))
 	for _, run := range b.runs {
@@ -3901,7 +3923,7 @@ func (b *subscriptionBridge) retryBranch(req *Request, owner string) *savedSessi
 		// the very turn, not one that goes on from it (follows): a turn
 		// whose reply the client has is no retry of it
 		busy := (gone || !run.closed) && run.rewinding == nil && !run.rewound && run.lean == req.leanPrompt &&
-			!run.clientMarks && (run.tui || run.keepsPrint() || !wantTUI(req)) && run.told == want
+			!run.clientMarks && (run.tui || run.keepsPrint() || !wantTUI(req)) && run.told == want && run.under == under
 		sid, sessions, backLine, backMsg, appended, tui, prefix := run.sessionID, slices.Clone(run.sessions), run.backLine, run.backMsg, run.appended, run.tui, run.cachePrefix
 		unpasted := run.keepsPrint()
 		backKey := run.backKey
@@ -3935,14 +3957,14 @@ func (b *subscriptionBridge) retryBranch(req *Request, owner string) *savedSessi
 		s.mu.Lock()
 		gone, sid, conv, sessions := s.gone, s.session, s.conv, slices.Clone(s.sessions)
 		backKey, backLine, backMsg := s.backKey, s.backLine, s.backMsg
-		started, told := s.started, s.told
+		started, told, saidUnder := s.started, s.told, s.under
 		tui, appended, lean, prefix := s.tui, s.appended, s.lean, s.cachePrefix
 		s.mu.Unlock()
 		if started.IsZero() {
 			started = s.at
 		}
 		if gone || sid == "" || conv == "" || !slices.Contains(keys, conv) || backLine == "" && backMsg == "" || len(sessions) == 0 ||
-			told != want || lean != req.leanPrompt || !tui && wantTUI(req) {
+			told != want || saidUnder != under || lean != req.leanPrompt || !tui && wantTUI(req) {
 			continue
 		}
 		if found != nil && !started.After(at) {
@@ -4815,15 +4837,17 @@ func historyKey(msgs []Message) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// heard keeps the conversation of the request the run now answers.
-func (r *subscriptionRun) heard(msgs []Message) {
-	key, runs := historyKey(msgs), heardRuns(msgs, true)
+// heard keeps the conversation of the request the run now answers, and the
+// system prompt it is asked under.
+func (r *subscriptionRun) heard(req *Request) {
+	msgs := req.Messages
+	key, runs, under := historyKey(msgs), heardRuns(msgs, true), systemKey(req)
 	opening := ""
 	if len(msgs) > 0 {
 		opening = historyKey(msgs[:1])
 	}
 	r.mu.Lock()
-	r.told, r.toldRuns, r.opening = key, runs, opening
+	r.told, r.toldRuns, r.opening, r.under = key, runs, opening, under
 	r.mu.Unlock()
 }
 
@@ -5171,10 +5195,8 @@ func cleanClaudeEnvTTL(env []string, ttl string) []string {
 		// still names a scratchpad in its environment (2.1.334). The caller's
 		// tools then put files there, and removeSession deletes them (#8651)
 		"CLAUDE_CODE_DISABLE_ARTIFACT=1",
-		// the cache kept as the user picked (claudeRunTTL), stated so that
-		// the marks magpie puts in the first message (renderClaudePrompt,
-		// Request.cacheTTL) are the same: Anthropic refuses a 1h mark after
-		// a 5m one
+		// the cache kept as the user picked (claudeRunTTL), stated for Claude
+		// Code's own prompt caching
 		"CLAUDE_CODE_PROMPT_CACHE_TTL="+ttl)
 }
 
@@ -5305,13 +5327,18 @@ func (r *subscriptionRun) emit(ev Event) {
 		switch ev.Kind {
 		case KStart: // a reply begins
 			r.shown, r.unended = nil, true
+			r.saying = replySaid(r.under)
 		case KText:
+			if r.saying != nil {
+				sayWords(r.saying, ev.Text)
+			}
 			if r.adviceReq != nil {
 				r.adviceSaid = append(r.adviceSaid, ev.Text)
 			}
 		case KStop, KError:
 			r.unended = false
 		case KToolStart:
+			first := len(r.shown) == 0
 			r.shown = append(r.shown, shownCall{id: ev.ID, name: ev.Name})
 			// The call answers the conversation the run last heard from
 			// the moment it is shown, not from park: a side request that
@@ -5325,6 +5352,9 @@ func (r *subscriptionRun) emit(ev Event) {
 					l.seq = r.lineSeq
 				}
 				l.told = r.told
+				if first && r.saying != nil {
+					l.reply = replySum(r.saying)
+				}
 				r.lines[ev.ID] = l
 			}
 		case KToolArgs:
@@ -6771,21 +6801,14 @@ func renderClaudePromptAt(req *Request, split int) ([]map[string]any, error) {
 		text.WriteString(envNote(req))
 		text.WriteString(toolChoiceAsk(req))
 		text.WriteString("\n</external_system_instructions>\n\n")
-		// The caller's instructions are a block of their own, marked for the
-		// cache: Claude Code marks only the end of the message, so with them
-		// in one block with the conversation a request whose messages differ
-		// (the next item of a batch, a new conversation under the same
-		// instructions) found nothing cached past Claude Code's own prompt.
-		// The mark's TTL is the one Claude Code uses (runMark): Anthropic
-		// refuses a 1h mark after a 5m one.
-		block := map[string]any{"type": "text", "text": text.String()}
-		if req.clientCache == nil {
-			block["cache_control"] = req.runMark()
-		}
-		blocks = append(blocks, block)
+		// The caller's instructions stay in a block of their own ahead of the
+		// conversation. When clientCache == nil, Claude Code's own prompt
+		// caching stays on and may use all four of Anthropic's cache_control
+		// slots from a run's second request on, so magpie adds no mark here
+		// (#7420).
+		blocks = append(blocks, map[string]any{"type": "text", "text": text.String()})
 		text.Reset()
 	}
-	instructions := len(blocks) - 1
 	chunk := -1
 	offered := offeredTools(req.Tools)
 	// A conversation with replies in it is told in two parts: the turns
@@ -6836,7 +6859,7 @@ func renderClaudePromptAt(req *Request, split int) ([]map[string]any, error) {
 		}
 		if c := req.clientCache; c != nil && c.own != nil {
 			// magpie's own blocks and marks of a one-shot text (ownMarks),
-			// kept as long as Claude Code keeps its cache (runMark)
+			// kept as long as the run's cache is (runMark)
 			parts = c.own.cut(i, parts, cacheTTL(req.runMark()))
 		}
 		if len(parts) > 0 {
@@ -6868,14 +6891,14 @@ func renderClaudePromptAt(req *Request, split int) ([]map[string]any, error) {
 	case split > 0:
 		text.WriteString("</current_turn>")
 	}
-	// The one mark a run's first message may have (Claude Code keeps three
-	// of Anthropic's four) moves from the instructions to the history's
-	// last whole chunk, which holds them too: a later run started anew for
-	// the same conversation, as after a change of tools or a turn that
-	// missed its run, reads the history this one wrote, found within
-	// Anthropic's 20-block lookback, instead of writing all of it again.
-	// The turn to answer is never chunked when there is a history: a later
-	// run whose history ends further on tells those messages in it.
+	// With client marks (req.clientCache != nil: X-Magpie-Cache-Marks: client
+	// or classifierClientCache, where -p sets DISABLE_PROMPT_CACHING=1 so
+	// Claude Code adds no marks of its own), put a bridge mark on the
+	// history's last whole chunk whenever a slot is free, so a later run
+	// started anew for the same conversation can read it within Anthropic's
+	// 20-block lookback. On the default path (clientCache == nil), Claude
+	// Code's own caching stays on and uses all four slots from the second
+	// request on, so magpie leaves the first message unmarked (#7420).
 	if c := req.clientCache; c != nil {
 		c.fresh = true
 		if chunk >= 0 && c.count < 4 && blocks[chunk]["cache_control"] == nil {
@@ -6887,11 +6910,6 @@ func renderClaudePromptAt(req *Request, split int) ([]map[string]any, error) {
 			}
 			blocks[chunk]["cache_control"] = cacheMark(ttl)
 		}
-	} else if chunk >= 0 {
-		if instructions >= 0 {
-			delete(blocks[instructions], "cache_control")
-		}
-		blocks[chunk]["cache_control"] = req.runMark()
 	}
 	return closeBlocks(blocks, &text), nil
 }
@@ -7020,14 +7038,13 @@ const compactInWordsAsk = "This request asks for a summary of the conversation, 
 // appendsPrompt: a new run for req gives the caller's instructions after
 // Claude Code's own system prompt (--append-system-prompt-file), not in
 // its first message. Every run in the interactive mode, which pastes its
-// first message as one text, without the mark renderClaudePrompt puts on
-// the instructions' block: there, a run started anew for the same
+// first message as one text: there, a run started anew for the same
 // instructions (the next one-off ask, a conversation's turn after a
 // one-off first one, a turn whose run was lost) read nothing past Claude
 // Code's own prompt. A run resuming a session is given them as the
 // session's run was (savedSession.appended). A lean run has them as its
 // system prompt already, a client's own marks keep theirs, and -p keeps
-// the mark.
+// the instructions in the first message.
 func appendsPrompt(req *Request, binary claudeCLI) bool {
 	return !req.leanPrompt && req.clientCache == nil &&
 		withoutBillingHeader(req.System)+callerContext(req.Messages)+envNote(req)+toolChoiceAsk(req) != "" && claudePrintWhy(req, binary) == ""
@@ -7131,9 +7148,9 @@ func cacheMark1h() map[string]string {
 	return map[string]string{"type": "ephemeral", "ttl": "1h"}
 }
 
-// runMark is the prompt-cache mark on what magpie gives a run: kept as
-// long as Claude Code's own (Request.cacheTTL, given to the run by
-// cleanClaudeEnvTTL), since Anthropic refuses a 1h mark after a 5m one.
+// runMark is the prompt-cache mark on what magpie itself marks in a run's
+// first message (ownMarks, where Claude Code's own marks are off): kept as
+// long as the run's cache is (Request.cacheTTL).
 func (r *Request) runMark() map[string]string {
 	if r.cacheTTL == "5m" {
 		return cacheMark("5m")
@@ -7700,7 +7717,7 @@ func (b *subscriptionBridge) match(req *Request) (*subscriptionRun, []Part, stri
 			h := sha256.New()
 			hashMessages(h, req.Messages, func(int) { before[hex.EncodeToString(h.Sum(nil))] = true })
 		}
-		run, named, w := b.remap(req.Model, calls, fresh, before)
+		run, named, w := b.remap(req, calls, fresh, before)
 		if run != nil {
 			return run, named, byRemap
 		}
@@ -7720,8 +7737,9 @@ func (b *subscriptionBridge) match(req *Request) (*subscriptionRun, []Part, stri
 // turn's, one for one in the same order, each the same tool with the same
 // arguments. Only one may be: two conversations that are the same so far,
 // down to their calls, would have their results told to either, and a new
-// run is started instead. The results are returned named by the run's ids.
-func (b *subscriptionBridge) remap(model string, calls, fresh []Part, before map[string]bool) (*subscriptionRun, []Part, string) {
+// run is started instead, unless one alone of them was asked under the
+// request's system prompt (#11896). The results are returned named by the run's ids.
+func (b *subscriptionBridge) remap(req *Request, calls, fresh []Part, before map[string]bool) (*subscriptionRun, []Part, string) {
 	if len(calls) == 0 {
 		return nil, nil, noRunWaiting
 	}
@@ -7743,12 +7761,14 @@ func (b *subscriptionBridge) remap(model string, calls, fresh []Part, before map
 		runs = append(runs, run)
 	}
 	b.mu.Unlock()
+	model, under := req.Model, systemKey(req)
 	why := noRunWaiting
 	var found *subscriptionRun
-	var ids []string // the run's id for each of calls
+	var ids []string            // the run's id for each of calls
+	mine, twice := false, false // found is under the request's system prompt; another is found no less
 	for _, run := range runs {
 		run.mu.Lock()
-		shown, told := slices.Clone(run.shown), run.told
+		shown, told, own := slices.Clone(run.shown), run.told, run.under == under
 		waiting := !run.closed && !run.parkedAt.IsZero() && (run.model == "" || model == "" || run.model == model)
 		run.mu.Unlock()
 		if !waiting || len(shown) != len(calls) {
@@ -7767,13 +7787,21 @@ func (b *subscriptionBridge) remap(model string, calls, fresh []Part, before map
 			why = historyChanged
 			continue
 		}
-		if found != nil {
-			return nil, nil, ambiguousCalls
+		if found != nil && own == mine {
+			twice = true
+			continue
 		}
+		if found != nil && mine {
+			continue
+		}
+		mine, twice = own, false
 		found, ids = run, make([]string, len(shown))
 		for n, c := range shown {
 			ids[n] = c.id
 		}
+	}
+	if twice {
+		return nil, nil, ambiguousCalls
 	}
 	if found == nil {
 		return nil, nil, why
@@ -9840,7 +9868,7 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 		return refuse(code, name+": "+err.Error()), err.Error()
 	}
 	cacheDropped(w, req)
-	run.heard(req.Messages)
+	run.heard(req)
 	// a caller gone before the reply is whole won't carry it on: its agent
 	// is stopped at once, not left to answer no one and wait on tool calls
 	// it never handed over

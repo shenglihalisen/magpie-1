@@ -105,6 +105,7 @@ async function go(p, v) {
     }
   }
   await on(p, v);
+  await p.evaluate(() => new Promise((r) => requestAnimationFrame(() => r()))); // the page before is noted in the next frame
   await rests(p, 1);
 }
 
@@ -134,6 +135,27 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await go(p, "usage");
       await back(p);
       await on(p, "providers");
+      await back(p);
+      await on(p, "agents");
+      await leaves(p);
+      assert.deepEqual(p.errors, []);
+    });
+
+    // a busy magpie draws no frame between two presses: each entry says where
+    // it is all the same, and Forward isn't taken for a Back
+    run("two Backs and a Forward within a frame", async (start) => {
+      const p = await start();
+      for (const v of ["providers", "sessions", "settings"]) await go(p, v);
+      await p.evaluate(() => { window.testFrames = []; window.testDraws = requestAnimationFrame; window.requestAnimationFrame = (f) => testFrames.push(f); });
+      await back(p);
+      await on(p, "sessions");
+      await back(p);
+      await on(p, "providers");
+      await p.goForward();
+      await p.waitForTimeout(300);
+      await on(p, "providers");
+      await p.evaluate(() => { window.requestAnimationFrame = testDraws; testFrames.forEach((f) => testDraws(f)); });
+      await rests(p, 1);
       await back(p);
       await on(p, "agents");
       await leaves(p);
@@ -216,8 +238,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await p.evaluate(() => show("groups"));
       await on(p, "groups");
       const v = p.locator("#view-groups, #view-routing").locator("visible=true").first();
-      const closes = async (open, shown) => {
+      const closes = async (open, shown, item) => {
         await v.locator(open).first().click();
+        if (item != null) await p.locator(".row-menu .rm-item").nth(item).click(); // a menu opened
         await v.locator(shown).first().waitFor();
         await rests(p, 1);
         await back(p);
@@ -226,7 +249,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       };
       await closes(".rt-gselect", ".rt-gsel");
       await closes(".rt-gimportbtn", ".rt-gimport");
-      await closes(".rt-gnew", ".rt-gedit");
+      await closes(".rt-gnew", ".rt-gedit", 1); // New group's menu: Standard
       await back(p);
       await on(p, "routing");
       await back(p);

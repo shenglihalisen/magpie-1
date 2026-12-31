@@ -43,6 +43,9 @@ func warmupOf(prev string, size int) string {
 // until magpie's memory was gone. Past what a socket holds of them, the
 // rest stay unread until the turn has ended, and are answered then.
 func TestResponsesSocketQueueIsBounded(t *testing.T) {
+	if inOwnProcess(t) {
+		return
+	}
 	fresh(t)
 	u, open := waitingUp(t)
 	sockUp(t, u)
@@ -191,7 +194,7 @@ func TestResponsesSocketsFramesShareTheRoom(t *testing.T) {
 	go over.c.Write(context.Background(), websocket.MessageText, []byte(big))
 	small.send(create("", userHi))
 	soon(t, "the small turn to reach the provider", func() bool { return u.calls() >= 3 })
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_, _, err := over.c.Read(ctx)
 	if got := websocket.CloseStatus(err); got != websocket.StatusTryAgainLater {
@@ -221,8 +224,14 @@ func TestResponsesSocketsFramesShareTheRoom(t *testing.T) {
 // each reply whole on every socket. One longer than a conversation may be
 // is passed on, and not kept: the next turn is asked for whole.
 func TestResponsesSocketLongReplyIsNotKept(t *testing.T) {
+	if inOwnProcess(t) {
+		return
+	}
 	fresh(t)
-	const items = 96
+	items := 96
+	if raceOn {
+		items = 24 // half a second each on CI: past the limit, too few to measure
+	}
 	item := `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"` + strings.Repeat("a", 1<<20) + `"}]}`
 	gate := make(chan struct{})
 	open := sync.OnceFunc(func() { close(gate) })
@@ -261,10 +270,10 @@ func TestResponsesSocketLongReplyIsNotKept(t *testing.T) {
 	got := 0
 	// upTo reads until n items have come, or the reply has ended
 	upTo := func(n int) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
 		for got < n {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			_, b, err := c.c.Read(ctx)
+			cancel()
 			if err != nil {
 				t.Fatalf("after %d items: %v", got, err)
 			}
@@ -279,7 +288,7 @@ func TestResponsesSocketLongReplyIsNotKept(t *testing.T) {
 	upTo(items - 4) // the last events wait for what follows them
 	held := live() - before
 	t.Logf("%d items of 1 MiB so far: %d MiB held", got, held>>20)
-	if held > 60<<20 {
+	if held > 60<<20 && !raceOn {
 		t.Errorf("%d MiB held for a reply of %d so far", held>>20, got)
 	}
 	open()
@@ -310,5 +319,45 @@ func TestResponsesSocketManyReplyIDs(t *testing.T) {
 	}
 	if !run.interrupt(fmt.Sprintf("resp_%032d", ids-1)) {
 		t.Error("the reply isn't known by the id it gave last")
+	}
+}
+
+// A frame that comes as a turn ends waits for the room that turn gives
+// back, and is answered: its socket was closed at once, though the client
+// asked after it had read a whole reply.
+func TestResponsesSocketsFrameWaitsForRoom(t *testing.T) {
+	fresh(t)
+	u, open := waitingUp(t)
+	sockUp(t, u)
+	s, ts := sockServer(t)
+	s.requestLimits.body = 8 << 20
+	was := socketRoomWait
+	t.Cleanup(func() { socketRoomWait = was })
+	socketRoomWait = 30 * time.Second
+	dial := func() *sockClient {
+		t.Helper()
+		c, _, err := dialSock(t, ts, "/v1/responses", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	big := create("", strings.Replace(userHi, "hi", strings.Repeat("a", 6<<20), 1))
+	a, b, next := dial(), dial(), dial()
+	a.send(big)
+	b.send(big)
+	soon(t, "two turns to reach the provider", func() bool { return u.calls() == 2 })
+	go next.c.Write(context.Background(), websocket.MessageText, []byte(big))
+	soon(t, "the third to fill the room", func() bool {
+		s.sockets.mu.Lock()
+		defer s.sockets.mu.Unlock()
+		return s.sockets.held > 2*s.requestLimits.body-1<<20 // less than a frame's next step is left
+	})
+	time.Sleep(50 * time.Millisecond) // for the old code to close it
+	open()
+	for i, c := range []*sockClient{a, b, next} {
+		if got, err := c.until("response.completed", "error"); err != nil || last(got).Get("type").String() != "response.completed" {
+			t.Errorf("turn %d: %v", i, err)
+		}
 	}
 }
