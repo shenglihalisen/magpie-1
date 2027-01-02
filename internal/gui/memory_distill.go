@@ -49,7 +49,7 @@ func readDistill() (*distillView, error) {
 		return nil, err
 	}
 	st.Done, st.Cursors, st.DreamCut, st.Strikes = nil, nil, nil, nil // the marks, cursors and strikes are the run's, not the page's
-	release := provider.Unwaited() // shown, not asked: no wait for an account never read (#12168)
+	release := provider.Unwaited()                                    // shown, not asked: no wait for an account never read (#12168)
 	auto := distillAuto()
 	release()
 	v := &distillView{State: st, Auto: auto, Models: []modelRef{}, Running: memdistill.Running() && !memdistill.Dreaming(), Dreaming: memdistill.Dreaming(), Ranges: memdistill.Ranges}
