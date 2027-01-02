@@ -35,6 +35,14 @@ func codeNamed(c byte) bool {
 	return c >= 0x80 || c == '_' || c == '.' || c == '-' || c >= '0' && c <= '9' || c|0x20 >= 'a' && c|0x20 <= 'z'
 }
 
+// codeNames is codeNamed of every byte.
+var codeNames = func() (t [256]bool) {
+	for c := range t {
+		t[c] = codeNamed(byte(c))
+	}
+	return
+}()
+
 // typedRe is a name with its type after it, what is before the equals sign in
 // password: string = "x", password: Optional[str] = "x", let password: &'static
 // str = "x", var password string = "x" and DECLARE @password VARCHAR(50) = 'x'.
@@ -162,8 +170,10 @@ func nameInCode(head string) string {
 
 // codeValueSpans are the texts in quotes that code gives a name with a secret's
 // word in it, where the rules see no equals sign or colon right between the two.
-func codeValueSpans(s string) []span {
+func codeValueSpans(s string, words *textWords) []span {
 	var vs []mdValue
+	// labels are the label words s has: a name in it has no other
+	var labels []string
 	for i := 0; i < len(s); {
 		n := strings.IndexAny(s[i:], "\"'`")
 		if n < 0 {
@@ -184,8 +194,13 @@ func codeValueSpans(s string) []span {
 		if j == 0 || strings.IndexByte("=>|?:,", s[j-1]) < 0 {
 			continue
 		}
+		if labels == nil {
+			if labels = words.ofFold(labelWords()); labels == nil {
+				break
+			}
+		}
 		head := s[max(0, j-maxLabel):j]
-		if !containsAny(lowerASCII(head), labelWords()) {
+		if !containsAny(words.lowered()[j-len(head):j], labels) {
 			continue
 		}
 		end, ok := codeText(s, q, q-open)
@@ -193,7 +208,7 @@ func codeValueSpans(s string) []span {
 			continue
 		}
 		name := nameInCode(head)
-		if low := lowerASCII(name); !containsAny(low, labelWords()) || strings.Contains(low, "tokeniz") {
+		if low := lowerASCII(name); !containsAny(low, labels) || strings.Contains(low, "tokeniz") {
 			continue // tokenizer == "llama-v3" is a model's
 		}
 		vs = append(vs, mdValue{name: name, sep: "=", a: q + 1, b: end, kind: labelKindOf(name)})

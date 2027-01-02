@@ -815,6 +815,8 @@ type InstructionsView struct {
 	Shared string              `json:"shared"` // the first set on's text (sharedSet)
 	Sets   []SetView           `json:"sets"`
 	Agents []AgentInstructions `json:"agents"`
+	// TakeEdits is Instructions.TakeEdits
+	TakeEdits bool `json:"takeEdits"`
 }
 
 // SetView is one set of shared instructions as the page shows it.
@@ -863,7 +865,7 @@ func readInstructions(api bool) (*InstructionsView, error) {
 // through every agent's folders, in WSL too, which one read of the Library
 // did three times over (#1624).
 func (l *Library) instructionsView(targets []*Target, asleep []*agent.Agent) *InstructionsView {
-	v := &InstructionsView{Agents: []AgentInstructions{}}
+	v := &InstructionsView{Agents: []AgentInstructions{}, TakeEdits: l.Instructions.TakeEdits}
 	if !l.api || !l.managed(l.sharedSet()) {
 		v.Shared = setText(l.sharedPath())
 	}
@@ -891,10 +893,12 @@ func (l *Library) instructionsView(targets []*Target, asleep []*agent.Agent) *In
 		ai := AgentInstructions{Agent: id, Name: t.Agent.Name, Icon: t.Agent.Icon, Path: t.Instructions,
 			On: slices.Contains(l.Instructions.Agents, id), Extra: l.extraShown(id), Profile: t.Profile, SharedBy: t.SharedBy}
 		file := instrText(t)
-		if o := own(file); o != "" {
+		if o, _ := rtkApart(own(file)); o != "" {
 			ai.Own = strings.Count(o, "\n") + 1
 		}
 		if _, have, _, ok := split(file); ok && have != l.wantedIn(t, targets) && !l.isSetFile(t.Instructions) {
+			ai.Edited = true
+		} else if len(l.instrEdited(t, targets)) > 0 {
 			ai.Edited = true
 		}
 		if t.Override != "" && readText(t.Override) != "" {
@@ -1003,6 +1007,12 @@ type InstructionsChange struct {
 	// Rewrite writes magpie's part again into these agents' files, over
 	// edits made there.
 	Rewrite []string `json:"rewrite,omitempty"`
+	// Take takes the edits made in these agents' files into the library's
+	// texts, for every agent to get them.
+	Take []string `json:"take,omitempty"`
+	// TakeEdits is whether that is done by itself from now on
+	// (Instructions.TakeEdits).
+	TakeEdits *bool `json:"takeEdits,omitempty"`
 	// The sets: texts by set, a set to switch on alone, one to add (id
 	// and name), one to rename and one to remove; sets switched on or off,
 	// and the agents a set is for (none, or every agent switched on, is
@@ -1042,6 +1052,15 @@ func changeInstructions(f func(l *Library) error) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	l.rememberSubs()
+	// what the agents changed in their files is read before the change, as
+	// the texts it is to are the ones of before it (instr_take.go)
+	var all []*Target
+	var edits *mainEdits
+	if l.Instructions.TakeEdits {
+		all = Targets()
+		edits = l.readMainEdits(all)
+	}
 	if err := f(l); err != nil {
 		return nil, err
 	}
@@ -1053,7 +1072,15 @@ func changeInstructions(f func(l *Library) error) (*Result, error) {
 	if b == nil {
 		b = newBackups()
 	}
-	all := Targets()
+	switch {
+	case all == nil:
+		all = Targets()
+		edits = l.readMainEdits(all) // turned on by this change
+	case !l.Instructions.TakeEdits:
+		edits = nil // turned off by it
+	}
+	l.putMainEdits(edits, b, res)
+	l.takeInstrEdits(all, b, res)
 	for _, t := range all {
 		l.syncInstructions(t, all, b, res, false)
 	}
@@ -1073,6 +1100,19 @@ func saveInstructions(c InstructionsChange, api bool) (*Result, error) {
 			l.api = true
 			if err := l.apiTakes(c); err != nil {
 				return err
+			}
+		}
+		if c.TakeEdits != nil {
+			l.Instructions.TakeEdits = *c.TakeEdits
+		}
+		// the agents' own edits first, for what else the change does to be
+		// done to the texts with them
+		if len(c.Take) > 0 {
+			all := Targets()
+			for _, id := range c.Take {
+				if err := l.takeFile(id, all); err != nil {
+					return err
+				}
 			}
 		}
 		// what each twin's own text becomes is settled before anything is
@@ -1134,6 +1174,7 @@ func saveInstructions(c InstructionsChange, api bool) (*Result, error) {
 		}
 		for _, id := range c.Rewrite {
 			l.applied(id).InstrHash = ""
+			l.rewriteSubs(id, Targets())
 		}
 		return nil
 	})
@@ -1203,7 +1244,8 @@ func (l *Library) twinExtrasToDrop(c InstructionsChange) ([]string, error) {
 // file into the library: they are added to the first set on for the agent
 // (or the first set, switched on for it), taken out of the file (which is
 // kept aside first), and the agent gets that set from then on — so what
-// it reads is what it read before.
+// it reads is what it read before. What rtk wrote into the file is not the
+// user's and stays in it (rtkApart).
 func ImportInstructions(id string) (*Result, error) { return ImportInstructionsInto(id, "", "") }
 
 // ImportInstructionsInto is ImportInstructions into the set to, or into a
@@ -1231,8 +1273,11 @@ func ImportInstructionsInto(id, to, fresh string) (*Result, error) {
 			return err
 		}
 		file := strings.ReplaceAll(string(raw), "\r\n", "\n")
-		mine := own(file)
+		mine, rtk := rtkApart(own(file))
 		if mine == "" {
+			if rtk != "" {
+				return fmt.Errorf("%s has only what RTK wrote in it, which stays there", t.Instructions)
+			}
 			return fmt.Errorf("%s has nothing of its own to import", t.Instructions)
 		}
 		was := slices.Clone(l.Instructions.Agents)
@@ -1278,11 +1323,10 @@ func ImportInstructionsInto(id, to, fresh string) (*Result, error) {
 			return err
 		}
 		_, block, _, ok := split(file)
-		next := ""
-		if ok {
-			next = withBlock("", block)
+		if !ok {
+			block = ""
 		}
-		err = instrSave(t, next)
+		err = instrSave(t, withBlock(rtk, block))
 		if err != nil {
 			return err
 		}
@@ -1551,6 +1595,7 @@ func KeepLinked(ctx context.Context, interval time.Duration) {
 		keepDesktopManaged()
 		// an edit made in a subagent's own file (subagent_file.go)
 		keepSubagentFiles()
+		keepTaken()
 		// a git worktree made or removed beside a project follows it
 		keepProjectTrees()
 		// Claude Code's auto-compaction beside a bili plugin magpie

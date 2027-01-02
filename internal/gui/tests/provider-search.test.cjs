@@ -13,6 +13,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { inEditor } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 // the editor folds what few need under Advanced, this field among them:
@@ -65,7 +66,7 @@ const words = {
   ja: { tick: "自分でウェブ検索する", save: "保存", more: "その他のエンドポイント", anthropic: "Anthropic URL" },
   de: { tick: "Sucht selbst im Web", save: "Speichern", more: "Weitere Endpunkte", anthropic: "Anthropic-URL" },
 };
-const note = "For a relay in front of Anthropic's or OpenAI's API: Claude Code's WebSearch and Codex's web_search and web.run go to it as sent, not through magpie's search. magpie doesn't automatically search with it for other models, but you can name it as the searcher.";
+const note = "On, Claude Code's WebSearch and Codex's web_search and web.run go to it as sent: for a relay in front of Anthropic's or OpenAI's API. Off, they go through magpie's search, except at a vendor magpie knows to search by itself. magpie doesn't automatically search with it for other models, but you can name it as the searcher.";
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
   for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) {
@@ -134,7 +135,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const url = page.locator(".editor details.more label", { hasText: w.anthropic }).locator("xpath=following-sibling::div[1]//input");
       await url.fill("https://relay.example.com");
       assert.equal(await tick.isVisible(), true, "the row comes with an Anthropic address");
-      await box(page).scrollIntoViewIfNeeded();
+      // the address has the focus, so a scroll not the reader's is put back
+      // (gui-shell.md, keepPin), Playwright's own before a click too: wheeled
+      await inEditor(page, box(page));
       await box(page).check();
       await url.fill("");
       assert.equal(await tick.isVisible(), false, "and goes with it");

@@ -26,6 +26,7 @@ import (
 
 	"github.com/yetone/magpie/internal/duplex"
 	"github.com/yetone/magpie/internal/gateway"
+	"github.com/yetone/magpie/internal/ownenv"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/update"
@@ -83,7 +84,7 @@ var webReexec atomic.Bool
 
 // webRunKey hands a run's own key to the version it restarts into, so the
 // browser's cookie still opens the page (#111).
-const webRunKey = "MAGPIE_WEB_RUNKEY"
+const webRunKey = ownenv.WebRunKey
 
 // StartWeb serves the page on addr (host:port), as the given version of
 // magpie, which keeps itself up to date as the app does. Every request needs the
@@ -231,13 +232,13 @@ const webCookieAge = 400 * 24 * time.Hour
 // MAGPIE_WEB_KEY names one — for a page kept running as a service, which
 // browsers then stay signed in to across restarts. fixed says which.
 func webKey() (key string, fixed bool, err error) {
-	if k := os.Getenv(webRunKey); k != "" {
-		os.Unsetenv(webRunKey) // the run's alone, not its children's
-		if len(k) == 32 && strings.Trim(k, "0123456789abcdef") == "" && os.Getenv("MAGPIE_WEB_KEY") == "" {
+	if k := ownenv.Get(webRunKey); k != "" {
+		ownenv.Drop(webRunKey) // the run's alone, not its children's
+		if len(k) == 32 && strings.Trim(k, "0123456789abcdef") == "" && ownenv.Get(ownenv.WebKey) == "" {
 			return k, false, nil
 		}
 	}
-	if k := os.Getenv("MAGPIE_WEB_KEY"); k != "" {
+	if k := ownenv.Get(ownenv.WebKey); k != "" {
 		if err := CheckWebKey(k); err != nil {
 			return "", false, err
 		}
@@ -316,6 +317,7 @@ func webGuard(cookie, key, where string, box boxSignIn, next http.Handler) http.
 			next.ServeHTTP(rw, r)
 			return
 		}
+		notFramed(rw.Header())
 		if q := r.URL.Query(); q.Has("k") {
 			q.Del("k")
 			u := *r.URL
@@ -424,6 +426,17 @@ func webGuard(cookie, key, where string, box boxSignIn, next http.Handler) http.
 		log.Printf("magpie web: turned away %s from %s: %s", r.URL.Path, gateway.PeerText(r), short)
 		webTurnedAwayAt(rw, r, r.URL.RequestURI(), why, where, pk)
 	})
+}
+
+// notFramed has a browser show the page in no other origin's frame. The
+// cookie comes with a frame on the same site (another port of this
+// address, a sibling name behind the same reverse proxy), so a page there
+// could hold magpie's under its own and lead the user's clicks to its
+// buttons, which webOwnPage takes as the page's own. A handler that sets a
+// policy of its own keeps X-Frame-Options.
+func notFramed(h http.Header) {
+	h.Set("X-Frame-Options", "SAMEORIGIN")
+	h.Set("Content-Security-Policy", "frame-ancestors 'self'")
 }
 
 // webAppFiles are the files webGuard serves without the key: the web app

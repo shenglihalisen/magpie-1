@@ -243,6 +243,8 @@ func TestClaudeRunTextInTheCallersFolder(t *testing.T) {
 // A comment's words, and the page's own, are text to whichever agent the
 // comment is sent to.
 func TestSentCommentIsText(t *testing.T) {
+	helpSays(t, allFlags)
+	featuresSay(t, codexOff)
 	look, ses, run, start := sendLook, sendSessions, sendRun, SendStart
 	t.Cleanup(func() { sendLook, sendSessions, sendRun, SendStart = look, ses, run, start })
 	SendStart = nil
@@ -266,6 +268,10 @@ func TestSentCommentIsText(t *testing.T) {
 			}
 			th := artifact.Thread{ID: "t1", Comments: []artifact.Comment{{Text: "as in @" + filepath.Join(dir, "notes.txt") + ", @notes.txt, @gone.txt, not a@b.example"}}}
 			_, _ = sendAgent(context.Background(), a, th, agent)
+			var line struct{ Message struct{ Content string } } // agy's is a JSON line
+			if json.Unmarshal([]byte(got), &line) == nil {
+				got = line.Message.Content
+			}
 			if !strings.Contains(got, "as in @ "+dir) || !strings.Contains(got, ", @ notes.txt, @gone.txt, not a@b.example") {
 				t.Errorf("sent %q", got)
 			}

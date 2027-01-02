@@ -917,7 +917,10 @@ body.window :is(#view-agents, #view-sessions, #view-providers, #view-routing, #v
 /* a view takes focus (tabIndex -1) only so the keys scroll it after a click;
    a ring round the whole list there marks nothing a reader can act on (#1601) */
 .view:focus { outline: none; }
-.view > .view-room { flex: none; pointer-events: none; } /* see "where the reader is" */
+/* see "where the reader is"; never the browser's scroll anchor: WebKit took
+   it for one and went down with it as a longer page came in above it, so
+   Settings' About opened at its end */
+.view > .view-room { flex: none; pointer-events: none; overflow-anchor: none; }
 /* Windows and Linux draw a classic scrollbar, arrows and all; a thin rounded
    thumb instead, like the overlay one macOS shows (left as it is there) */
 :where(body:not(.mac)) ::-webkit-scrollbar { width: 10px; height: 10px; background: transparent; }
@@ -1649,6 +1652,12 @@ body.panel .row.pref.flash { border-radius: 10px; }
 .led .who .own-badge { margin-left: 0; }
 .quota-own { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 7px; font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .quota-own .own-badge { margin-left: 0; }
+/* a ChatGPT account's Skydive allowance, apart from its Codex windows (#11412); empty where there is none to tell */
+.quota-sky { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 7px; font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.quota-sky .sky-w { display: inline-flex; flex-wrap: wrap; gap: 2px 6px; }
+.quota-sky b { color: var(--fg-2); font-weight: calc(600 + var(--ui-shift, 0)); }
+.quota-sky:empty { position: absolute; }
+.acc .aq > .quota-sky { flex-basis: 100%; order: 1; margin-top: 0; }
 .reset-ask .reset-idle { color: var(--amber); }
 /* which of an account's resets is used, the soonest unless another is picked */
 .reset-ask .reset-pick { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 2px 0 10px; font-size: 12px; color: var(--muted); }
@@ -5026,6 +5035,10 @@ body.window :is(#pvHead, #addSheet > .row-head) { top: -2px; }
 .proxy-form .proxy-group-add { flex: none; }
 @media (prefers-reduced-motion: reduce) { .proxy-members.sorting .proxy-member { transition: none; } }
 .editor :is(input.concurrency, input.queue-limit, input.queue-wait, input.first-token)[type] { width: 12em; max-width: 100%; }
+.editor .window-limit { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.editor .window-limit input.window-requests[type] { flex: 1 1 80px; min-width: 80px; } /* No limit and five figures are read whole: with no room beside its time it takes a line of its own */
+.editor .window-limit > span { flex: none; color: var(--muted); font-size: 12.5px; }
+.editor .window-limit input.window-time[type] { flex: none; width: 64px; }
 .editor input[type="number"] { -moz-appearance: textfield; }
 .editor input[type="number"]::-webkit-inner-spin-button, .editor input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 /* each of a subscription's accounts with a proxy of its own: its name
@@ -5637,6 +5650,13 @@ body:is(.mac, .web) .msheet { --msheet-pad: 24px; }
 .set-page[hidden] { display: none; }
 /* until the first draw is in (setShow in app.js): kept in the layout, unseen */
 .set-wait .set-page { visibility: hidden; }
+/* and a wait long enough to see turns a ring under the head, where a start
+   with a slow read left the page empty (AXmake110 on X); a read that failed
+   has its own line there (settingsunread.js) */
+#view-settings.set-wait { position: relative; }
+#view-settings.set-wait::after { content: ""; position: absolute; top: 88px; left: calc(50% - 9px); width: 18px; height: 18px; border-radius: 50%; border: 1.75px solid var(--line); border-top-color: var(--muted); opacity: 0; pointer-events: none; animation: spin .8s linear infinite, set-wait-in .15s var(--ease) .5s forwards; }
+@keyframes set-wait-in { to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { #view-settings.set-wait::after { animation: set-wait-in .15s var(--ease) .5s forwards; } }
 /* Settings' search: the box at the end of the tabs, on a line of its own
    when they fill it; while it holds words, each part's rows that say them
    under the part's name, and the tabs set aside */
@@ -5807,6 +5827,16 @@ body.panel #find { display: none; }
 .slot-error .sub { margin-top: 2px; color: var(--fg-2); overflow-wrap: anywhere; }
 /* a community plugin's page (pluginpages.js): its frame fills the page */
 .view.plugin-page { padding: 0; }
+/* WKWebView misses a display:none frame when the text size changes. On
+   return it paints at the old scale, leaving white along two edges (#2800).
+   Hidden plugin pages stay laid out, out of the flow and out of reach, so
+   the window's zoom reaches them and what they hold is kept. They stay
+   where the page is: a frame moved off the window has its timers slowed. */
+body.mac .view.plugin-page[hidden] {
+  display: flex !important; position: fixed; top: 0; left: 0;
+  width: var(--plugin-page-width, 100%); height: var(--plugin-page-height, 100%);
+  visibility: hidden; pointer-events: none;
+}
 .plugin-frame { flex: 1; display: block; width: 100%; min-height: 240px; border: 0; background: transparent; }
 .view.plugin-page > .slot-error { margin: 0 12px; }
 /* a plugin's panels in magpie's own pages (P5): each a card, as tall as
@@ -6264,6 +6294,8 @@ html.theming, html.theming *, html.theming *::before, html.theming *::after { tr
 .action-confirm::backdrop { background: rgba(0, 0, 0, .32); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }
 .action-confirm h2 { margin: 0 0 12px; font-size: 16px; overflow-wrap: anywhere; }
 .action-confirm p { margin: 0 0 20px; color: var(--fg-2); line-height: 1.6; white-space: pre-line; overflow-wrap: anywhere; }
+.action-confirm .confirm-also { display: flex; align-items: flex-start; gap: 8px; margin: -6px 0 20px; color: var(--fg-2); font-size: 13px; line-height: 1.5; }
+.action-confirm .confirm-also input { flex: none; margin: 3px 0 0; }
 .action-confirm .bar { display: flex; align-items: center; gap: 10px; margin: 0; }
 /* a page about to open (openKeysPage): its host as the address names it,
    then the whole address, which the reader checks before Open */
@@ -7241,8 +7273,8 @@ a.link.ag-site:focus-visible { outline: 1.5px solid var(--accent); outline-offse
 .ag-menu-cap > .ag-dot { margin-top: calc(0.8em - 3px); }
 .ag-menu-cap > span:last-child { flex: 1; min-width: 0; }
 /* Claude Desktop's "largest window only" switch (#1272): its words beside it, the hint after them */
-.ag-longest, .ag-isolated, .ag-iso-claude { cursor: pointer; }
-.ag-longest-say, .ag-isolated-say, .ag-iso-claude-say { color: var(--fg-2); }
+.ag-longest, .ag-isolated, .ag-iso-claude, .ag-sessions { cursor: pointer; }
+.ag-longest-say, .ag-isolated-say, .ag-iso-claude-say, .ag-sessions-say { color: var(--fg-2); }
 /* every fold advFold makes (Advanced, an editor's More endpoints) is a
    macOS disclosure on a line of its own above what it folds: a block,
    whatever else its classes meet (billion-context's took the toolbar's

@@ -5284,10 +5284,13 @@ type lockedWriter struct{ run *subscriptionRun }
 func (w *lockedWriter) Write(p []byte) (int, error) {
 	// the interactive mode's helper says on its own line why it ended,
 	// then Claude Code's screen row by row (claudetui.Run): the user's
-	// folders and secrets taken out (logSafe), as a one-off run's are
+	// folders and secrets taken out (logSafe), as a one-off run's are. A
+	// screen can show the conversation: none of it with Show request
+	// content off (kept_words.go)
 	if bodyHas(p, "claude-tui: ") {
+		hide := HidesRequestText()
 		for _, l := range strings.Split(string(p), "\n") {
-			if why, ok := strings.CutPrefix(l, "claude-tui: "); ok {
+			if why, ok := strings.CutPrefix(l, "claude-tui: "); ok && !(hide && strings.HasPrefix(why, "screen| ")) {
 				log.Printf("claude: %s", logSafe(why))
 			}
 		}
@@ -5811,6 +5814,16 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 			r.mu.Lock()
 			atOnce := time.Since(r.answeredAt) < sameMessageGap
 			r.mu.Unlock()
+			if len(args) == 0 || string(args) == "null" {
+				// Its input isn't written yet (#4611): it is held back
+				// from now on, so its message tells it whole even when
+				// that message is read before the call's own turn below
+				// (#12082). Marked only then, a message read first was
+				// taken for one left out and the call was told by nothing.
+				pmu.Lock()
+				unheard[id] = true
+				pmu.Unlock()
+			}
 			time.AfterFunc(callFirst, func() {
 				defer contained("a call Claude Code made before its message")
 				pmu.Lock()
@@ -9483,6 +9496,11 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 		return writeError(w, from, code, said)
 	}
 	req, err := bridgeRequest(r, from, name, body)
+	if err == nil && req.WebSearch {
+		if said := req.sitesRefused(); said != "" {
+			err = errors.New(said)
+		}
+	}
 	if err != nil {
 		return refuse(400, err.Error()), err.Error()
 	}
@@ -9616,19 +9634,25 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	}
 	// Claude Code runs its own WebSearch unless Settings asks magpie to
 	// search for every model (SearchAll), when only magpie's tool is given.
+	// Its WebSearch can't be held to the sites a client names: magpie's
+	// searches them then, and with no search of magpie's nothing does.
 	var search Tool
-	if req.WebSearch && !searching(r.Context()) && magpieSearch {
+	scoped := req
+	if req.WebSearch && !searching(r.Context()) && (magpieSearch || req.WebSearchScoped) {
 		withoutWeb := *req
 		withoutWeb.WebSearch = false
 		req = &withoutWeb
-		search = searchTool(req.Tools)
-		req.Tools = append(slices.Clone(req.Tools), search)
+		if magpieSearch || canSearch() {
+			search = searchTool(req.Tools)
+			req.Tools = append(slices.Clone(req.Tools), search)
+		}
 	}
 	// When Settings turns on SearchFetch, give a Claude Code search turn
 	// magpie's guarded web_fetch (answered in the gateway) unless this is
-	// magpie's own searcher sub-request or the client offers a fetch tool.
+	// magpie's own searcher sub-request, the client offers a fetch tool, or
+	// it held its web tools to some sites.
 	var fetch Tool
-	if name == "Claude Code" && askedWebSearch && !searching(r.Context()) && settings.Ref().SearchFetch && !clientOffersFetch(req, from, body) {
+	if name == "Claude Code" && askedWebSearch && !searching(r.Context()) && settings.Ref().SearchFetch && !clientOffersFetch(req, from, body) && !clientHoldsFetch(scoped, from, body) {
 		fetch = bridgeFetchTool(req.Tools)
 		req.Tools = append(slices.Clone(req.Tools), fetch)
 	}
@@ -9833,7 +9857,9 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 			run.readClaim, _ = r.Context().Value(readClaimKey{}).(readClaim)
 			run.adds = lateMaskOf(r.Context())
 			if search.Name != "" {
-				run.search, run.searchName = s.webSearch, search.Name
+				run.search, run.searchName = func(ctx context.Context, query string) (string, []Hit, error) {
+					return s.webSearch(withSitesOf(ctx, scoped), query)
+				}, search.Name
 			}
 			bindFetch(run)
 			if answer.Name != "" && run.tui {

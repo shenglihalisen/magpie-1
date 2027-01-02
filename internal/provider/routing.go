@@ -230,13 +230,16 @@ func SetKeepLogin(id string, keep bool) error {
 // sign-in between its accounts (Provider.SwitchOnly): Codex's requests
 // never sent through the gateway for account failover, Claude's and
 // Antigravity CLI's accounts serving no request through the gateway
-// (KeptToAgent). Off, each is as before.
+// (KeptToAgent). Antigravity (agy TUI)'s accounts, each with a home of its
+// own, go on serving. agy has one sign-in, so one of agy-cli and agy-tui
+// switches it: ticked for one, the other's is unticked. Off, each is as
+// before.
 func SetSwitchOnly(id string, on bool) error {
 	p, err := Find(id)
 	if err != nil {
 		return err
 	}
-	agy := p.ID == agyCLIID && p.IsPlugin()
+	agy := agySwitchable(p)
 	if !agy && (p.Account == nil || p.Account.Agent != p.ID || p.ID != "codex" && p.ID != "claude") {
 		return fmt.Errorf("magpie doesn't route %s's own requests for account failover", p.Name)
 	}
@@ -256,6 +259,18 @@ func SetSwitchOnly(id string, on bool) error {
 	}
 	if agy {
 		defer forgetAgyOn() // AgyOnHeld reads the keyring again once ticked
+	}
+	if on && agy {
+		other := agyTUIID
+		if p.ID == agyTUIID {
+			other = agyCLIID
+		}
+		if o, err := Find(other); err == nil && o.IsPlugin() && o.SwitchOnly {
+			o.SwitchOnly, o.AutoSwitch = false, false
+			if err := Save(*o); err != nil {
+				return err
+			}
+		}
 	}
 	return Save(*p)
 }
@@ -302,7 +317,7 @@ func SetAutoSwitch(id string, on bool) error {
 		p.AutoSwitch, p.AutoSwitchSet = on, true
 		return Save(*p)
 	}
-	if p.ID != agyCLIID || !p.IsPlugin() {
+	if !agySwitchable(p) {
 		return fmt.Errorf("magpie switches no sign-in of %s's by itself this way", p.Name)
 	}
 	if on && !p.SwitchOnly {
@@ -454,9 +469,29 @@ var usedCache struct {
 	heard map[string]heardOnly
 }
 
+// ForgetAllowances makes the next ask for any account's allowance read it
+// afresh, for a caller whose accounts are others under the same names (a
+// test's home): kept, an account past its cap in one test is held in the
+// next (#12113). Call it with no reading out (ReadsOutEnded).
+func ForgetAllowances() {
+	c := &usedCache
+	c.Lock()
+	defer c.Unlock()
+	clear(c.m)
+	clear(c.at)
+	clear(c.stale)
+	clear(c.seen)
+	clear(c.renewed)
+	clear(c.named)
+	clear(c.read)
+	clear(c.heard)
+}
+
 // firstWait is how long a request waits for an agent's allowances the
 // first time they are asked for, so the first requests after magpie
-// starts are routed by them too; later ones never wait.
+// starts are routed by them too; later ones never wait. It is counted from
+// the first who waited, for all who ask before the reading is in
+// (usagePass.waitLeft).
 var firstWait = 3 * time.Second
 
 // unwaited counts the callers under Unwaited.
@@ -1443,9 +1478,11 @@ func readAllowances(agent string) map[string]Allowance {
 	c.Unlock()
 	if !known && done != nil && unwaited.Load() == 0 {
 		pass.hurry() // begun by one that didn't wait
-		select {
-		case <-done:
-		case <-time.After(firstWait):
+		if left := pass.waitLeft(); left > 0 {
+			select {
+			case <-done:
+			case <-time.After(left):
+			}
 		}
 	}
 	c.Lock()
@@ -1456,6 +1493,30 @@ func readAllowances(agent string) map[string]Allowance {
 		return lastAllowances(agent)
 	}
 	return m
+}
+
+// Waits says whether who asks for an allowance waits for its first
+// reading now: not while it is for display (Unwaited).
+func Waits() bool { return unwaited.Load() == 0 }
+
+// FirstAskWaits says whether an ask of agent's allowances now would wait
+// for their first reading, for one about to ask several agents' to ask
+// them all at once: each waits for its own, so one after another they add
+// up (#6227).
+func FirstAskWaits(agent string) bool {
+	if !Waits() {
+		return false
+	}
+	c := &usedCache
+	c.Lock()
+	defer c.Unlock()
+	if _, known := c.m[agent]; known {
+		return false
+	}
+	if c.loading[agent] == nil {
+		return time.Since(c.at[agent]) > time.Minute
+	}
+	return c.passes[agent].waitLeft() > 0
 }
 
 // landing is how readings of an agent's accounts are taken into the

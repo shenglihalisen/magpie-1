@@ -353,7 +353,7 @@ func (s *Server) codexBackend(w http.ResponseWriter, r *http.Request) {
 		// a turn on Codex's own sign-in that masking would change goes
 		// to the model the user set for that, as written, as one through
 		// magpie's accounts does in serve (maskRouteFor)
-		if to := codexMaskRoute(r, rest, body); to != "" {
+		if to := s.codexMaskRoute(r, rest, body); to != "" {
 			body, compact := codexInputAs(withModel(body, to), true, s.nativeCompactionFor(to))
 			if compact {
 				s.codexCompact(w, r, body)
@@ -1273,6 +1273,20 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 	// (codexFallBack masks for its own route), gets the turn as written
 	// (isee1_1 on Discord); Codex's own API key is no account of magpie's
 	sentWhole := base == provider.CodexBase && codexRouteUnmasked(on)
+	// and so does a turn, or a compaction, of a project the user sends
+	// unmasked, on that key too (#10565)
+	project := ""
+	if r.Method == http.MethodPost && (rest == "/responses" || rest == "/responses/compact") {
+		if project = s.codexProject(r, on, body0); sentWhole {
+			project = ""
+		}
+	}
+	if project != "" {
+		sentWhole = true
+		var unmask func()
+		w, unmask = lateWriter(r.Context(), w) // as serve does
+		defer unmask()
+	}
 	if r.Method == http.MethodPost && !sentWhole {
 		var unmask func()
 		var err error
@@ -1284,6 +1298,9 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 		defer unmask()
 		if err != nil {
 			writeError(w, provider.Responses, maskStatus(err), err.Error())
+			if rest == "/responses" || rest == "/responses/compact" {
+				s.codexUnmasked(r, base, on, modelOf(body0), start, err)
+			}
 			return
 		}
 	}
@@ -1404,6 +1421,7 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 	var uu Usage
 	metadata := requestSessionMetadata(r.Header, body)
 	kind := requestCallKind(r.Header, metadata)
+	maskedHits.kind = kind
 	var titleReply capturedBody // bounded; ordinary streams incur no copy
 	captureTitle := false
 	effort := "" // the reasoning Codex asked for, which goes on as it is but for a key's levels
@@ -1478,7 +1496,7 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 			user = on.Account.User
 		}
 		window := cmp.Or(provider.CodexWindow(user, model), catalog.ContextOf(model))
-		tr = s.trace.beginFor(r, Route{turn: turn, window: window, dirOf: dirOf(provider.Responses, body), tools: tools, imageTurn: drawingTurnID(metadata.Turn), imageCaller: codexTurnKey(r, callerOf(r).agent), imageProvider: imageProvider, TitleLink: link, Time: start, Agent: callerOf(r).agent, Session: sessionOf(r.Header), Conv: convOf(r.Header, callerOf(r).agent, body, body), ParentSession: titleParentSession(r.Header, metadata, kind), Kind: kind, Model: model, Effort: effort, Tier: tier, Provider: "openai", Subagent: subagentPickOf(r),
+		tr = s.trace.beginFor(r, Route{turn: turn, window: window, dirOf: dirOf(provider.Responses, body), Unmasked: shortFolder(project), tools: tools, imageTurn: drawingTurnID(metadata.Turn), imageCaller: codexTurnKey(r, callerOf(r).agent), imageProvider: imageProvider, TitleLink: link, Time: start, Agent: callerOf(r).agent, Session: sessionOf(r.Header), Conv: convOf(r.Header, callerOf(r).agent, body, body), ParentSession: titleParentSession(r.Header, metadata, kind), Kind: kind, Model: model, Effort: effort, Tier: tier, Provider: "openai", Subagent: subagentPickOf(r),
 			Order: []Weighed{seat}, Tries: []Try{{ID: seat.ID, Model: model, Effort: effort, Tier: tier, Start: start}}})
 		noteChecked(r, sentWhole, maskedHits)
 		if m := noteMasked(r, "chat", maskedHits, sentOf(maskedHits, body), tr.ID, "openai", model); m != nil {
@@ -2251,7 +2269,7 @@ func (s *Server) codexReviewLead(r *http.Request, p provider.Provider, model str
 func (s *Server) codexFallBack(w http.ResponseWriter, r *http.Request, body []byte, kept *keptAlive) {
 	id := "codex/" + modelOf(body)
 	body, _ = codexInputAs(withModel(body, id), true, s.nativeCompactionFor(id))
-	s.serve(w, r.WithContext(context.WithValue(r.Context(), handedOnKey{}, kept)), provider.Responses, body)
+	s.serve(w, r.WithContext(context.WithValue(agentSent(r.Context()), handedOnKey{}, kept)), provider.Responses, body)
 }
 
 // handedOnKey carries, in a request codexFallBack hands on, what its
@@ -4576,7 +4594,7 @@ func (s *Server) codexCompact(w http.ResponseWriter, r *http.Request, body []byt
 	// stays Codex's previous one until a compaction gets through
 	prev := previousModelCompaction(r, body)
 	if msg, held := s.compactFails.held(key, model); held && !prev {
-		log.Printf("codex compaction: %s", msg)
+		log.Printf("codex compaction: %s", logWords(msg))
 		writeError(w, provider.Responses, http.StatusBadRequest, msg)
 		return
 	}
@@ -4599,7 +4617,7 @@ func (s *Server) codexCompact(w http.ResponseWriter, r *http.Request, body []byt
 		log.Printf("codex compaction: %s: %s; compacting locally", model, why)
 		return localSummary(body, why)
 	}
-	r = r.WithContext(budget)
+	r = r.WithContext(agentSent(budget))
 	r = askWhole(r)
 	r = askCompaction(r)
 	ask := func(r *http.Request, b []byte) (*recorder, compactResult, error) {
@@ -4634,7 +4652,7 @@ func (s *Server) codexCompact(w http.ResponseWriter, r *http.Request, body []byt
 		if err != nil {
 			msg = "broken off: " + err.Error()
 		}
-		log.Printf("codex compaction: %s answered %d (%s); asking again with the roles as the client sent them", who, rec.status, msg)
+		log.Printf("codex compaction: %s answered %d (%s); asking again with the roles as the client sent them", who, rec.status, logWords(msg))
 		rec, res, err = ask(askAsSent(r), body)
 	}
 	local := ""
@@ -4644,7 +4662,7 @@ func (s *Server) codexCompact(w http.ResponseWriter, r *http.Request, body []byt
 		if err != nil {
 			why = err.Error()
 		}
-		log.Printf("codex compaction: %s: %s; compacting locally", who, why)
+		log.Printf("codex compaction: %s: %s; compacting locally", who, logWords(why))
 		local = localSummary(body, why)
 		rec, res, err = &recorder{header: http.Header{}, status: 200}, compactResult{}, nil
 	}
@@ -4661,7 +4679,7 @@ func (s *Server) codexCompact(w http.ResponseWriter, r *http.Request, body []byt
 		if err != nil {
 			msg = "broken off: " + err.Error()
 		}
-		log.Printf("codex compaction: %s answered %d (%s, %d bytes); asking again with the conversation as text", who, first, msg, len(body))
+		log.Printf("codex compaction: %s answered %d (%s, %d bytes); asking again with the conversation as text", who, first, logWords(msg), len(body))
 		rec, res, err = ask(r, plainCompact(body))
 		if late() {
 			local = lateSummary()
@@ -4673,7 +4691,7 @@ func (s *Server) codexCompact(w http.ResponseWriter, r *http.Request, body []byt
 			} else {
 				_, again = compactFailure(body, rec)
 			}
-			log.Printf("codex compaction: %s answered %d again (%s); compacting locally", who, rec.status, again)
+			log.Printf("codex compaction: %s answered %d again (%s); compacting locally", who, rec.status, logWords(again))
 			local = localSummary(body, fmt.Sprintf("%s answered %d to the summary request: %s", who, first, msg))
 			rec, res, err = &recorder{header: http.Header{}, status: 200}, compactResult{}, nil
 		}
@@ -4687,7 +4705,7 @@ func (s *Server) codexCompact(w http.ResponseWriter, r *http.Request, body []byt
 		if err != nil {
 			msg = "broken off: " + err.Error()
 		}
-		log.Printf("codex compaction: %s answered %d (%s) on the model the thread is leaving; compacting locally", who, rec.status, msg)
+		log.Printf("codex compaction: %s answered %d (%s) on the model the thread is leaving; compacting locally", who, rec.status, logWords(msg))
 		local = localSummary(body, fmt.Sprintf("%s answered %d to the summary request: %s", who, rec.status, msg))
 		rec, res, err = &recorder{header: http.Header{}, status: 200}, compactResult{}, nil
 	}
@@ -4732,7 +4750,7 @@ func (s *Server) codexCompact(w http.ResponseWriter, r *http.Request, body []byt
 	}
 	if err != nil && prev {
 		who, _ := compactFailure(body, rec)
-		log.Printf("codex compaction: %s: %v on the model the thread is leaving; compacting locally", who, err)
+		log.Printf("codex compaction: %s: %s on the model the thread is leaving; compacting locally", who, logWords(err.Error()))
 		local, err = localSummary(body, who+": "+err.Error()), nil
 	}
 	if err != nil {
@@ -4771,7 +4789,7 @@ func (s *Server) codexCompact(w http.ResponseWriter, r *http.Request, body []byt
 				_, msg := compactFailure(body, prec)
 				again = fmt.Sprintf("%d: %s", prec.status, msg)
 			}
-			log.Printf("codex compaction: %s asked again as text: %s; compacting locally", who, again)
+			log.Printf("codex compaction: %s asked again as text: %s; compacting locally", who, logWords(again))
 			local = localSummary(body, who+" wrote no summary"+called+", asked again as text: "+again)
 		}
 	}

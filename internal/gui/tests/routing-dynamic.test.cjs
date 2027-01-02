@@ -3,7 +3,10 @@
 // policy controls (Objective / Minimum tier / Auto-escalate / Side-call
 // offload), "All models (*)" quick pattern button, auto-filled classifier on
 // mode switch, suspended rules notice, and explainable DynamicDecision trace
-// details. Tested in Chromium and WebKit, English and Chinese.
+// details. The Routing page's stage names the group Dynamic: MODES had no
+// entry for it, so the chip read "dynamic" and the line under the name said no
+// plugin serves this routing and requests go in their listed order. Tested in
+// Chromium and WebKit, English and Chinese; the stage's words in every language.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -32,6 +35,19 @@ const dynLanes = {
   fast: { tier: "fast", model: "c/mini", provider: "c", name: "C", score: 0.89, ttftMs: 320, tps: 120, health: 0.98, count: 1 },
 };
 
+// every routing a group can have is named, and told in one line, on the stage
+test("no group routing is without its name and line on the Routing page", async () => {
+  const src = await fs.readFile(path.join(assets, "plugins/routing/client.js"), "utf8");
+  const of = (name, close) => { const at = src.indexOf(`  const ${name} = `); assert.ok(at > 0, name); return src.slice(at, src.indexOf(close, at) + close.length); };
+  const { opts, modes, says } = new Function([of("ROUTE_OPTS", "];\n"), of("GROUP_ROUTE_OPTS", "];\n"), of("MODES", "\n  };\n"), of("MODE_SAYS", "\n  };\n"),
+    "return { opts: GROUP_ROUTE_OPTS, modes: MODES, says: MODE_SAYS };"].join("\n"))();
+  assert.ok(opts.length > 10, `${opts.length} routings`);
+  for (const [id, name] of opts) {
+    assert.equal(modes[id]?.[0], name, `MODES has no ${id || "default"} as the group's picker names it`);
+    assert.ok(says[id], `MODE_SAYS has no ${id || "default"}`);
+  }
+});
+
 const words = {
   en: {
     edit: "Edit", save: "Save", add: "Add", routing: "Routing", dynamic: "Dynamic",
@@ -46,6 +62,8 @@ const words = {
     traceLead: "Dynamic routing (Balanced) classified this debug turn at 2.4/3",
     traceEsc: "Escalated (classifier).",
     traceTop: "Dynamic top candidates:",
+    traceProbe: "Its speed wasn't measured lately, so it takes this turn to be timed.",
+    stage: "Each turn goes to the model that suits it best.",
   },
   zh: {
     edit: "编辑", save: "保存", add: "添加", routing: "路由", dynamic: "动态路由",
@@ -60,10 +78,12 @@ const words = {
     traceLead: "动态路由（适中）判定本轮 debug 难度为 2.4/3",
     traceEsc: "已自动升级（classifier）。",
     traceTop: "动态路由候选评分：",
+    traceProbe: "最近没有测过它的速度，这一轮用它来测。",
+    stage: "每轮对话交给最合适的模型。",
   },
 };
 
-function serve(lang, posts) {
+function serve(lang, posts, seen) {
   const state = { agents: [{ id: "codex", name: "Codex", path: "/test/codex", fields: [] }], profiles: [], settings: { lang, theme: "light" } };
   let groupsList = [
     {
@@ -106,7 +126,7 @@ function serve(lang, posts) {
     if (url.pathname === "/api/plugins") return json({ plugins: [] });
     if (url.pathname === "/api/gateway/trace") {
       if (url.searchParams.get("wait")) return new Promise(() => {});
-      return json({ mine: true, now: new Date().toISOString(), seq: 1, totals: { requests: 1, rerouted: 0, errors: 0 }, routes: [traceRoute] });
+      return json({ mine: true, now: new Date().toISOString(), seq: 1, totals: { requests: 1, rerouted: 0, errors: 0 }, routes: [{ ...traceRoute, dynamic: { ...traceRoute.dynamic, ...seen } }] });
     }
     if (url.pathname === "/api/gateway/history") return json({ cut: false, days: [], routes: [] });
     if (url.pathname === "/api/groups") return json({ models, pools: [], deciders: [], decisions: [], suggestedClassifier: "c/mini", groups: groupsList });
@@ -140,9 +160,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const page = await (await browser.newContext({ viewport: { width: 1100, height: 800 }, reducedMotion: "reduce" })).newPage();
       page.setDefaultTimeout(5000);
       page.setDefaultNavigationTimeout(60000);
-      const errors = [], posts = [];
+      const errors = [], posts = [], seen = {};
       page.on("pageerror", (e) => { if (!/^ResizeObserver loop completed with undelivered notifications/.test(e.message)) errors.push(e.message); });
-      await page.route("**/*", serve(lang, posts));
+      await page.route("**/*", serve(lang, posts, seen));
       await page.goto("http://magpie.test/?view=groups");
 
       // 1. Dynamic group card displays live lanes, goal/floor tags, and idle rules tag.
@@ -226,7 +246,34 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const bodyText = await page.evaluate(() => document.documentElement.innerText);
       assert.ok(bodyText.includes(w.traceEsc), "trace missing escalation note");
       assert.ok(bodyText.includes(w.traceTop), "trace missing top candidate scores");
+      assert.ok(!bodyText.includes(w.traceProbe), "trace says a model picked on its merits is being timed");
+      assert.equal(await page.locator(".rt-hub i").textContent(), w.dynamic);
+      assert.equal(await page.locator(".rt-mode").textContent(), w.stage);
+      Object.assign(seen, { escalated: false, probe: true });
+      await page.reload();
+      await page.waitForFunction((lead) => document.documentElement.innerText.includes(lead), w.traceLead);
+      assert.ok((await page.evaluate(() => document.documentElement.innerText)).includes(w.traceProbe), "trace doesn't say the model is being timed");
       assert.deepEqual(errors, []);
     });
   }
+
+  // the stage in the other languages, and narrow: the line stays within it
+  for (const [lang, chip, stage] of [
+    ["zh-TW", "動態路由", "每輪對話交給最合適的模型。"],
+    ["ja", "動的ルーティング", "ターンごとに最も合うモデルへ送ります。"],
+    ["de", "Dynamisch", "Jeder Zug geht an das Modell, das am besten passt."],
+    ["ko", "동적 라우팅", "턴마다 가장 알맞은 모델로 보냅니다."],
+  ]) test(`${engine} ${lang}: the Routing page's stage names a dynamic group's routing`, async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const page = await (await browser.newContext({ viewport: { width: 420, height: 800 }, reducedMotion: "reduce" })).newPage();
+    page.setDefaultTimeout(15000);
+    page.setDefaultNavigationTimeout(60000);
+    await page.route("**/*", serve(lang, [], {}));
+    await page.goto("http://magpie.test/?view=routing");
+    await page.locator(".rt-hub i").filter({ hasText: chip }).waitFor();
+    assert.equal(await page.locator(".rt-mode").textContent(), stage);
+    const box = await page.locator(".rt-mode").boundingBox();
+    assert.ok(box.x >= 0 && box.x + box.width <= 420, JSON.stringify(box));
+  });
 }

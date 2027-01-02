@@ -38,6 +38,11 @@ type alphaSearchRequest struct {
 	Settings struct {
 		// Codex's web_search mode: false "cached", true "live"
 		ExternalWebAccess json.RawMessage `json:"external_web_access"`
+		// the sites its config holds every search to
+		Filters struct {
+			AllowedDomains []string `json:"allowed_domains"`
+			BlockedDomains []string `json:"blocked_domains"`
+		} `json:"filters"`
 	} `json:"settings"`
 }
 
@@ -88,14 +93,14 @@ func (s *Server) alphaSearchBody(w http.ResponseWriter, r *http.Request, body []
 			return
 		}
 		// a failure would end the turn: magpie searches in its place
-		log.Printf("web search on ChatGPT for %s: %s", q.Model, why)
+		log.Printf("web search on ChatGPT for %s: %s", q.Model, logWords(why))
 		note = "ChatGPT's web search failed (" + why + "); magpie searched in its place.\n\n"
 	} else if ts := s.relaySearchers(r, q.Model); len(ts) > 0 {
 		answered, why := s.alphaSearchOn(w, r, body, ts)
 		if answered {
 			return
 		}
-		log.Printf("web search on %s for %s: %s", ts[0].p.Name, q.Model, why)
+		log.Printf("web search on %s for %s: %s", ts[0].p.Name, q.Model, logWords(why))
 		note = ts[0].p.Name + "'s web search failed (" + why + "); magpie searched in its place.\n\n"
 	}
 	s.alphaSearchHere(w, r, q, note)
@@ -141,6 +146,10 @@ func (s *Server) relaySearchers(r *http.Request, model string) []searchTarget {
 		if !ok {
 			return nil
 		}
+		if withGatewayKey(r) && groupShut(who, g, ms) {
+			return nil // bound to other gateway keys
+		}
+		ms = openMembers(r, ms) // less a group in it that is
 		if keyHeld {
 			keep := groupKeeps(who, g, ms)
 			ms = slices.DeleteFunc(slices.Clone(ms), func(m provider.Member) bool { return !keep[m.Provider.ID+"/"+m.Model] })
@@ -310,19 +319,29 @@ func (s *Server) alphaSearchAsked(w http.ResponseWriter, r *http.Request, body [
 // model that can't, the findings the tool's output. Opening, clicking or
 // finding in a page is the ChatGPT backend's alone, and said so.
 func (s *Server) alphaSearchHere(w http.ResponseWriter, r *http.Request, q alphaSearchRequest, note string) {
-	var queries []string
+	type query struct {
+		text  string
+		sites *searchScope
+	}
+	var all Request // the sites every search is held to
+	all.holdSearch(q.Settings.Filters.AllowedDomains, q.Settings.Filters.BlockedDomains)
+	if why := all.sitesRefused(); why != "" {
+		writeJSON(w, http.StatusOK, alphaSearchReply{Output: note + why})
+		return
+	}
+	var queries []query
 	for _, x := range append(q.Commands.SearchQuery, q.Commands.ImageQuery...) {
 		text := strings.TrimSpace(x.Q)
 		if text == "" {
 			continue
 		}
-		words := []string{text}
-		for _, d := range x.Domains {
-			if d = strings.TrimSpace(d); d != "" {
-				words = append(words, "site:"+d)
-			}
+		one := query{text: text}
+		var own Request
+		own.holdSearch(x.Domains, nil)
+		if all.WebSearchScoped || own.WebSearchScoped {
+			one.sites = scopeHeldTo(bothSites(own.SearchAllowed, all.SearchAllowed), all.SearchBlocked)
 		}
-		queries = append(queries, strings.Join(words, " "))
+		queries = append(queries, one)
 	}
 	if len(queries) == 0 {
 		writeJSON(w, http.StatusOK, alphaSearchReply{Output: note + "magpie can only search the web for " + q.Model + ": give web.run a search_query. Opening, clicking or finding in a page goes to the ChatGPT backend, for a ChatGPT account's model in magpie."})
@@ -335,13 +354,17 @@ func (s *Server) alphaSearchHere(w http.ResponseWriter, r *http.Request, q alpha
 	ctx := withWebAccess(context.WithValue(r.Context(), searchForKey{}, &CallFor{Agent: callerOf(r).agent, Model: q.Model}), q.Settings.ExternalWebAccess)
 	ctx = withAdviseFor(ctx, r.Header)
 	var said []string
-	for _, query := range queries {
+	for _, one := range queries {
+		query, ctx := one.text, ctx
+		if one.sites != nil {
+			ctx = withScope(ctx, one.sites)
+		}
 		found, _, err := s.webSearch(ctx, query)
 		if err != nil {
 			if r.Context().Err() != nil {
 				return
 			}
-			log.Printf("web search for %s: %v", q.Model, err)
+			log.Printf("web search for %s: %s", q.Model, logWords(err.Error()))
 			msg := "magpie couldn't search the web for " + query + ": " + err.Error()
 			if errors.Is(err, errNoSearcher) {
 				msg += ": add a search API in magpie's Settings → Models → Web search (or magpie search add <api> <key>), or a provider that can search"

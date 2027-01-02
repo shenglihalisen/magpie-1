@@ -118,6 +118,14 @@ function renderBareIds(s) {
 // is then shown as its own choice; Enter or Apply saves it, Escape closes
 let busyDraft = null;
 const BUSY_CUSTOM = -1;
+// the field just drawn takes the keys. Laid out first: a field not laid out
+// yet that stands over the view's edge is brought to its middle by WebKit,
+// whatever NO_SCROLL says, and the page moved by 160px under the pointer
+const focusBusyField = () => {
+  const field = $("#busyLoadRow .busy-load-at");
+  field.getBoundingClientRect();
+  field.focus(NO_SCROLL);
+};
 function renderBusyLoad(s) {
   const at = s.busyLoad || 0, sub = $("#busyLoadRow .sub"), d = busyDraft;
   const put = (n) => writingPrefs(api("settings/busy-load", { at: n })).then((ns) => { busyDraft = null; prefs = state.settings = ns; renderSettings(); })
@@ -135,7 +143,7 @@ function renderBusyLoad(s) {
     const close = () => { busyDraft = null; renderBusyLoad(s); };
     save.onclick = () => {
       const v = field.value.trim(), n = Number(v);
-      if (!/^\d+$/.test(v) || n < 1 || n > 9999) { busyDraft = { value: field.value, err: t("Type a whole number from 1 to 9999") }; renderBusyLoad(s); return $("#busyLoadRow .busy-load-at").focus(NO_SCROLL); }
+      if (!/^\d+$/.test(v) || n < 1 || n > 9999) { busyDraft = { value: field.value, err: t("Type a whole number from 1 to 9999") }; renderBusyLoad(s); return focusBusyField(); }
       save.disabled = true;
       put(n);
     };
@@ -153,8 +161,11 @@ function renderBusyLoad(s) {
     if (n !== BUSY_CUSTOM) return put(n);
     busyDraft = { value: [0, 50, 70, 80, 90].includes(at) ? "" : String(at), err: "" };
     renderBusyLoad(s);
-    $("#busyLoadRow .busy-load-at").focus(NO_SCROLL);
+    focusBusyField();
   }));
+  // next to Off stands the thumb, which outlives the redraw and can go up a
+  // line to it: the click hold keeps the strip's place instead (#11556)
+  $("#busyLoadSegs [data-seg='0']").dataset.unrolls = "";
 }
 
 // renderContextCap: one longest context for every model (settings.ContextCap,
@@ -1065,6 +1076,7 @@ function remoteSays(m) {
   if (/turned the key away/.test(m)) return t("That magpie turned the key away: use the key in the link it printed");
   if (/doesn't let this computer in/.test(m)) return t("That magpie doesn’t let this computer in: add this computer’s address to its allowed addresses");
   if ((x = /^(\S+) is a name on the internet/.exec(m))) return t("{host} is a name on the internet: open it over https://, or the key crosses the network unencrypted", { host: x[1] });
+  if ((x = /^(\S+) is a public address/.exec(m))) return t("{host} is a public address: open it over https:// or through Tailscale, or the key crosses the internet unencrypted", { host: x[1] });
   if ((x = /^(\S+) isn't reached through Tailscale/.exec(m))) return t("{host} isn’t reached through Tailscale from this computer: turn Tailscale on, or open it over https://", { host: x[1] });
   if ((x = /^(\S+) is a Tailscale address, which a Mac opens over https:\/\/ only/.exec(m))) return t("{host} is a Tailscale address, which a Mac opens over https:// only: type the machine’s .ts.net name, or open it over https://", { host: x[1] });
   if ((x = /^(\S+)'s certificate isn't trusted/.exec(m))) return t("{host}’s certificate isn’t trusted by this computer", { host: x[1] });

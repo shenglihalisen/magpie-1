@@ -269,6 +269,7 @@ func (s *Server) realtime(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		call.Fallback = strings.Join(skipped, "; ")
+		code, err = windowTold(w.Header(), try.p, code, err)
 		msg := err.Error()
 		if len(skipped) > 0 {
 			msg += " (tried first: " + call.Fallback + ")"
@@ -356,8 +357,9 @@ func (s *Server) relayRealtime(ctx context.Context, w http.ResponseWriter, r *ht
 	}
 	defer s.realtimes.remove(client)
 
-	// a session opened with a gateway key ends once the key isn't on, or
-	// its limit is spent (keyLimited let it in while it had some left)
+	// a session opened with a gateway key ends once the key isn't on, its
+	// machine is one magpie no longer answers, or the key's limit is spent
+	// (keyLimited let it in while it had some left)
 	if keyWho := access.Caller(r.Context()); keyWho.KeyID != "" {
 		go func() {
 			defer func() {
@@ -375,6 +377,11 @@ func (s *Server) relayRealtime(ctx context.Context, w http.ResponseWriter, r *ht
 					if !access.Current(keyWho) {
 						log.Printf("realtime: the gateway key %s is no longer on, so its session to %s is closed", keyWho.KeyName, sess.to)
 						sess.stop(client, up, "the gateway key this session was opened with is no longer on")
+						return
+					}
+					if !stillTaken(r) {
+						log.Printf("realtime: magpie no longer answers %s, so its session to %s is closed", PeerText(r), sess.to)
+						sess.stop(client, up, "magpie no longer answers the machine this session was opened from")
 						return
 					}
 					if keyWho.Limited() {
@@ -490,6 +497,11 @@ func realtimeURL(p provider.Provider, model string) (string, string) {
 		// not beside its /api/v1, where /realtime is a 404
 		// (openrouter.ai/docs/guides/overview/multimodal/realtime)
 		u.Path = "/api/alpha/realtime"
+	case openSpeechBase(base):
+		// its full-duplex model (Seeduplex) is named by the session's first
+		// event, not by the address
+		u.Path, u.RawQuery = "/api/v3/duplex/realtime/dialogue", ""
+		return u.String(), ""
 	default:
 		u.Path = strings.TrimRight(u.Path, "/") + "/realtime"
 	}
@@ -569,6 +581,9 @@ func (s *Server) dialRealtime(ctx context.Context, r *http.Request, p provider.P
 		cancel()
 		return nil, http.StatusBadGateway, err
 	}
+	if openSpeechBase(p.OpenAIBase()) {
+		openSpeechKey(req.Header, p.Key)
+	}
 	conn, res, err := websocket.Dial(dctx, u, &websocket.DialOptions{
 		HTTPClient:   &http.Client{Transport: s.client.Transport, CheckRedirect: provider.KeepsCredentials},
 		HTTPHeader:   req.Header,
@@ -593,7 +608,7 @@ func (s *Server) dialRealtime(ctx context.Context, r *http.Request, p provider.P
 		if timedOut {
 			return nil, http.StatusGatewayTimeout, fmt.Errorf("%s didn't open the session in %s", host, realtimeDial)
 		}
-		return nil, http.StatusBadGateway, fmt.Errorf("%s: %v", host, err)
+		return nil, http.StatusBadGateway, fmt.Errorf("%s: %w", host, err)
 	}
 	// the connection is the session's: cancel ends it with ctx
 	context.AfterFunc(ctx, cancel)
@@ -923,6 +938,9 @@ func (rs *realtimeSession) heard(kind string, b []byte) {
 	case "error":
 		rs.mu.Lock()
 		rs.lastErr = topGet(b, "error").Get("message").String()
+		if rs.lastErr == "" {
+			rs.lastErr = topGet(b, "message").String() // openspeech's, beside its status_code
+		}
 		rs.mu.Unlock()
 	case "response.done":
 		u := topGet(b, "response").Get("usage")

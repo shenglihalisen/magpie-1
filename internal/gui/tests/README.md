@@ -383,6 +383,29 @@ agy, too old) are said in the user's words on the account's row, the Usage
 card and the tray card, and beside a kept reading's "As of" line, in all five
 languages on Chromium and WebKit. The API is faked.
 
+## Plugin page text size on macOS
+
+`plugin-page-zoom.swift` uses the system's WKWebView, the real `app.css`,
+and a sandboxed frame on `wails://`. It opens the page, hides it, changes
+`pageZoom`, and returns at 125%, 150%, 110% and 100%. It samples the actual
+painted right and bottom edges: DOM dimensions alone pass even when those
+edges are white. Playwright does not drive this native page-zoom API.
+The window stays offscreen, uses a nonpersistent website store, and serves
+only test data. Run it with a temporary home for WebKit's caches:
+
+```sh
+(
+  plugin_test_home=$(mktemp -d)
+  trap 'rm -rf "$plugin_test_home"' EXIT
+  HOME="$plugin_test_home" CFFIXED_USER_HOME="$plugin_test_home" \
+    xcrun swift internal/gui/tests/plugin-page-zoom.swift
+)
+node --test internal/gui/tests/plugin-page.test.cjs
+```
+
+The browser test also checks hidden pages take no room or focus and keep
+unsaved state on return, in both engines, all languages, at 1100 and 420px.
+
 ## Installed desktop fonts
 
 `fonts.test.cjs` exercises the interface/code font controls with installed
@@ -621,6 +644,18 @@ is still following, and no unsaved change from the default alone. The row in
 every language, the editor in en, zh and zh-TW, at 1100 and 420 wide, in
 Chromium and WebKit, with the API faked.
 
+`unmasked-projects.test.cjs` checks Projects not masked in Settings › Privacy
+& Security (#10565): the row by Never mask, None to begin with and then the
+folders' names, there only while masking is on; a folder typed, picked in the
+app or taken from the Library's projects, a refusal said in the page's
+language with what was typed kept, and × taking one off. Then a request's
+detail in Usage: the Masking line names the project for one sent unmasked,
+and there is none for one that was masked, one with no Route and another
+computer's. The row in every language at 980, in English and Chinese at 1280,
+980 and 420 too, the detail in English and Chinese, in Chromium and WebKit,
+with the API faked; `BROWSER` narrows a run and `ARTIFACT_DIR` keeps
+screenshots.
+
 `local-address.test.cjs` checks the Address of a local server's provider
 (Ollama, LM Studio, oMLX, MLX-Serve): under the key in a Server address
 section, folded unless the provider is away from the preset's default or an address typed or
@@ -742,6 +777,20 @@ request the gateway keeps still shows its day and its failures, the
 kept account says its day's twelve over the kept ten, and the note says
 the counts are today's. Chromium and WebKit, in English, Chinese,
 Traditional Chinese, Japanese and German.
+
+`routing-flow.test.cjs` checks Model flow, a session drawn as a timeline of
+the models a Dynamic group gave it to (`flow.js`; the session is
+`flow-session.cjs`'s, invented). Its model first, without a browser: which
+lane, turn and part each request has, the waits folded and back again,
+4000 requests laid out in time. Then the sheet: a task and the session,
+the tooltip and the details, why each model was chosen (a turn's pick, its
+other requests, side work, an escalation, a try that took over, a probe, a
+cached conversation, a group's floor, a rule's), zoom, drag and the
+overview, a request under way growing and the next joining it, another session, one that can't be
+read and one nothing is kept of, the page left as it was, and nothing cut
+off or left in English at 1280 and 380px. Chromium and WebKit, in English,
+Chinese, Traditional Chinese, Japanese, German and Korean; `BROWSER` and
+`LANGS` (`en,zh`) take some of them, `ASSET_DIR` points it at other assets.
 
 `routing-dots-on-wires.test.cjs` checks that every request's dot stays on a
 wire as the Routing stage moves (@shittosurunano on X): a request turned
@@ -968,6 +1017,13 @@ why one didn't load, updates one and removes one. The add sheet's
 "look for a plugin" link lead there. English and Chinese, Chromium and WebKit,
 with the API faked.
 
+`plugin-search-row.test.cjs` checks the Installed row of a plugin that gives
+a web search API: with no provider beside it, it wears the Tools chip and
+says nothing of signing in, and the strip of kinds counts it as Tools; one
+that signs in to a provider too keeps its Provider chip and says to what, and
+one that gives nothing says so as before. 1100px and 420px, every language,
+Chromium and WebKit, with the API faked.
+
 `plugin-page-remove.test.cjs` checks a plugin's page tab in the sidebar:
 a right-click opens the row menu with "View in Plugins" and then "Remove
 <plugin>…" (a built-in page's tab keeps the browser's own right-click).
@@ -978,6 +1034,14 @@ Plugins row's dialog and words, a subscription the plugin serves named in
 it; Cancel and Escape remove nothing, Remove calls plugins/remove with that
 plugin's spec and its tab goes. 1200px and the narrow sidebar (800px),
 every language, Chromium and WebKit, with the API faked.
+
+`plugin-remove-settings.test.cjs` checks the tick box Remove's dialog has for
+a plugin with options, from its row and from its page's tab: it says they are
+kept otherwise, is off each time the dialog opens, and is a stop of Tab's both
+ways round. Ticked, plugins/remove is sent `all: true` with the spec; not
+ticked, or for a plugin with no options (no box), the spec alone; cancelled,
+nothing. 1200px and 420px, every language, Chromium and WebKit, with the API
+faked.
 
 `plugin-npm-unknown.test.cjs` checks that a suggested plugin npm said
 nothing of (npm or the dist branch not read in time) offers Install, not

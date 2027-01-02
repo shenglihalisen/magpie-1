@@ -378,7 +378,7 @@ func loginUsageParts(ctx context.Context, agent string, only func(user string) b
 	out := map[string]SubscriptionQuota{}
 	logins, ok := usageLogins(agent)
 	switching := isAgySwitchReading(ctx)
-	if pp, isPlugin := pluginOfAgent(agent); switching && isPlugin && pp.ID == agyCLIID {
+	if pp, isPlugin := pluginOfAgent(agent); switching && isPlugin && (pp.ID == agyCLIID || pp.ID == agyTUIID) {
 		logins, ok = pluginAskableLogins(pp), true
 	}
 	if !ok {
@@ -792,6 +792,9 @@ func loginQuota(ctx context.Context, l Login) SubscriptionQuota {
 			}
 			if err == nil {
 				noteWeekCredits(l.User, q.Windows, q.Resets, left, time.Now())
+				if renew != nil { // not a sign-in left to Codex
+					noteCodexRead(ctx, l.User, q.Windows)
+				}
 			}
 			q.Until = codexUntil(codexLoginAuth(l), time.Now())
 		}

@@ -343,7 +343,9 @@ an Undo or a backup file brings settings in, and `hashes` blanks them, so
 changing one is no change to push. They are: the window's size, whether it
 was maximised and whether it is kept on top (`OnTop`), the fonts, the proxy (and Sync and backup's own, `SyncProxy`), the gateway's port, sharing on the local
 network (`LAN`) and the addresses let in to it (`AllowIPs`), the private
-hosts magpie may download from (`FetchPrivate`), the Dock, gateway
+hosts magpie may download from (`FetchPrivate`), the projects sent unmasked
+(`UnmaskedProjects`: folders of this computer, and no import or sync may add
+one; `Collect` leaves them out of every bundle), the Dock, gateway
 mode, keeping awake, lightweight windows, WSL lookups, account discovery, when
 allowances are read, recording gateway conversations, the Mac terminal a
 session resumes in (`SessionTerminal`), what the menu bar shows, which
@@ -1090,6 +1092,11 @@ moves magpie's own files and cache to another disk, and back.
   into place. The empty `magpie` folder on the disk is then removed. The
   config moves first: a cache that fails after it says so and leaves the
   config moved.
+- **Other accounts (macOS, Linux):** every start makes the cache folder when
+  it isn't there, and takes the config and cache folders from the other
+  accounts on the computer (`KeepPrivate`,
+  [`private.go`](../../internal/appdir/private.go): 0700; a group the user
+  gave one keeps it).
 - **Other accounts (Windows):** a drive other than the profile's lets every
   account on the computer read and change what is made on it.
   `makePrivate` makes the `magpie` folder there with permissions of its own

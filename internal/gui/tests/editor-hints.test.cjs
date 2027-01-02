@@ -16,6 +16,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { reach } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const vllm = {
@@ -60,7 +61,7 @@ const inSight = (e) => { const b = e.getBoundingClientRect(); return b.height > 
 const fields = () => [...document.querySelectorAll(".editor.roomy > *, .editor.roomy .more .inner > *")].map((e) => { const b = e.getBoundingClientRect(); return [Math.round(b.top), Math.round(b.height)].join(","); });
 const strings = [
   "Headers", "Certificate", "Turn it on only on a network you trust.",
-  "For your own server with a self-signed certificate or one from your company's CA. magpie then can't tell it from another machine answering at its address: turn it on only on a network you trust.",
+  "On, magpie takes any certificate: for your own server with a self-signed one or one from your company's CA. It then can't tell the server from another machine answering at its address: turn it on only on a network you trust. Off, a certificate that can't be verified is refused.",
   "Find groups on their own", "Every member busy",
 ];
 
@@ -170,7 +171,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.ok(text.length > 20);
         assert.equal(await line.evaluate(inSight), false, `${label}'s explanation shows at rest`);
         assert.equal(await line.evaluate((h) => h.offsetParent === h.parentElement), true, `${label}'s explanation is placed outside its row`);
-        await row.scrollIntoViewIfNeeded();
+        // wheeled into sight: in ja and de at 420 the row starts below the
+        // window, and Playwright's hover scrolled .view to it, which took
+        // the card away again (#10692)
+        await reach(page, row.locator(".txt > b"));
         await page.mouse.move(1, 1);
         await page.locator(".set-hint").waitFor({ state: "hidden" });
         await row.locator(".txt > b").hover();

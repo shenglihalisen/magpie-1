@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"strings"
 
@@ -119,7 +120,7 @@ func (s *Server) codexSearchBy(ctx context.Context, p provider.Provider, query s
 	if m == "" {
 		return "", nil, err
 	}
-	log.Printf("web search on ChatGPT (%s) failed, searching with %s: %v", p.Name, m, err)
+	log.Printf("web search on ChatGPT (%s) failed, searching with %s: %s", p.Name, m, logWords(err.Error()))
 	said, hits, next := s.searchWith(ctx, p, m, query, searchEffort(p, m))
 	if next != nil {
 		return "", nil, errors.Join(err, next)
@@ -215,7 +216,11 @@ func (s *Server) codexSearch(ctx context.Context, p provider.Provider, query str
 	if err := json.Unmarshal(b, &out); err != nil || out.Output == nil {
 		return "", nil, fmt.Errorf("%sunexpected reply: %s", who, provider.APIError(b, res.Status))
 	}
-	pages := codexPages(*out.Output, out, searchCount(ctx))
+	most := searchCount(ctx)
+	if sitesHeld(ctx) != nil {
+		most = math.MaxInt // those off the sites asked for don't count
+	}
+	pages := firstPages(ctx, codexPages(*out.Output, out, most))
 	if len(pages) == 0 {
 		return "", nil, fmt.Errorf("%s%w", who, errFoundNothing)
 	}

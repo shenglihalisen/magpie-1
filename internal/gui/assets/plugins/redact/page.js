@@ -33,7 +33,9 @@ function maskMatches(text, info) {
 // that loads them
 let maskProv = null, maskProvAsked = false;
 function maskWho(id, kind) {
-  const x = kind === "agent" ? state.agents?.find((a) => a.id === id) : (providers || maskProv)?.providers?.find((p) => p.id === id);
+  // an agent, or a client known by its look: one the user named, or a
+  // gateway key's own name and picture (chen on Discord)
+  const x = kind === "agent" ? [state.agents, state.clients, state.callers].flatMap((l) => l || []).find((a) => a.id === id) : (providers || maskProv)?.providers?.find((p) => p.id === id);
   return { name: x?.name || id || t("Unknown"), icon: x?.icon };
 }
 // what a request was, beside a chat (gateway's noteMasked)
@@ -121,7 +123,7 @@ function drawMaskCard() {
   if (!box) return;
   // until the window's state is read, agents would show as their ids
   const on = maskOn(), sum = maskSumDays === maskDays && load.done ? maskSum : null;
-  const key = JSON.stringify([document.documentElement.lang, maskDays, on, sum, state?.agents?.length, (providers || maskProv)?.providers?.length]);
+  const key = JSON.stringify([document.documentElement.lang, maskDays, on, sum, state?.agents?.length, state?.callers, (providers || maskProv)?.providers?.length]);
   if (key === maskDrawn && box.firstChild) return;
   maskDrawn = key;
   // it moves when it first has numbers to say, and for other days: not
@@ -768,7 +770,10 @@ function maskRecordRow(r) {
   row.dataset.key = r.key;
   const route = el("span", "msk-route");
   maskRoute(route, r);
-  const model = el("span", "msk-model", r.model || "");
+  // a call the agent made beside the conversation says what for: a title on
+  // a small model read as the conversation's model having changed (#12181)
+  const model = el("span", "msk-model", [r.model, r.kind && kindName(r.kind)].filter(Boolean).join(" · "));
+  if (r.kind) model.title = model.textContent;
   const kinds = el("span", "msk-kinds");
   if (r.blocked) kinds.append(el("span", "msk-held", t("Held back")));
   else if (r.what && r.what !== "chat") kinds.append(el("span", "msk-what", MASK_WHAT[r.what] ? t(MASK_WHAT[r.what]) : r.what));
@@ -958,6 +963,7 @@ function drawMaskOne() {
   const who = el("div", "msk-who");
   maskRoute(who, r);
   if (r.model) who.append(el("span", "msk-chip", r.model));
+  if (r.kind) who.append(el("span", "msk-chip", kindName(r.kind)));
   if (r.what && r.what !== "chat") who.append(el("span", "msk-chip", MASK_WHAT[r.what] ? t(MASK_WHAT[r.what]) : r.what));
   card.append(who, maskSteps(r, o));
   box.append(card);

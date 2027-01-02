@@ -27,10 +27,13 @@ const libraryUsage = `magpie library                     what the library gives 
   magpie library instructions        print the shared instructions
   magpie library instructions set <file|->   replace them with a file's text (- for stdin)
   magpie library instructions agents <a,b…|none>   the agents that get them
+  magpie library instructions take <agent>         take its file's edits into the library, for every agent
+  magpie library instructions rewrite <agent>      write the library's text over them, each file kept aside first
   magpie library instructions extra [--json]   the agents that get instructions of their own besides them
   magpie library instructions extra <agent> [--json]   what that agent gets besides them
   magpie library instructions extra <agent> <text…>|--file <f>|-|none   set it ("" or none takes it out; a text
                                      with a word starting with - goes after --); agents reading one file share it
+  magpie library instructions take-edits [on|off]   whether what an agent changes in its own file goes into the library by itself
   magpie library instructions memory [on|off]   whether memory's summary goes into the instructions too
   magpie library instructions memory why [on|off]   whether that summary gives each memory's why
   magpie library mcp add <name> <url | command args…> [agents=a,b…] [header=K=V…] [env=K=V…] [timeout=SECS] [call-timeout=SECS] [idle=SECS|never] [--local]
@@ -132,6 +135,8 @@ func libraryCmd(args []string) error {
 			return instrExtraCmd(rest[1:])
 		case "memory":
 			return instrMemoryCmd(rest[1:])
+		case "take-edits":
+			return instrTakeEditsCmd(rest[1:])
 		}
 		switch {
 		case rest[0] == "set" && len(rest) == 2:
@@ -150,6 +155,17 @@ func libraryCmd(args []string) error {
 			var as []string
 			if as, err = libraryAgents(rest[1], "instructions"); err == nil {
 				res, err = library.SaveInstructions(library.InstructionsChange{Agents: as})
+			}
+		case (rest[0] == "take" || rest[0] == "rewrite") && len(rest) == 2:
+			var as []string
+			if as, err = libraryAgents(rest[1], "instructions"); err == nil && len(as) == 0 {
+				err = fmt.Errorf("name an agent: magpie library instructions %s <agent>", rest[0])
+			} else if err == nil {
+				c := library.InstructionsChange{Take: as}
+				if rest[0] == "rewrite" {
+					c = library.InstructionsChange{Rewrite: as}
+				}
+				res, err = library.SaveInstructions(c)
 			}
 		default:
 			return fmt.Errorf("usage:\n  %s", libraryUsage)
@@ -1357,6 +1373,31 @@ func listInstrExtra(v *library.InstructionsView, asJSON bool) error {
 		fmt.Println(" ", strings.ReplaceAll(r.Extra, "\n", "\n  "))
 	}
 	return nil
+}
+
+// instrTakeEditsCmd is magpie library instructions take-edits …: whether
+// what an agent changes in its own file goes into the library by itself, as
+// the switch under the Instructions page's Advanced.
+func instrTakeEditsCmd(args []string) error {
+	if len(args) > 1 || len(args) == 1 && args[0] != "on" && args[0] != "off" {
+		return libraryUsageErr()
+	}
+	const what = "agents' own edits taken into the library automatically:"
+	if len(args) == 0 {
+		on, err := library.TakesInstrEdits()
+		if err != nil {
+			return err
+		}
+		fmt.Println(what, onOff(on))
+		return nil
+	}
+	on := args[0] == "on"
+	res, err := library.SetTakeInstrEdits(on)
+	if err != nil {
+		return err
+	}
+	fmt.Println(green.Render("✓"), what, onOff(on))
+	return printInstrResult(res)
 }
 
 // instrMemoryCmd is magpie library instructions memory …: whether

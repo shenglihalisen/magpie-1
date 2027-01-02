@@ -6,6 +6,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -40,12 +42,13 @@ func TestStandInsComeBeforeTheInstalled(t *testing.T) {
 }
 
 func TestIsolate(t *testing.T) {
-	for _, k := range append(folderVars, "XDG_CONFIG_DIRS", "CODEX_HOME", "PATH", Marker) {
+	for _, k := range slices.Concat(folderVars, goCacheVars, []string{"XDG_CONFIG_DIRS", "CODEX_HOME", "PATH", Marker}) {
 		t.Setenv(k, os.Getenv(k)) // restored after the test
 	}
 	os.Setenv("CODEX_HOME", filepath.Join(t.TempDir(), "codex"))
 	// the machine's system folders, where a package keeps its autostart entry
 	os.Setenv("XDG_CONFIG_DIRS", "/etc/xdg")
+	t.Setenv("MAGPIE_ADDR", "127.0.0.1:4999")     // the machine's own magpie's
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:9") // the machine's own, which net/http would freeze into its first read
 	home, err := Isolate()
 	if err != nil {
@@ -65,12 +68,60 @@ func TestIsolate(t *testing.T) {
 	if p := os.Getenv("XDG_CONFIG_DIRS"); !within(p, home) {
 		t.Errorf("XDG_CONFIG_DIRS is %q, outside %q", p, home)
 	}
-	if _, ok := os.LookupEnv("CODEX_HOME"); ok {
-		t.Error("CODEX_HOME is still set")
+	for _, k := range []string{"CODEX_HOME", "MAGPIE_ADDR"} {
+		if _, ok := os.LookupEnv(k); ok {
+			t.Errorf("%s is still set", k)
+		}
 	}
 	remove(home)
 	if _, err := os.Stat(home); !os.IsNotExist(err) {
 		t.Errorf("the test home is still there: %v", err)
+	}
+}
+
+// A go a test starts in the test home is given the module and build caches
+// of the machine, and one the caller chose stays: with them in the test
+// home, each such test fetched its modules over the network into a folder
+// that remove couldn't take away again, and test hosts filled up with them.
+func TestIsolateKeepsGosCaches(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("no go on PATH")
+	}
+	for name, set := range map[string]map[string]string{
+		"the machine's": nil,
+		"one chosen":    {"GOCACHE": t.TempDir()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, k := range slices.Concat(folderVars, goCacheVars, []string{"XDG_CONFIG_DIRS", "PATH", Marker}) {
+				t.Setenv(k, os.Getenv(k)) // restored after the test
+			}
+			for _, k := range goCacheVars {
+				os.Unsetenv(k)
+			}
+			for k, v := range set {
+				os.Setenv(k, v)
+			}
+			// asked outside the test home: a go run in it writes its counts
+			// there from a process that can outlive the home's removal
+			want := map[string]string{}
+			for _, k := range goCacheVars {
+				out, err := exec.Command("go", "env", k).Output()
+				if err != nil {
+					t.Fatal(err)
+				}
+				want[k] = strings.TrimSpace(string(out))
+			}
+			home, err := Isolate()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { remove(home) })
+			for k, dir := range want {
+				if got := os.Getenv(k); got != dir {
+					t.Errorf("%s is %q in the test home, %q outside it", k, got, dir)
+				}
+			}
+		})
 	}
 }
 
@@ -79,7 +130,7 @@ func TestIsolate(t *testing.T) {
 // outside the test home, and a Windows test read the real one's Codex
 // sessions (#4177).
 func TestIsolateStandsInForWSL(t *testing.T) {
-	for _, k := range append(folderVars, "PATH", Marker) {
+	for _, k := range slices.Concat(folderVars, goCacheVars, []string{"PATH", Marker}) {
 		t.Setenv(k, os.Getenv(k)) // restored after the test
 	}
 	home, err := Isolate()
